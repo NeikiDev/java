@@ -77,6 +77,108 @@ extension's default OS cache location. When `data_directory` is configured,
 delete the `jdtls-*` directories beneath that parent manually, then restart the
 language server.
 
+## IntelliJ Language Server (opt-in)
+
+As an alternative to JDTLS, the extension can run JetBrains' [IntelliJ language server](https://www.jetbrains.com/help/intellij-vscode/About-instance.html) (`intellij-server`, the engine behind the "Java and Kotlin by IntelliJ IDEA" VS Code extension).
+
+> [!IMPORTANT]
+> `intellij-server` is **proprietary** software governed by the JetBrains User Agreement, and requires an **IntelliJ IDEA Ultimate or All Products Pack subscription** (a 30-day trial is shared with IntelliJ IDEA). The extension downloads it directly from JetBrains (about 390 MB, about 1.6 GB unpacked); it is not redistributed. Zed is not an officially supported client.
+
+The server is opt-in: it only starts when you list it in `language_servers`, and only after you accept the agreement. Read the agreement (`EULA.txt` in the server directory, or the bundled `LICENSE.txt` on [Open VSX](https://open-vsx.org/extension/JetBrains/intellij-server)), then accept it and switch Java to IntelliJ:
+
+```jsonc
+"languages": {
+  "Java": {
+    // Use IntelliJ instead of JDTLS. Keep "..." so other servers still run.
+    "language_servers": ["intellij", "!jdtls", "..."]
+  }
+},
+"lsp": {
+  "intellij": {
+    "settings": {
+      // Required. `true` accepts the JetBrains User Agreement shipped with the
+      // server build in use, including builds installed by later updates.
+      "accept_eula": true,
+
+      // Optional. Defaults shown in comments.
+      "data_sharing": "none",       // "none" | "anonymous" | "full"
+      "region": "europe",           // africa | americas | apac | china | europe | middle_east | oceania
+      "jvm_args": ["-Xmx4g"],       // appended to IJ_JAVA_OPTIONS
+      "license_file": "/path/to/license.key",        // INTELLIJ_SERVER_LICENSE_FILE
+      "license_server": "https://license.example",   // JETBRAINS_LICENSE_SERVER (floating licenses)
+      // Absolute parent directory for per-project server system directories
+      // (<system_path>/intellij-<worktree-hash>; logs are in its system/log).
+      // Indexes are kept separately under ~/Library/Caches/JetBrains/IntelliJServer (macOS).
+      "system_path": "/path/to/intellij-system",     // default: <OS cache dir>
+      "check_updates": "always",                     // same semantics as for JDTLS
+      "intellij_server_path": "/path/to/intellij-server-root", // skip the managed download
+      "eula_hash": "…",                              // only needed with intellij_server_path, see below
+
+      // Server settings use the VS Code extension's keys, either dotted or
+      // nested (both forms are equivalent). Unset keys use VS Code's defaults.
+      // Applied at server start (restart the server after changing them):
+      "intellij.buildTool": "gradle",                 // when both Maven and Gradle files exist
+      "intellij.jdkForSymbolResolution": "/path/to/jdk",
+      "intellij.projects": [],                        // externally configured projects
+      "intellij.completion": { "caseSensitivity": "firstLetter" },
+      // Read live:
+      "jetbrains.java.hints.types.local variable": false
+    }
+  }
+}
+```
+
+**Licensing.** The VS Code extension activates licenses through its own UI, which Zed cannot show. Instead, provide a license key file through `license_file`, a floating license server through `license_server`, or activate it once from a terminal with the server's `license` command. The launcher is at `<server root>/bin/intellij-server`. The managed download lives in the extension work directory, for example `~/Library/Application Support/Zed/extensions/work/java/intellij/<version>/server` on macOS.
+
+**`intellij_server_path`** must point at the server root, the directory containing `bin/intellij-server` and `EULA.txt`. Zed extensions cannot read files outside their work directory, so with a custom path also set `eula_hash` to the first 16 hex digits of the SHA-256 of that `EULA.txt` (for example `shasum -a 256 EULA.txt | cut -c1-16`). `accept_eula: true` is still required.
+
+**Library sources.** Go-to-definition into the JDK or a dependency opens its source: the extension's proxy extracts the file from the source archive (`src.zip`, `*-sources.jar`) into a read-only, per-user cache in the system temp directory (`intellij_library_sources-<uid>/`, or `intellij_library_sources/` on Windows), which the OS cleans up. Links in hover documentation open the target in Zed; JDK Javadoc pages not shipped in `src.zip` open in the online JDK documentation. Libraries without sources are not decompiled yet.
+
+**Debugging.** The IntelliJ server has its own debugger, exposed as three debug adapters named after its debug types (they need the `intellij` server running for the worktree): `intellij_jvm` (plain JVM launch, and attach), `intellij_gradle` (launch through Gradle) and `intellij_bazel` (launch through Bazel). In `.zed/debug.json`:
+
+```jsonc
+[
+  {
+    "label": "Debug App (IntelliJ)",
+    "adapter": "intellij_jvm",
+    "request": "launch",
+    "mainClass": "example.App",     // required
+    "args": ["--verbose"],
+    "vmArgs": ["-Xmx1g"],
+    "cwd": "$ZED_WORKTREE_ROOT"    // relative paths resolve against the worktree
+  },
+  {
+    "label": "Debug App via Gradle (IntelliJ)",
+    "adapter": "intellij_gradle",
+    "request": "launch",
+    "mainClass": "example.App",
+    "gradleArgs": ["--offline"]
+  },
+  {
+    "label": "Attach (IntelliJ)",
+    "adapter": "intellij_jvm",
+    "request": "attach",
+    "hostName": "localhost",
+    "port": 5005                   // JDWP port, required
+  }
+]
+```
+
+To make the main-method and test gutter **debug** buttons use the IntelliJ debugger, select it for Java:
+
+```jsonc
+"languages": {
+  "Java": {
+    "language_servers": ["intellij", "!jdtls", "..."],
+    "debuggers": ["intellij_jvm"]
+  }
+}
+```
+
+Test buttons are resolved through the server when the session starts: it finds the test at that line, compiles test sources, and launches IntelliJ's test runner (JUnit/TestNG) with the project's test class path. Test output appears in the debug console.
+
+**Current limitations.** Run (non-debug) gutter actions and tasks are build-tool based and work with either server.
+
 ## Gradle Build Files
 
 For **Groovy** build scripts (`.gradle`) the extension runs Microsoft's [Gradle Language Server](https://github.com/microsoft/vscode-gradle), giving you completions for Gradle DSL closures, plugin-contributed blocks (e.g. `java {}`, `application {}`), Maven Central dependency coordinates, and syntax diagnostics.

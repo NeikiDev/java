@@ -1,22 +1,24 @@
+use crate::json_walk::{rewrite_fields, URI_KEYS};
 use crate::{lsp_error, pending::PendingResponses};
-use proxy_common::{encode_lsp, path_to_file_uri};
+use proxy_common::{
+    contract::{sha1_hex, DECOMPILED_DIR},
+    fs::{write_atomically, WriteOptions},
+};
+use proxy_common::{path_to_file_uri, send_cancel, send_lsp};
 use serde_json::{json, Value};
-use sha1::{Digest, Sha1};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    env,
-    fs::{self, OpenOptions},
+    env, fs,
     io::Write,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const DECOMPILED_DIR: &str = "jdtls_decompiled";
 const FETCH_WORKERS: usize = 2;
 const JOB_WORKERS: usize = 2;
 const MAX_QUEUED_JOBS: usize = 64;
@@ -54,7 +56,9 @@ pub struct DecompileCoordinator {
 struct Inner {
     fetcher: Arc<dyn ClassContentFetcher>,
     owned_id_prefix: String,
-    cache_dir: PathBuf,
+    /// Created on first use, so a session that never decompiles leaves no
+    /// directory behind.
+    cache_dir: OnceLock<PathBuf>,
     request_counter: AtomicU64,
     max_bulk_jobs: usize,
     state: Mutex<State>,
@@ -63,9 +67,18 @@ struct Inner {
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
+impl Inner {
+    fn cache_dir(&self) -> &Path {
+        self.cache_dir
+            .get_or_init(|| session_cache_dir(&self.owned_id_prefix))
+    }
+}
+
 impl Drop for Inner {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.cache_dir);
+        if let Some(dir) = self.cache_dir.get() {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -107,18 +120,13 @@ struct JdtlsFetcher {
 impl ClassContentFetcher for JdtlsFetcher {
     fn fetch(&self, uri: &str, request_id: Value) -> Option<String> {
         let receiver = self.pending.register(request_id.clone());
-        let request = encode_lsp(&json!({
+        let request = json!({
             "jsonrpc": "2.0",
             "id": request_id,
             "method": "java/classFileContents",
             "params": { "uri": uri }
-        }));
-
-        let write_succeeded = {
-            let mut writer = self.writer.lock().unwrap();
-            writer.write_all(request.as_bytes()).is_ok() && writer.flush().is_ok()
-        };
-        if !write_succeeded {
+        });
+        if !send_lsp(&self.writer, &request) {
             self.pending.remove(&request_id);
             return None;
         }
@@ -138,14 +146,7 @@ impl ClassContentFetcher for JdtlsFetcher {
 
     fn cancel(&self, request_id: &Value) {
         self.pending.remove(request_id);
-        let cancel = encode_lsp(&json!({
-            "jsonrpc": "2.0",
-            "method": "$/cancelRequest",
-            "params": { "id": request_id }
-        }));
-        let mut writer = self.writer.lock().unwrap();
-        let _ = writer.write_all(cancel.as_bytes());
-        let _ = writer.flush();
+        send_cancel(&self.writer, request_id);
     }
 }
 
@@ -163,18 +164,32 @@ impl DecompileCoordinator {
         )
     }
 
+    /// A coordinator without workers, for servers that never issue `jdt://`
+    /// URIs (the IntelliJ server). Nothing may be submitted to it.
+    pub fn inactive(
+        writer: SharedWriter,
+        pending: Arc<PendingResponses>,
+        owned_id_prefix: String,
+    ) -> Self {
+        Self::with_fetcher(
+            Arc::new(JdtlsFetcher { writer, pending }),
+            owned_id_prefix,
+            0,
+            0,
+        )
+    }
+
     fn with_fetcher(
         fetcher: Arc<dyn ClassContentFetcher>,
         owned_id_prefix: String,
         fetch_workers: usize,
         job_workers: usize,
     ) -> Self {
-        let cache_dir = session_cache_dir(&owned_id_prefix);
         let coordinator = Self {
             inner: Arc::new(Inner {
                 fetcher,
                 owned_id_prefix,
-                cache_dir,
+                cache_dir: OnceLock::new(),
                 request_counter: AtomicU64::new(1),
                 max_bulk_jobs: job_workers.saturating_sub(1).max(1),
                 state: Mutex::new(State::default()),
@@ -193,8 +208,10 @@ impl DecompileCoordinator {
             let inner = Arc::clone(&coordinator.inner);
             workers.push(thread::spawn(move || job_worker(inner)));
         }
-        let inner = Arc::clone(&coordinator.inner);
-        workers.push(thread::spawn(move || deadline_worker(inner)));
+        if job_workers > 0 {
+            let inner = Arc::clone(&coordinator.inner);
+            workers.push(thread::spawn(move || deadline_worker(inner)));
+        }
         *coordinator.inner.workers.lock().unwrap() = workers;
 
         coordinator
@@ -279,7 +296,9 @@ impl DecompileCoordinator {
     }
 
     pub fn cleanup_cache(&self) {
-        let _ = fs::remove_dir_all(&self.inner.cache_dir);
+        if let Some(dir) = self.inner.cache_dir.get() {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -479,7 +498,7 @@ fn resolve_uris(
     let mut unresolved = Vec::new();
 
     for uri in uris {
-        let path = cache_path_in(&inner.cache_dir, uri);
+        let path = cache_path_in(inner.cache_dir(), uri);
         if path.is_file() {
             replacements.insert(uri.clone(), path_to_file_uri(&path));
         } else {
@@ -592,7 +611,7 @@ fn fetch_worker(inner: Arc<Inner>) {
 
         let content = inner.fetcher.fetch(&uri, request_id.clone());
         let resolved = content
-            .and_then(|content| write_cached_source(&inner.cache_dir, &uri, content.as_bytes()));
+            .and_then(|content| write_cached_source(inner.cache_dir(), &uri, content.as_bytes()));
 
         let mut state = inner.state.lock().unwrap();
         if priority == Priority::Bulk {
@@ -678,13 +697,21 @@ fn pop_valid_uri(state: &mut State, priority: Priority) -> Option<(String, Prior
 fn session_cache_dir(scope: &str) -> PathBuf {
     static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
     let mut sequence = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let scope = hex::encode(Sha1::digest(scope.as_bytes()));
+    let scope = sha1_hex(scope);
     let started_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let root = env::temp_dir().join(DECOMPILED_DIR);
-    let _ = fs::create_dir_all(&root);
+    // Per-user so the OS cleans it up and other users cannot interfere (see
+    // `user_temp`). If that directory is unusable, fall back to a fresh
+    // per-process directory: `create_dir` fails on anything pre-existing.
+    let root = crate::user_temp::user_temp_dir(DECOMPILED_DIR).unwrap_or_else(|| {
+        env::temp_dir().join(format!(
+            "{DECOMPILED_DIR}-p{}-{started_at}",
+            std::process::id()
+        ))
+    });
+    let _ = fs::create_dir(&root);
     loop {
         let directory = root.join(format!(
             "session_{scope}_{}_{started_at}_{sequence}",
@@ -701,7 +728,7 @@ fn session_cache_dir(scope: &str) -> PathBuf {
 }
 
 fn cache_path_in(directory: &Path, uri: &str) -> PathBuf {
-    let digest = hex::encode(Sha1::digest(uri.as_bytes()));
+    let digest = sha1_hex(uri);
     let raw_name = uri
         .rsplit_once("%28")
         .and_then(|(_, rest)| rest.strip_suffix(".class"))
@@ -789,31 +816,18 @@ fn write_cached_source(directory: &Path, uri: &str, content: &[u8]) -> Option<St
         }
     }
 
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
-    let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temporary = target.with_extension(format!("tmp-{}-{sequence}", std::process::id()));
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        file.write_all(content)?;
-        file.flush()?;
-        fs::rename(&temporary, &target)
-    })();
-
+    let result = write_atomically(&target, content, WriteOptions::default());
     match result {
         Ok(()) => {
             ensure_jdt_uri_sidecar(&target, uri);
             Some(path_to_file_uri(&target))
         }
+        // Another worker or proxy wrote it first.
         Err(_error) if target.is_file() => {
-            let _ = fs::remove_file(&temporary);
             ensure_jdt_uri_sidecar(&target, uri);
             Some(path_to_file_uri(&target))
         }
         Err(error) => {
-            let _ = fs::remove_file(&temporary);
             lsp_error!(
                 "[decompile] Failed to atomically write {}: {error}",
                 target.display()
@@ -823,57 +837,23 @@ fn write_cached_source(directory: &Path, uri: &str, content: &[u8]) -> Option<St
     }
 }
 
-fn collect_jdt_location_uris(value: &Value, uris: &mut Vec<String>, seen: &mut HashSet<String>) {
-    match value {
-        Value::Array(values) => {
-            for value in values {
-                collect_jdt_location_uris(value, uris, seen);
-            }
+/// The distinct `jdt://` URIs in location fields (`uri`, `targetUri`).
+fn collect_jdt_location_uris(
+    value: &mut Value,
+    uris: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    rewrite_fields(value, URI_KEYS, &mut |uri| {
+        if uri.starts_with("jdt://") && seen.insert(uri.to_string()) {
+            uris.push(uri.to_string());
         }
-        Value::Object(object) => {
-            for (key, value) in object {
-                if matches!(key.as_str(), "uri" | "targetUri") {
-                    if let Value::String(uri) = value {
-                        if uri.starts_with("jdt://") && seen.insert(uri.clone()) {
-                            uris.push(uri.clone());
-                        }
-                    }
-                    continue;
-                }
-                collect_jdt_location_uris(value, uris, seen);
-            }
-        }
-        _ => {}
-    }
+        None
+    });
 }
 
+/// Replace location-field URIs that have a decompiled copy.
 fn replace_jdt_location_uris(value: &mut Value, replacements: &HashMap<String, String>) -> bool {
-    match value {
-        Value::Array(values) => {
-            let mut rewritten = false;
-            for value in values {
-                rewritten |= replace_jdt_location_uris(value, replacements);
-            }
-            rewritten
-        }
-        Value::Object(object) => {
-            let mut rewritten = false;
-            for (key, value) in object {
-                if matches!(key.as_str(), "uri" | "targetUri") {
-                    if let Value::String(uri) = value {
-                        if let Some(file_uri) = replacements.get(uri) {
-                            *uri = file_uri.clone();
-                            rewritten = true;
-                        }
-                    }
-                    continue;
-                }
-                rewritten |= replace_jdt_location_uris(value, replacements);
-            }
-            rewritten
-        }
-        _ => false,
-    }
+    rewrite_fields(value, URI_KEYS, &mut |uri| replacements.get(uri).cloned())
 }
 
 fn jdt_uri_end(value: &str) -> usize {
@@ -1024,7 +1004,7 @@ mod tests {
     }
 
     fn cached_path(coordinator: &DecompileCoordinator, uri: &str) -> PathBuf {
-        cache_path_in(&coordinator.inner.cache_dir, uri)
+        cache_path_in(coordinator.inner.cache_dir(), uri)
     }
 
     #[test]
@@ -1060,17 +1040,17 @@ mod tests {
     #[test]
     fn deduplicates_location_uris_before_resolution() {
         let uri = "jdt://contents/java.base/java.lang/String.class";
-        let result = json!([{ "uri": uri }, { "targetUri": uri }]);
+        let mut result = json!([{ "uri": uri }, { "targetUri": uri }]);
         let mut uris = Vec::new();
 
-        collect_jdt_location_uris(&result, &mut uris, &mut HashSet::new());
+        collect_jdt_location_uris(&mut result, &mut uris, &mut HashSet::new());
 
         assert_eq!(uris, vec![uri]);
     }
 
     #[test]
     fn ignores_jdt_uris_outside_location_fields() {
-        let result = json!({
+        let mut result = json!({
             "documentation": "jdt://contents/java.base/java.lang/String.class",
             "data": {
                 "sourceUri": "jdt://contents/java.base/java.lang/Object.class"
@@ -1078,7 +1058,7 @@ mod tests {
         });
         let mut uris = Vec::new();
 
-        collect_jdt_location_uris(&result, &mut uris, &mut HashSet::new());
+        collect_jdt_location_uris(&mut result, &mut uris, &mut HashSet::new());
 
         assert!(uris.is_empty());
     }
@@ -1331,7 +1311,7 @@ mod tests {
             rewrite_for_test(&first, 1, std::slice::from_ref(&uri), Priority::Interactive).len(),
             1
         );
-        let first_cache = first.inner.cache_dir.clone();
+        let first_cache = first.inner.cache_dir().to_path_buf();
         first.shutdown();
         first.cleanup_cache();
         assert!(!first_cache.exists());
@@ -1343,7 +1323,7 @@ mod tests {
             1,
             0,
         );
-        assert_ne!(first_cache, second.inner.cache_dir);
+        assert_ne!(first_cache, second.inner.cache_dir());
         assert_eq!(
             rewrite_for_test(
                 &second,

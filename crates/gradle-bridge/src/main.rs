@@ -134,34 +134,12 @@ async fn run(args: Args) -> Result<(), String> {
     let language_listener = UnixListener::bind(language_path)
         .map_err(|error| format!("Failed to bind Gradle language socket: {error}"))?;
     let (server, task_listener) = bind_task_pipe(task_path, DistributionConfig::from_env())?;
-    let mut child = spawn_gradle_server(&args, task_listener.pipe_path(), language_path)?;
-
-    let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    if let Some(child_pid) = child.id() {
-        proxy_common::spawn_parent_monitor(Arc::clone(&alive), child_pid);
-    }
-
-    let stream = tokio::select! {
-        result = language_listener.accept() => {
-            result
-                .map(|(stream, _)| stream)
-                .map_err(|error| format!("Failed to accept Gradle language connection: {error}"))?
-        }
-        status = child.wait() => {
-            return Err(format!("Gradle server exited before connecting: {}", format_exit(status)));
-        }
-        _ = tokio::time::sleep(STARTUP_TIMEOUT) => {
-            return Err("Timed out waiting for Gradle language server connection".to_string());
-        }
+    let child = spawn_gradle_server(&args, task_listener.pipe_path(), language_path)?;
+    let connect = async move {
+        let (stream, _) = language_listener.accept().await.map_err(accept_error)?;
+        Ok(stream.into_split())
     };
-    let (ls_read, ls_write) = stream.into_split();
-
-    drive(ls_read, ls_write, server).await;
-
-    alive.store(false, std::sync::atomic::Ordering::Release);
-    stop_child(&mut child).await;
-    drop(task_listener);
-    Ok(())
+    supervise(child, server, task_listener, connect).await
 }
 
 #[cfg(unix)]
@@ -186,26 +164,41 @@ async fn run(args: Args) -> Result<(), String> {
         .create(&language_pipe)
         .map_err(|error| format!("Failed to create Gradle language pipe: {error}"))?;
     let (server, task_listener) = bind_task_pipe(&task_pipe, DistributionConfig::from_env())?;
-    let mut child = spawn_gradle_server(&args, task_listener.pipe_path(), &language_pipe)?;
+    let child = spawn_gradle_server(&args, task_listener.pipe_path(), &language_pipe)?;
+    let connect = async move {
+        language_listener.connect().await.map_err(accept_error)?;
+        Ok(transport::split_duplex(language_listener))
+    };
+    supervise(child, server, task_listener, connect).await
+}
 
+/// Bridge the editor with the Gradle server once it connects to the
+/// language socket or pipe (`connect`), then stop the server. Fails if the
+/// server exits first or does not connect within [`STARTUP_TIMEOUT`].
+async fn supervise<R, W>(
+    mut child: tokio::process::Child,
+    server: GradleServer,
+    task_listener: server::TaskPipeListener,
+    connect: impl std::future::Future<Output = Result<(R, W), String>>,
+) -> Result<(), String>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
     if let Some(child_pid) = child.id() {
         proxy_common::spawn_parent_monitor(Arc::clone(&alive), child_pid);
     }
 
-    tokio::select! {
-        result = language_listener.connect() => {
-            result.map_err(|error| format!("Failed to accept Gradle language connection: {error}"))?;
-        }
+    let (ls_read, ls_write) = tokio::select! {
+        connection = connect => connection?,
         status = child.wait() => {
             return Err(format!("Gradle server exited before connecting: {}", format_exit(status)));
         }
         _ = tokio::time::sleep(STARTUP_TIMEOUT) => {
             return Err("Timed out waiting for Gradle language server connection".to_string());
         }
-    }
-
-    let (ls_read, ls_write) = transport::split_duplex(language_listener);
+    };
 
     drive(ls_read, ls_write, server).await;
 
@@ -213,6 +206,10 @@ async fn run(args: Args) -> Result<(), String> {
     stop_child(&mut child).await;
     drop(task_listener);
     Ok(())
+}
+
+fn accept_error(error: std::io::Error) -> String {
+    format!("Failed to accept Gradle language connection: {error}")
 }
 
 fn spawn_gradle_server(

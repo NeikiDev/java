@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
-    net::{Shutdown, TcpListener, TcpStream},
+    net::{TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -10,8 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::tcp;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const RESULT_GRACE: Duration = Duration::from_millis(500);
 
 struct EditorOutput {
@@ -48,8 +49,8 @@ fn read_dap(
 }
 
 pub fn start(adapter_port: u16) -> io::Result<(u16, u16)> {
-    let dap = bind_listener()?;
-    let results = bind_listener()?;
+    let dap = tcp::bind_loopback()?;
+    let results = tcp::bind_loopback()?;
     let ports = (dap.local_addr()?.port(), results.local_addr()?.port());
     thread::Builder::new()
         .name("java-test-session".into())
@@ -61,28 +62,6 @@ pub fn start(adapter_port: u16) -> io::Result<(u16, u16)> {
     Ok(ports)
 }
 
-fn bind_listener() -> io::Result<TcpListener> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    listener.set_nonblocking(true)?;
-    Ok(listener)
-}
-
-fn accept(listener: TcpListener, keep_waiting: impl Fn() -> bool) -> io::Result<Option<TcpStream>> {
-    while keep_waiting() {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(false)?;
-                return Ok(Some(stream));
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(POLL_INTERVAL);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(None)
-}
-
 fn serve(
     dap: TcpListener,
     results: TcpListener,
@@ -90,7 +69,7 @@ fn serve(
     timeout: Duration,
 ) -> io::Result<()> {
     let deadline = Instant::now() + timeout;
-    let Some(editor) = accept(dap, || Instant::now() < deadline)? else {
+    let Some(editor) = tcp::accept_while(&dap, || Instant::now() < deadline)? else {
         return Ok(());
     };
     let adapter = TcpStream::connect_timeout(&([127, 0, 0, 1], adapter_port).into(), timeout)?;
@@ -120,20 +99,12 @@ fn relay(
     output: &Mutex<EditorOutput>,
     results_done: &AtomicBool,
 ) -> io::Result<()> {
-    editor.set_nodelay(true)?;
-    adapter.set_nodelay(true)?;
-    thread::scope(|scope| {
-        let request = scope.spawn(|| {
-            let result = forward_requests(editor, adapter, output);
-            let _ = adapter.shutdown(Shutdown::Both);
-            result
-        });
-        let response = forward_responses(adapter, output, results_done);
-        let _ = editor.shutdown(Shutdown::Both);
-        let _ = adapter.shutdown(Shutdown::Both);
-        let request = request.join().unwrap();
-        response.and(request)
-    })
+    tcp::relay(
+        editor,
+        adapter,
+        || forward_requests(editor, adapter, output),
+        || forward_responses(adapter, output, results_done),
+    )
 }
 
 fn forward_requests(
@@ -165,7 +136,7 @@ fn forward_responses(
         if message["type"] == "event" && message["event"] == "terminated" {
             let deadline = Instant::now() + RESULT_GRACE;
             while !results_done.load(Ordering::Acquire) && Instant::now() < deadline {
-                thread::sleep(POLL_INTERVAL);
+                thread::sleep(tcp::POLL_INTERVAL);
             }
         }
         output.lock().unwrap().send(message)?;
@@ -179,10 +150,10 @@ fn drain_results(
     output: &Mutex<EditorOutput>,
 ) -> io::Result<()> {
     let active = || !finished.load(Ordering::Relaxed);
-    let Some(mut stream) = accept(listener, active)? else {
+    let Some(mut stream) = tcp::accept_while(&listener, active)? else {
         return Ok(());
     };
-    stream.set_read_timeout(Some(POLL_INTERVAL))?;
+    stream.set_read_timeout(Some(tcp::POLL_INTERVAL))?;
     let mut buffer = [0; 4096];
     let mut decoder = ResultDecoder::default();
     while active() {
@@ -286,8 +257,8 @@ mod tests {
         for connect_runner in [false, true] {
             let adapter = TcpListener::bind("127.0.0.1:0").unwrap();
             let adapter_port = adapter.local_addr().unwrap().port();
-            let dap = bind_listener().unwrap();
-            let results = bind_listener().unwrap();
+            let dap = tcp::bind_loopback().unwrap();
+            let results = tcp::bind_loopback().unwrap();
             let address = results.local_addr().unwrap();
             let mut editor = TcpStream::connect(dap.local_addr().unwrap()).unwrap();
             let runner = connect_runner.then(|| TcpStream::connect(address).unwrap());
@@ -355,8 +326,8 @@ mod tests {
     #[test]
     fn failures_are_sent_to_editor_before_terminated() {
         let adapter_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let dap = bind_listener().unwrap();
-        let results = bind_listener().unwrap();
+        let dap = tcp::bind_loopback().unwrap();
+        let results = tcp::bind_loopback().unwrap();
         let mut editor = TcpStream::connect(dap.local_addr().unwrap()).unwrap();
         editor
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -405,8 +376,8 @@ mod tests {
     #[test]
     fn reverse_request_responses_keep_the_adapters_original_sequence() {
         let adapter_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let dap = bind_listener().unwrap();
-        let results = bind_listener().unwrap();
+        let dap = tcp::bind_loopback().unwrap();
+        let results = tcp::bind_loopback().unwrap();
         let mut editor = TcpStream::connect(dap.local_addr().unwrap()).unwrap();
         let adapter_port = adapter_listener.local_addr().unwrap().port();
         let handler = thread::spawn(move || serve(dap, results, adapter_port, CONNECT_TIMEOUT));
@@ -450,11 +421,11 @@ mod tests {
 
     #[test]
     fn both_ports_close_when_editor_never_connects() {
-        let dap = bind_listener().unwrap();
-        let results = bind_listener().unwrap();
+        let dap = tcp::bind_loopback().unwrap();
+        let results = tcp::bind_loopback().unwrap();
         let dap_address = dap.local_addr().unwrap();
         let result_address = results.local_addr().unwrap();
-        serve(dap, results, 1, POLL_INTERVAL).unwrap();
+        serve(dap, results, 1, tcp::POLL_INTERVAL).unwrap();
         assert!(TcpStream::connect(dap_address).is_err());
         assert!(TcpStream::connect(result_address).is_err());
     }

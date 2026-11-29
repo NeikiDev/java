@@ -1,5 +1,8 @@
 use serde::Serialize;
-use std::io::{self, Read, Write};
+use std::{
+    io::{self, Read, Write},
+    sync::Mutex,
+};
 
 #[cfg(feature = "tokio")]
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -103,10 +106,9 @@ pub fn lsp_body(raw: &[u8]) -> Option<&[u8]> {
 
 /// Whether `needle` occurs anywhere in `haystack`.
 pub fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
+    // SIMD substring search: this runs on every message in both directions,
+    // including high-volume `didChange` notifications.
+    !needle.is_empty() && memchr::memmem::find(haystack, needle).is_some()
 }
 
 pub fn parse_lsp_content(raw: &[u8]) -> Option<serde_json::Value> {
@@ -125,27 +127,26 @@ pub fn encode_lsp(value: &impl Serialize) -> String {
     format!("{CONTENT_LENGTH}: {}\r\n\r\n{json}", json.len())
 }
 
-/// Write raw LSP bytes to a writer, flushing afterward.
-pub fn write_raw(w: &mut impl Write, raw: &[u8]) {
-    let _ = w.write_all(raw);
-    let _ = w.flush();
+/// Encode `value` as an LSP message and write it to a shared writer (e.g. a
+/// server's stdin). Returns whether it was written and flushed.
+pub fn send_lsp<W: Write + ?Sized>(writer: &Mutex<W>, value: &impl Serialize) -> bool {
+    let encoded = encode_lsp(value);
+    let mut writer = writer.lock().unwrap();
+    writer.write_all(encoded.as_bytes()).is_ok() && writer.flush().is_ok()
 }
 
-/// Encode a value as an LSP message and write it to stdout.
-pub fn write_to_stdout(value: &impl Serialize) {
-    let out = encode_lsp(value);
-    let mut w = io::stdout().lock();
-    let _ = w.write_all(out.as_bytes());
-    let _ = w.flush();
+/// Ask the server behind `writer` to cancel request `id` (best effort).
+pub fn send_cancel<W: Write + ?Sized>(writer: &Mutex<W>, id: &serde_json::Value) {
+    send_lsp(
+        writer,
+        &serde_json::json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": id } }),
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn frame(body: &str) -> Vec<u8> {
-        format!("Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
-    }
+    use crate::test_util::frame;
 
     #[test]
     fn reads_a_framed_message() {
