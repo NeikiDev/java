@@ -10,6 +10,7 @@ mod navigation_cache;
 mod navigation_links;
 mod output;
 mod pending;
+mod spring_properties;
 mod tcp;
 mod test_runner;
 mod user_temp;
@@ -26,9 +27,10 @@ use proxy_common::contract::{
 };
 use proxy_common::{
     contains_subslice, encode_lsp, file_uri_to_path, parse_lsp_content, raw_has_id, send_cancel,
-    spawn_parent_monitor, LspReader,
+    spawn_parent_monitor, zed_file_uri, LspReader,
 };
 use serde_json::{json, Value};
+use spring_properties::SpringProperties;
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
@@ -114,6 +116,8 @@ struct StdinContext {
     output: Output,
     suppressed: SharedSuppressedResponses,
     latest_workspace: LatestWorkspaceJob,
+    /// IntelliJ mode: key completion in Spring Boot properties files.
+    spring: Option<SpringProperties<Box<dyn Write + Send>>>,
 }
 
 struct StdoutContext {
@@ -259,6 +263,13 @@ fn main() {
         output: output.clone(),
         suppressed: Arc::clone(&suppressed_responses),
         latest_workspace: Arc::clone(&latest_workspace_job),
+        spring: (server_mode() == ServerMode::Intellij).then(|| {
+            SpringProperties::new(
+                http_channel.clone(),
+                output.clone(),
+                zed_file_uri(&workspace, cfg!(windows)),
+            )
+        }),
     };
     thread::spawn(move || run_zed_input(stdin_context));
 
@@ -326,6 +337,13 @@ fn run_zed_input(context: StdinContext) {
             Ok(None) | Err(_) => break,
         };
         if server_mode() == ServerMode::Intellij {
+            if context
+                .spring
+                .as_ref()
+                .is_some_and(|spring| spring.handle(&raw))
+            {
+                continue;
+            }
             match route_intellij_input(raw) {
                 IntellijInput::Forward(raw) => {
                     if !write_to_jdtls(&context.writer, &raw) {
@@ -694,15 +712,21 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     let has_id = raw_has_id(&raw) && contains_subslice(&raw, OWNED_ID_MARKER.as_bytes());
     let has_jar_uri = contains_subslice(&raw, b"\"jar:") || contains_subslice(&raw, b"\"jrt:");
     let has_nav_link = navigation_links::may_contain_links(&raw);
-    if !has_id && !has_jar_uri && !has_nav_link {
+    let has_completions = completions::may_be_completions(&raw);
+    if !has_id && !has_jar_uri && !has_nav_link && !has_completions {
         return OutputRoute::Raw(raw);
     }
-    let Some(message) = parse_lsp_content(&raw) else {
+    let Some(mut message) = parse_lsp_content(&raw) else {
         return OutputRoute::Raw(raw);
     };
     if has_id && context.pending.route(&message) {
         return OutputRoute::Consumed;
     }
+    let raw = if has_completions && completions::demote_unlikely_types(&mut message) {
+        encode_lsp(&message).into_bytes()
+    } else {
+        raw
+    };
     let Some(root) = library_sources::cache_root() else {
         return OutputRoute::Raw(raw);
     };
@@ -945,6 +969,7 @@ mod tests {
                 output: self.output.clone(),
                 suppressed: Arc::clone(&self.suppressed),
                 latest_workspace: Arc::clone(&self.latest_workspace),
+                spring: None,
             }
         }
 

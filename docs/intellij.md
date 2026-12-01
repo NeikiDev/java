@@ -8,6 +8,7 @@ This page explains everything about the IntelliJ mode in detail. For a quick set
 - [License](#license)
 - [Build tools and JDKs](#build-tools-and-jdks)
 - [Library sources](#library-sources)
+- [Spring Boot properties files](#spring-boot-properties-files)
 - [Debugging and tests](#debugging-and-tests)
 - [What works and what does not](#what-works-and-what-does-not)
 - [Troubleshooting](#troubleshooting)
@@ -149,6 +150,25 @@ A class without sources (a dependency that has no sources jar, or a JDK without 
 
 Links inside hover documentation open in Zed, except links to classes without sources, which are shown as plain text.
 
+## Spring Boot properties files
+
+To use the server in `.properties` files too, list it for the `Properties` language:
+
+```jsonc
+"languages": {
+  "Properties": { "language_servers": ["intellij", "..."] }
+}
+```
+
+In `application.properties`, `application-<profile>.properties` and the `bootstrap` equivalents you then get:
+
+- **Completion of keys**: type `spring.data` and pick `spring.datasource.url`. Each entry shows the type and, where there is one, the default value. The list comes from the keys the server finds in your project's dependencies, so it matches your Spring Boot version and starters.
+- **Go to definition on a key**: jumps to the configuration class that reads it.
+
+The server itself answers completion in these files with an empty list. The proxy fills the gap from the server's `intellij.spring.boot.configKeys` command. Values are not completed, and `application.yml` is not supported.
+
+That command is not documented by JetBrains, and the server updates itself, so key completion can stop working after a server update. If the list stays empty, look for a `[spring]` warning in the language server logs and [open an issue](https://github.com/NeikiDev/java/issues). Go to definition and the class stubs use standard LSP features and are not affected.
+
 ## Debugging and tests
 
 The server has its own debugger. This extension exposes it as three debug adapters:
@@ -199,7 +219,7 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 
 **Works**
 
-- Completion, including auto import with the package shown (`List (java.util)`)
+- Completion, including auto import with the package shown (`List (java.util)`). Types from `java.awt`, `com.sun`, `sun`, `jdk`, `org.graalvm` and `io.micrometer.shaded` are sorted to the end of the list, so `java.util.List` comes before `java.awt.List`. They can still be picked.
 - Diagnostics and IntelliJ inspections, for example raw types and unused variables
 - Quick fixes and code actions
 - Hover documentation, go to definition, find references, rename, formatting, inlay hints
@@ -208,6 +228,7 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 - Spring: missing beans ("Could not autowire. No beans of 'X' type found")
 - Spring Data: wrong property names in derived queries (`findByMail` → "Cannot resolve property 'mail'")
 - JPQL: completion of entity fields inside `@Query`
+- `application.properties`: completion of Spring Boot keys and go to definition on a key (see [Spring Boot properties files](#spring-boot-properties-files))
 
 **Does not work (yet)**
 
@@ -215,7 +236,8 @@ These are limits of the JetBrains server, not of Zed or this extension:
 
 - Spring Data: completion of query method names from entity fields (`findByEmailAndActive…`)
 - Spring: no warning for unknown properties in `@Value("${...}")`
-- Completion in `application.properties` / `application.yml` (the server is only used for Java files)
+- Completion of values in `application.properties` (the server knows a key's type and default, not its allowed values)
+- Completion in `application.yml`
 - Method bodies of classes without sources (the server only produces signature stubs, it does not run a full decompiler)
 
 If you miss one of these, ask JetBrains for it, since they want feedback on the extension.
@@ -238,6 +260,9 @@ Activate a license or trial (see [License](#license)) and restart the language s
 
 **Go to definition into libraries or debugging does not work**
 The proxy is too old. This happens if `lsp_proxy_path` points to an old build, or if a proxy was copied into the extension folder by hand (`just proxy-install`). Delete `…/extensions/work/java/bin/java-lsp-proxy` and restart Zed, or rebuild the proxy.
+
+**No completion in `application.properties`**
+The server is only used for `.properties` files if you list it for the `Properties` language too (see [Spring Boot properties files](#spring-boot-properties-files)). Listing it for `Java` is not enough. Add the block, then run `editor: restart language server`.
 
 **The first start takes long**
 The first start downloads about 390 MB and indexes the JDK and your dependencies. Later starts are much faster.

@@ -28,7 +28,9 @@ Undo each "break it" edit after checking it. Items marked "known gap" are limits
 - [ ] Find references on `CustomerService.register` finds the controller
 
 ## application.properties
-- [ ] Completion for `spring.jpa.` keys: expected to be missing. The official client only sends Java, Kotlin and XML to the server; in VS Code, properties support comes from the separate Spring Tools extension
+- [ ] Type `spring.jpa.` on a new line: Spring Boot keys are offered with their type (`spring.jpa.show-sql`, ...)
+- [ ] Go to definition on `spring.datasource.url` opens `DataSourceProperties`
+- [ ] After `=`, no values are offered (expected, the server does not provide them)
 
 ## Run and debug
 - [ ] Gutter Debug on `ShopApplication.main` starts the app (log shows Hibernate SQL)

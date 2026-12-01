@@ -1,8 +1,20 @@
 {
   "languages": {
     "Java": {
-      "language_servers": ["intellij", "!jdtls", "..."],
-      "debuggers": ["intellij_jvm"]
+      "language_servers": [
+        "intellij",
+        "!jdtls",
+        "..."
+      ],
+      "debuggers": [
+        "intellij_jvm"
+      ]
+    },
+    "Properties": {
+      "language_servers": [
+        "intellij",
+        "..."
+      ]
     }
   }
 }

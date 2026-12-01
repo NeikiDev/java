@@ -1,6 +1,6 @@
 id = "java"
 name = "Java (JDTLS + IntelliJ)"
-version = "6.8.31-intellij.3"
+version = "6.8.31-intellij.4"
 schema_version = 1
 authors = [
     "Java Extension Contributors",
@@ -39,8 +39,12 @@ language = "Java"
 # `"!intellij"` in `language_servers` keeps it from starting.)
 [language_servers.intellij]
 name = "IntelliJ Language Server"
-language = "Java"
-opt_in_languages = ["Java"]
+languages = ["Java", "Properties"]
+opt_in_languages = ["Java", "Properties"]
+
+[language_servers.intellij.language_ids]
+"Java" = "java"
+"Properties" = "properties"
 
 [language_servers.gradle-language-server]
 name = "Gradle Language Server"

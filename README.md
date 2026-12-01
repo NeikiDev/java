@@ -26,7 +26,8 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | ✅ | Spring: "Could not autowire" warnings, wrong Spring Data query methods |
 | ✅ | JPQL completion inside `@Query` |
 | ❌ | Spring Data method name completion (`findByEmailAnd…`) |
-| ❌ | Completion in `application.properties` |
+| ✅ | `application.properties`: completion of Spring Boot keys, go to definition on a key |
+| ❌ | Completion in `application.yml` |
 
 The full list and the reasons are in [docs/intellij.md](docs/intellij.md#what-works-and-what-does-not).
 
@@ -65,6 +66,9 @@ Open your Zed settings (`zed: open settings`) and add:
     "Java": {
       "language_servers": ["intellij", "!jdtls", "..."],
       "debuggers": ["intellij_jvm"]
+    },
+    "Properties": {
+      "language_servers": ["intellij", "..."]
     }
   },
   "lsp": {
@@ -164,8 +168,8 @@ This fork is based on [zed-extensions/java](https://github.com/zed-extensions/ja
 
 - The opt-in `intellij` language server: download, license and privacy settings, configuration
 - IntelliJ debug adapters (`intellij_jvm`, `intellij_gradle`, `intellij_bazel`) and gutter debugging of mains and tests
-- Proxy support for IntelliJ: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay
-- Completion labels that show the package (`List (java.util)`)
+- Proxy support for IntelliJ: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`
+- Completion labels that show the package (`List (java.util)`), with rarely wanted types (`java.awt`, JDK internals) sorted last
 - Native binaries downloaded from this repository's releases
 
 ## Credits
