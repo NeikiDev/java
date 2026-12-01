@@ -236,6 +236,28 @@ The [`examples/`](examples) folder has two small projects with a checklist each:
 
 Both already switch to IntelliJ in their `.zed/settings.json`. Open one in Zed and follow its `TESTING.md`.
 
+## Roadmap
+
+Ideas for what could come next. None of this is built yet. "Seen" means the server announces the feature (a bundled plugin, a command or a capability) but it has not been tried from Zed; "tried" means the command was called and returned useful data.
+
+| Idea | What the server offers | Status |
+|---|---|---|
+| Completion in `application.yml` | A YAML plugin and the same Spring Boot key list that `application.properties` uses | Tried: the server's own YAML completion is empty, the key list works |
+| Values and hover in `application.properties` | Type, default value and the values set in the project for each key (`intellij.spring.boot.configValues`) | Tried: no list of allowed values, so only booleans and existing values could be offered |
+| Spring Data method names (`findByEmailAnd…`) | Nothing, the server only suggests generic names | Would have to be built in the proxy from the entity's fields |
+| Hover links to classes without sources | Signature stubs, already used for go to definition | Small: the link rewriting does not ask for stubs yet |
+| Kotlin files | A Kotlin plugin and Kotlin debug support | Seen. The extension only attaches the server to Java and Properties |
+| XML files (`pom.xml`, Spring XML) | An XML plugin | Seen |
+| Bazel projects | A Bazel plugin; the `intellij_bazel` debug adapter is already wired up | Seen, never tested with a Bazel project |
+| Run tests without the debugger, with results | Test discovery per file and module, used today only for the debug buttons | Tried for discovery. Zed has no test results view for extensions |
+| Spring beans and endpoints | Lists of beans and HTTP endpoints with their locations (`intellij.spring.beans`, `intellij.spring.endpoints`) | Tried. Needs a place in Zed to show them |
+| Clickable stack traces | Commands that resolve a stack trace line to a file and line | Seen |
+| New class from a template | File templates for class, interface, record, enum, annotation | Seen |
+| Import progress in the status bar | Notifications about the Maven or Gradle import, which Zed currently ignores | Seen in the Zed log |
+| IntelliJ tools for the AI agent | 23 tools (run configurations and more) reachable through the server | Tried: the list is returned. Would need a bridge to a Zed context server |
+
+Want one of these, or something else? [Open an issue](https://github.com/NeikiDev/java/issues). Features the server itself lacks are better requested from JetBrains.
+
 ## Something does not work?
 
 | Problem | Fix |
