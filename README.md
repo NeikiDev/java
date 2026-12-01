@@ -122,6 +122,39 @@ git pull
 
 Then click **Rebuild** next to the extension in Zed's extensions panel (`zed: extensions`).
 
+## Settings
+
+Everything goes under `lsp.intellij.settings` in your Zed settings. Only `accept_eula` is required.
+
+| Setting | Example | What it does |
+|---|---|---|
+| `accept_eula` | `true` | Accepts the JetBrains User Agreement. Without it the server does not start. |
+| `data_sharing` | `"none"` | What the server sends to JetBrains: `"none"` (default), `"anonymous"`, `"test"` or `"full"`. |
+| `region` | `"europe"` | Region for product terms and data processing. |
+| `jvm_args` | `["-Xmx1g"]` | JVM options for the server, for example a lower or higher memory limit (default 2 GB). |
+| `license_file` | `"~/idea.key"` | Use a license key file instead of the activated license. |
+| `license_server` | `"https://license.example"` | Company license server (floating licenses). |
+| `ca_certificates` | `["/path/ca.pem"]` | Extra CA certificates, for a license server or TLS proxy with a private company CA. |
+| `check_updates` | `"always"` | When to look for a new server version: `"always"` (at most once a day), `"once"` or `"never"`. |
+| `system_path` | `"/path/to/dir"` | Where the per-project server folders go. Default: your OS cache folder. |
+| `intellij.buildTool` | `"gradle"` | Which build tool to import with when a project has both Maven and Gradle files. |
+| `intellij.jdkForSymbolResolution` | `"/path/to/jdk"` | The JDK the server resolves your code against, if it picks the wrong one. |
+
+```jsonc
+"lsp": {
+  "intellij": {
+    "settings": {
+      "accept_eula": true,
+      "data_sharing": "none",
+      "jvm_args": ["-Xmx1g"],
+      "intellij.buildTool": "gradle"
+    }
+  }
+}
+```
+
+After changing a setting, run `editor: restart language server`. The complete list, including settings for a self-built proxy or your own server installation, is in [docs/intellij.md](docs/intellij.md#all-settings).
+
 ## Try it
 
 The [`examples/`](examples) folder has two small projects with a checklist each:
