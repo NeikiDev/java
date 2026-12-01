@@ -170,6 +170,7 @@ This fork is based on [zed-extensions/java](https://github.com/zed-extensions/ja
 
 ## Credits
 
+- This fork's IntelliJ support was written by [NeikiDev](https://github.com/NeikiDev) together with [Claude](https://claude.com/claude-code), Anthropic's AI model, which also reviewed and security-tested it
 - [zed-extensions/java](https://github.com/zed-extensions/java) and all its contributors, for the extension this fork is based on
 - [tartarughina](https://github.com/tartarughina/java/tree/jetbrains-lsp), for the original IntelliJ integration this fork builds on
 - [iainh/intellij-lsp](https://github.com/iainh/intellij-lsp), for showing how to run the server outside VS Code
