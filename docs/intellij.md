@@ -48,59 +48,7 @@ To go back to JDTLS, remove `"intellij"` and `"!jdtls"` again (or write `"!intel
 
 ## All settings
 
-All keys are optional except `accept_eula`.
-
-```jsonc
-"lsp": {
-  "intellij": {
-    "settings": {
-      // Required. `true` accepts the JetBrains User Agreement shipped with
-      // the server build in use, including builds installed by later updates.
-      "accept_eula": true,
-
-      // Privacy and region. Defaults: "none" and no region.
-      "data_sharing": "none",       // "none" | "anonymous" | "test" | "full"
-      "region": "europe",           // africa | americas | apac | china | europe | middle_east | oceania
-
-      // License (see "License" below).
-      "license_file": "/path/to/license.key",        // INTELLIJ_SERVER_LICENSE_FILE
-      "license_server": "https://license.example",   // JETBRAINS_LICENSE_SERVER (floating licenses)
-      // Extra CA certificates (PEM or DER) the server trusts, for example
-      // the private CA of a company license server or TLS proxy.
-      "ca_certificates": ["/path/to/company-ca.pem"],
-
-      // JVM options for the server itself.
-      "jvm_args": ["-Xmx4g"],
-
-      // Where the per-project server folders go. Default: your OS cache folder.
-      "system_path": "/path/to/intellij-system",
-
-      // Update checks for the server download: "always" (default, at most
-      // once a day) | "once" | "never".
-      "check_updates": "always",
-
-      // Use a locally built java-lsp-proxy instead of the downloaded one.
-      "lsp_proxy_path": "/path/to/java-lsp-proxy",
-
-      // Use your own server installation instead of the managed download.
-      // It must point at the folder that contains bin/intellij-server and EULA.txt.
-      "intellij_server_path": "/path/to/intellij-server-root",
-      // Only needed with intellij_server_path: the first 16 hex digits of
-      // the SHA-256 of its EULA.txt (shasum -a 256 EULA.txt | cut -c1-16).
-      "eula_hash": "…",
-
-      // Server settings, using the same keys as the VS Code extension.
-      // Applied when the server starts (restart it after changing them):
-      "intellij.buildTool": "gradle",                 // when both Maven and Gradle files exist
-      "intellij.jdkForSymbolResolution": "/path/to/jdk",
-      "intellij.projects": [],                        // externally configured projects
-      "intellij.completion": { "caseSensitivity": "firstLetter" },
-      // Read live:
-      "jetbrains.java.hints.types.local variable": false
-    }
-  }
-}
-```
+The list of all `lsp.intellij.settings` keys, with examples, is in the [README](../README.md#settings).
 
 ## License
 
@@ -253,7 +201,7 @@ Maven is not installed or not on your `PATH`. Install it (`brew install maven`, 
 A server for the same project is still running or still shutting down, often right after a restart or when the same folder is open in two Zed windows. Wait a few seconds and run `editor: restart language server`. If it keeps happening, look for old processes (`ps aux | grep intellij-server`) and stop them.
 
 **"The IntelliJ language server is proprietary … set accept_eula"**
-You listed `intellij` but did not accept the agreement yet. Read it and set `"accept_eula": true` (see [All settings](#all-settings)).
+You listed `intellij` but did not accept the agreement yet. Read it and set `"accept_eula": true` (see [Settings](../README.md#settings)).
 
 **The server starts, but nothing works / "not licensed"**
 Activate a license or trial (see [License](#license)) and restart the language server.

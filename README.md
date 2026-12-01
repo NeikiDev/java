@@ -124,36 +124,108 @@ Then click **Rebuild** next to the extension in Zed's extensions panel (`zed: ex
 
 ## Settings
 
-Everything goes under `lsp.intellij.settings` in your Zed settings. Only `accept_eula` is required.
+Everything goes under `lsp.intellij.settings` in your Zed settings. Only `accept_eula` is required. After changing a setting, run `editor: restart language server`.
+
+**General**
 
 | Setting | Example | What it does |
 |---|---|---|
-| `accept_eula` | `true` | Accepts the JetBrains User Agreement. Without it the server does not start. |
+| `accept_eula` | `true` | Accepts the JetBrains User Agreement shipped with the server, including versions installed by later updates. Without it the server does not start. |
 | `data_sharing` | `"none"` | What the server sends to JetBrains: `"none"` (default), `"anonymous"`, `"test"` or `"full"`. |
-| `region` | `"europe"` | Region for product terms and data processing. |
+| `region` | `"europe"` | Region for product terms and data processing: `africa`, `americas`, `apac`, `china`, `europe`, `middle_east` or `oceania`. |
 | `jvm_args` | `["-Xmx1g"]` | JVM options for the server, for example a lower or higher memory limit (default 2 GB). |
-| `license_file` | `"~/idea.key"` | Use a license key file instead of the activated license. |
+| `check_updates` | `"always"` | When to look for a new server version: `"always"` (default, at most once a day), `"once"` or `"never"`. |
+| `system_path` | `"/path/to/dir"` | Absolute path where the per-project server folders go. Default: your OS cache folder. |
+
+**License** (details in [docs/intellij.md](docs/intellij.md#license))
+
+| Setting | Example | What it does |
+|---|---|---|
+| `license_file` | `"~/idea.key"` | Use a license key file. While it is set, the server uses only this file. |
 | `license_server` | `"https://license.example"` | Company license server (floating licenses). |
-| `ca_certificates` | `["/path/ca.pem"]` | Extra CA certificates, for a license server or TLS proxy with a private company CA. |
-| `check_updates` | `"always"` | When to look for a new server version: `"always"` (at most once a day), `"once"` or `"never"`. |
-| `system_path` | `"/path/to/dir"` | Where the per-project server folders go. Default: your OS cache folder. |
+| `ca_certificates` | `["/path/ca.pem"]` | Extra CA certificates (PEM or DER), for a license server or TLS proxy with a private company CA. |
+
+**Project and editor**
+
+These use the same keys as the JetBrains VS Code extension.
+
+| Setting | Example | What it does |
+|---|---|---|
 | `intellij.buildTool` | `"gradle"` | Which build tool to import with when a project has both Maven and Gradle files. |
 | `intellij.jdkForSymbolResolution` | `"/path/to/jdk"` | The JDK the server resolves your code against, if it picks the wrong one. |
+| `intellij.projects` | `[]` | Externally configured projects. |
+| `intellij.completion` | `{ "caseSensitivity": "firstLetter" }` | How strictly completion matches upper and lower case. |
+| `jetbrains.java.hints.types.local variable` | `false` | Inlay hint for the type of `var` variables. |
+| `jetbrains.java.hints.types.call chain` | `false` | Inlay hints for the types in a chain of method calls. |
+| `jetbrains.java.hints.settings.method parameter` | `false` | Inlay hints for parameter names at call sites. |
+| `jetbrains.java.settings.types.lambda parameter` | `false` | Inlay hints for the types of lambda parameters. |
+| `jetbrains.java.hints.collapse complex types` | `false` | Shorten long generic types in inlay hints. |
+
+The inlay hint settings are on by default and are read live. The other settings in this group are applied when the server starts.
+
+**Development**
+
+| Setting | Example | What it does |
+|---|---|---|
+| `lsp_proxy_path` | `"/path/to/java-lsp-proxy"` | Use a locally built `java-lsp-proxy` instead of the downloaded one. |
+| `intellij_server_path` | `"/path/to/server-root"` | Use your own server installation instead of the managed download. Must be the folder that contains `bin/intellij-server` and `EULA.txt`. |
+| `eula_hash` | `"0123456789abcdef"` | Only with `intellij_server_path`: the first 16 hex digits of the SHA-256 of its `EULA.txt` (`shasum -a 256 EULA.txt \| cut -c1-16`). |
+
+All of them in one block:
 
 ```jsonc
 "lsp": {
   "intellij": {
     "settings": {
+      // Required. `true` accepts the JetBrains User Agreement shipped with
+      // the server build in use, including builds installed by later updates.
       "accept_eula": true,
-      "data_sharing": "none",
-      "jvm_args": ["-Xmx1g"],
-      "intellij.buildTool": "gradle"
+
+      // Privacy and region. Defaults: "none" and no region.
+      "data_sharing": "none",       // "none" | "anonymous" | "test" | "full"
+      "region": "europe",           // africa | americas | apac | china | europe | middle_east | oceania
+
+      // License (see "License" below).
+      "license_file": "/path/to/license.key",        // INTELLIJ_SERVER_LICENSE_FILE
+      "license_server": "https://license.example",   // JETBRAINS_LICENSE_SERVER (floating licenses)
+      // Extra CA certificates (PEM or DER) the server trusts, for example
+      // the private CA of a company license server or TLS proxy.
+      "ca_certificates": ["/path/to/company-ca.pem"],
+
+      // JVM options for the server itself.
+      "jvm_args": ["-Xmx4g"],
+
+      // Where the per-project server folders go. Default: your OS cache folder.
+      "system_path": "/path/to/intellij-system",
+
+      // Update checks for the server download: "always" (default, at most
+      // once a day) | "once" | "never".
+      "check_updates": "always",
+
+      // Use a locally built java-lsp-proxy instead of the downloaded one.
+      "lsp_proxy_path": "/path/to/java-lsp-proxy",
+
+      // Use your own server installation instead of the managed download.
+      // It must point at the folder that contains bin/intellij-server and EULA.txt.
+      "intellij_server_path": "/path/to/intellij-server-root",
+      // Only needed with intellij_server_path: the first 16 hex digits of
+      // the SHA-256 of its EULA.txt (shasum -a 256 EULA.txt | cut -c1-16).
+      "eula_hash": "…",
+
+      // Server settings, using the same keys as the VS Code extension.
+      // Applied when the server starts (restart it after changing them):
+      "intellij.buildTool": "gradle",                 // when both Maven and Gradle files exist
+      "intellij.jdkForSymbolResolution": "/path/to/jdk",
+      "intellij.projects": [],                        // externally configured projects
+      "intellij.completion": { "caseSensitivity": "firstLetter" },
+      // Read live:
+      "jetbrains.java.hints.types.local variable": false
     }
   }
 }
 ```
 
-After changing a setting, run `editor: restart language server`. The complete list, including settings for a self-built proxy or your own server installation, is in [docs/intellij.md](docs/intellij.md#all-settings).
+The server itself is turned on per language, not here: see [step 4](#4-turn-intellij-on) for `Java` and [Spring Boot properties files](docs/intellij.md#spring-boot-properties-files) for `.properties` files.
 
 ## Try it
 
