@@ -16,6 +16,10 @@ use proxy_common::{send_cancel, send_lsp};
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a client may take to send its request.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest request body accepted (the extension's requests are a few KB).
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// How long to wait for the server's answer: commands that wait for a
 /// project import or a build get longer.
@@ -71,6 +75,9 @@ pub fn handle_http<W: Write + Send + 'static>(
     mut stream: std::net::TcpStream,
     channel: LspChannel<W>,
 ) {
+    if stream.set_read_timeout(Some(READ_TIMEOUT)).is_err() {
+        return;
+    }
     let mut reader = BufReader::new(&stream);
 
     let mut request_line = String::new();
@@ -83,24 +90,19 @@ pub fn handle_http<W: Write + Send + 'static>(
         return;
     }
 
-    let mut content_length = 0usize;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).is_err() {
-            return;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = trimmed.split_once(": ") {
-            if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap_or(0);
-            }
-        }
+    let Some(head) = read_head(&mut reader) else {
+        return;
+    };
+    if head.untrusted {
+        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
+        return;
+    }
+    if head.content_length > MAX_BODY_BYTES {
+        let _ = stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\n\r\n");
+        return;
     }
 
-    let mut body = vec![0u8; content_length];
+    let mut body = vec![0u8; head.content_length];
     if reader.read_exact(&mut body).is_err() {
         return;
     }
@@ -144,6 +146,52 @@ pub fn handle_http<W: Write + Send + 'static>(
         None => response,
     };
     write_response(&mut stream, &response);
+}
+
+/// What the side channel needs from a request's headers.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RequestHead {
+    content_length: usize,
+    /// The request did not come from the extension: a web page (browsers
+    /// send `Origin` with every cross-site POST) or a DNS-rebound host name.
+    /// Either could otherwise make the server run commands.
+    untrusted: bool,
+}
+
+/// Read the header lines up to the blank line; `None` if the peer went away.
+fn read_head(reader: &mut impl BufRead) -> Option<RequestHead> {
+    let mut head = RequestHead::default();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            return Some(head);
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match name.trim().to_ascii_lowercase().as_str() {
+            "content-length" => head.content_length = value.parse().unwrap_or(0),
+            "origin" => head.untrusted = true,
+            "host" => head.untrusted |= !is_loopback_host(value),
+            _ => {}
+        }
+    }
+}
+
+/// Whether a `Host` header names this machine's loopback interface.
+fn is_loopback_host(host: &str) -> bool {
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => name,
+        _ => host,
+    };
+    ["localhost", "127.0.0.1", "[::1]"]
+        .iter()
+        .any(|loopback| name.eq_ignore_ascii_case(loopback))
 }
 
 impl<W: Write> LspChannel<W> {
@@ -353,6 +401,76 @@ mod tests {
             response["error"]["message"],
             "Request to language server timed out after 5000ms."
         );
+    }
+
+    fn head_of(headers: &str) -> RequestHead {
+        read_head(&mut format!("{headers}\r\n").as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn extension_requests_are_trusted() {
+        for host in [
+            "localhost:4711",
+            "127.0.0.1:4711",
+            "[::1]:4711",
+            "LOCALHOST",
+        ] {
+            assert_eq!(
+                head_of(&format!("Host: {host}\r\nContent-Length: 12\r\n")),
+                RequestHead {
+                    content_length: 12,
+                    untrusted: false
+                }
+            );
+        }
+        assert!(!head_of("content-length:3\r\n").untrusted);
+    }
+
+    #[test]
+    fn browser_and_rebound_requests_are_untrusted() {
+        assert!(head_of("Host: localhost:4711\r\nOrigin: https://evil.example\r\n").untrusted);
+        assert!(head_of("Host: localhost:4711\r\norigin:null\r\n").untrusted);
+        assert!(head_of("Host: evil.example:4711\r\n").untrusted);
+        assert!(head_of("Host: localhost.evil.example\r\n").untrusted);
+    }
+
+    #[test]
+    fn untrusted_and_oversized_requests_never_reach_the_server() {
+        for (headers, status) in [
+            (
+                "Origin: https://evil.example\r\nContent-Length: 2\r\n",
+                "403",
+            ),
+            (
+                &format!("Content-Length: {}\r\n", MAX_BODY_BYTES + 1),
+                "413",
+            ),
+        ] {
+            let (mut client, server) = connected_streams();
+            let (writer, lsp) = connected_streams();
+            let handler = thread::spawn(move || {
+                let channel = LspChannel {
+                    writer: Arc::new(Mutex::new(writer)),
+                    pending: Arc::new(PendingResponses::new()),
+                    counter: Arc::new(AtomicU64::new(1)),
+                    owned_id_prefix: "test-".into(),
+                };
+                handle_http(server, channel);
+            });
+            write!(client, "POST / HTTP/1.1\r\n{headers}\r\n{{}}").unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            handler.join().unwrap();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{response}"
+            );
+
+            let mut forwarded = Vec::new();
+            let mut lsp = lsp;
+            lsp.read_to_end(&mut forwarded).unwrap();
+            assert!(forwarded.is_empty());
+        }
     }
 
     #[test]

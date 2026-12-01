@@ -100,7 +100,7 @@ where
     let res = fetch(
         &HttpRequest::builder()
             .method(HttpMethod::Post)
-            .url(format!("http://localhost:{port}"))
+            .url(format!("http://127.0.0.1:{port}"))
             .body(serde_json::to_string(&body).map_err(|err| err.to_string())?)
             .build()?,
     )

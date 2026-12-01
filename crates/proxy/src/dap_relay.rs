@@ -153,11 +153,26 @@ enum Direction {
 fn pump(from: &TcpStream, mut to: &TcpStream, direction: Direction) -> io::Result<()> {
     let mut reader = LspReader::new(io::BufReader::new(from));
     while let Some(raw) = reader.read_message()? {
+        if matches!(direction, Direction::ToAdapter) && !is_dap_frame(&raw) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not a DAP message",
+            ));
+        }
         let out = rewrite_message(raw, direction);
         to.write_all(&out)?;
         to.flush()?;
     }
     Ok(())
+}
+
+/// DAP frames start with their `Content-Length` header. Anything else (for
+/// example an HTTP request a web page sent to this port) ends the session
+/// instead of reaching the debugger, which can launch programs.
+fn is_dap_frame(raw: &[u8]) -> bool {
+    const HEADER: &[u8] = b"content-length:";
+    raw.get(..HEADER.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(HEADER))
 }
 
 /// Rewrites a `Source.path`, given the library cache root.
@@ -285,6 +300,16 @@ mod tests {
             message["body"]["breakpoint"]["source"]["path"],
             json!("/p/B.java")
         );
+    }
+
+    #[test]
+    fn http_requests_are_not_dap_frames() {
+        assert!(is_dap_frame(b"Content-Length: 2\r\n\r\n{}"));
+        assert!(is_dap_frame(b"content-length:2\r\n\r\n{}"));
+        assert!(!is_dap_frame(
+            b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}"
+        ));
+        assert!(!is_dap_frame(b""));
     }
 
     #[test]

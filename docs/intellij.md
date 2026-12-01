@@ -58,12 +58,15 @@ All keys are optional except `accept_eula`.
       "accept_eula": true,
 
       // Privacy and region. Defaults: "none" and no region.
-      "data_sharing": "none",       // "none" | "anonymous" | "full"
+      "data_sharing": "none",       // "none" | "anonymous" | "test" | "full"
       "region": "europe",           // africa | americas | apac | china | europe | middle_east | oceania
 
       // License (see "License" below).
       "license_file": "/path/to/license.key",        // INTELLIJ_SERVER_LICENSE_FILE
       "license_server": "https://license.example",   // JETBRAINS_LICENSE_SERVER (floating licenses)
+      // Extra CA certificates (PEM or DER) the server trusts, for example
+      // the private CA of a company license server or TLS proxy.
+      "ca_certificates": ["/path/to/company-ca.pem"],
 
       // JVM options for the server itself.
       "jvm_args": ["-Xmx4g"],
@@ -121,7 +124,9 @@ The VS Code extension activates licenses with its own UI. Zed cannot show that U
 
    On Windows the launcher is `intellij-server.exe` under `%LOCALAPPDATA%\Zed\extensions\work\java\intellij\<version>\server\bin\`.
 2. **A license key file**: set `license_file`. While it is set, the server uses only this file.
-3. **A floating license server** (companies): set `license_server`.
+3. **A floating license server** (companies): set `license_server`. If it uses a certificate from a private company CA, also set `ca_certificates`.
+
+The server also reads the variables `INTELLIJ_SERVER_LICENSE` (the key text), `INTELLIJ_SERVER_LICENSE_FILE` and `JETBRAINS_LICENSE_SERVER` from the environment Zed was started with. The settings above win over the last two.
 
 Then run `editor: restart language server` in Zed.
 
