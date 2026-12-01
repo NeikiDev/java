@@ -197,7 +197,7 @@ fn is_loopback_host(host: &str) -> bool {
 impl<W: Write> LspChannel<W> {
     /// Send an LSP request into the server's stdin and wait for its response
     /// (or a timeout/write-failure error response).
-    fn send_request(&self, method: String, params: Value, timeout: Duration) -> Value {
+    pub fn send_request(&self, method: String, params: Value, timeout: Duration) -> Value {
         let seq = self.counter.fetch_add(1, Ordering::Relaxed);
         let id = Value::String(format!("{}http-{seq}", self.owned_id_prefix));
         let rx = self.pending.register(id.clone());

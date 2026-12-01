@@ -21,7 +21,7 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 |---|---|
 | ✅ | Completion with auto import (`List (java.util)`) |
 | ✅ | IntelliJ inspections, quick fixes, rename, find references, formatting |
-| ✅ | Go to definition into the JDK and your dependencies |
+| ✅ | Go to definition into the JDK and your dependencies (classes without sources open as a signature stub) |
 | ✅ | Debugging `main` methods and single tests (also Spring Boot apps) |
 | ✅ | Spring: "Could not autowire" warnings, wrong Spring Data query methods |
 | ✅ | JPQL completion inside `@Query` |
@@ -164,7 +164,7 @@ This fork is based on [zed-extensions/java](https://github.com/zed-extensions/ja
 
 - The opt-in `intellij` language server: download, license and privacy settings, configuration
 - IntelliJ debug adapters (`intellij_jvm`, `intellij_gradle`, `intellij_bazel`) and gutter debugging of mains and tests
-- Proxy support for IntelliJ: library sources from `jar:` links, hover links, a debug relay
+- Proxy support for IntelliJ: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay
 - Completion labels that show the package (`List (java.util)`)
 - Native binaries downloaded from this repository's releases
 

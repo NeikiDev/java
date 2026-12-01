@@ -50,6 +50,12 @@ use crate::{
 
 /// File in each per-archive directory holding the server's `jar:…!/` prefix.
 const PREFIX_FILE: &str = ".jar-prefix";
+/// Suffix of the per-archive directory for class files, whose `X.java` is a
+/// stub the server generated for `X.class`.
+const CLASSES_SUFFIX: &str = "-classes";
+
+/// Asks the server for the stub source of a class file URI.
+pub type FetchClass<'a> = &'a dyn Fn(&str) -> Option<String>;
 /// Entries larger than this are not extracted (sources are small; guards
 /// against pathological archives, including entries lying about their size).
 const MAX_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
@@ -91,7 +97,9 @@ pub(crate) struct JarUri<'a> {
 }
 
 pub(crate) fn parse_jar_uri(uri: &str) -> Option<JarUri<'_>> {
-    let rest = uri.strip_prefix("jar:")?;
+    let rest = uri
+        .strip_prefix("jar:")
+        .or_else(|| uri.strip_prefix("jrt:"))?;
     let (archive_part, entry) = rest.split_once("!/")?;
     let archive = file_uri_to_path(&format!("file:{archive_part}"))?;
     let prefix = &uri[..uri.len() - entry.len()];
@@ -106,8 +114,10 @@ pub(crate) fn parse_jar_uri(uri: &str) -> Option<JarUri<'_>> {
 /// Rewrite every `jar:` URI field in `message` whose entry is a source file
 /// into the `file://` URI of its extracted copy. Returns whether anything
 /// changed.
-pub fn materialize_in(message: &mut Value, root: &Path) -> bool {
-    rewrite_fields(message, URI_KEYS, &mut |text| materialize_uri(text, root))
+pub fn materialize_in(message: &mut Value, root: &Path, classes: Option<FetchClass>) -> bool {
+    rewrite_fields(message, URI_KEYS, &mut |text| {
+        materialize(text, root, true, classes)
+    })
 }
 
 /// Rewrite cached `file://` URI fields in an editor message back to the
@@ -121,18 +131,23 @@ pub fn restore_in(message: &mut Value, root: &Path) -> bool {
 /// Extract the source behind a `jar:` URI the server issued and return its
 /// cached `file://` URI.
 pub fn materialize_uri(uri: &str, root: &Path) -> Option<String> {
-    materialize(uri, root, true)
+    materialize(uri, root, true, None)
 }
 
 /// Like [`materialize_uri`], for a `jar:` URI the proxy built itself (e.g. a
 /// normalized Javadoc link). Its spelling of the archive may differ from the
 /// server's, so it is never recorded for mapping files back.
 pub fn materialize_synthesized_uri(uri: &str, root: &Path) -> Option<String> {
-    materialize(uri, root, false)
+    materialize(uri, root, false, None)
 }
 
-fn materialize(uri: &str, root: &Path, record_prefix: bool) -> Option<String> {
-    if !uri.starts_with("jar:") || is_known_miss(uri, None) {
+fn materialize(
+    uri: &str,
+    root: &Path,
+    record_prefix: bool,
+    classes: Option<FetchClass>,
+) -> Option<String> {
+    if !is_library_uri(uri) || is_known_miss(uri, None) {
         return None;
     }
     let Some(jar) = parse_jar_uri(uri) else {
@@ -140,8 +155,9 @@ fn materialize(uri: &str, root: &Path, record_prefix: bool) -> Option<String> {
         return None;
     };
     if jar.entry.ends_with(".class") {
-        // Compiled-only library: no source to show. Left as-is for now.
-        lsp_info!("[library] no source for compiled entry {uri}");
+        return materialize_class(uri, &jar, root, classes?);
+    }
+    if uri.starts_with("jrt:") {
         remember_miss(uri, None, Miss::Permanent);
         return None;
     }
@@ -172,6 +188,57 @@ fn materialize(uri: &str, root: &Path, record_prefix: bool) -> Option<String> {
             None
         }
     }
+}
+
+/// `jar:` (archive entry) or `jrt:` (class in a JDK runtime image).
+fn is_library_uri(uri: &str) -> bool {
+    uri.starts_with("jar:") || uri.starts_with("jrt:")
+}
+
+/// A class without sources: store the stub the server generates for it as
+/// `X.java` in the archive's classes directory.
+fn materialize_class(
+    uri: &str,
+    jar: &JarUri<'_>,
+    root: &Path,
+    fetch: FetchClass,
+) -> Option<String> {
+    let relative = safe_relative_path(&jar.entry)?.with_extension("java");
+    let Some(archive) = ArchiveIdentity::of(&jar.archive) else {
+        remember_miss(uri, None, Miss::Transient);
+        return None;
+    };
+    if let Some(file_uri) = reuse_extracted(uri, archive, true) {
+        return Some(file_uri);
+    }
+    let Some(text) = fetch(uri).filter(|text| !text.is_empty()) else {
+        lsp_info!("[library] the server has no source for {uri}");
+        remember_miss(uri, Some(archive), Miss::Transient);
+        return None;
+    };
+    let archive_dir = root.join(format!("{}{CLASSES_SUFFIX}", archive_key(&jar.archive)));
+    let target = archive_dir.join(relative);
+    let stored = write_read_only(&target, text.as_bytes())
+        .and_then(|()| record_jar_prefix(&archive_dir, jar.prefix));
+    if stored.is_none() {
+        remember_miss(uri, Some(archive), Miss::Transient);
+        return None;
+    }
+    let (size, crc) = (text.len() as u64, crc32fast::hash(text.as_bytes()));
+    mark_verified(&target, archive, size, crc);
+    let file_uri = path_to_file_uri(&target);
+    remember_extracted(
+        uri,
+        Extracted {
+            archive,
+            target,
+            size,
+            crc,
+            file_uri: file_uri.clone(),
+            prefix_recorded: true,
+        },
+    );
+    Some(file_uri)
 }
 
 /// Why an entry could not be materialized.
@@ -329,11 +396,13 @@ pub fn jar_uri_for_cached(path: &Path, root: &Path) -> Option<String> {
     let relative = path.strip_prefix(root).ok()?;
     let mut components = relative.components();
     let key = components.next()?;
-    let entry: Vec<_> = components
+    let mut entry: Vec<_> = components
         .map(|component| component.as_os_str().to_string_lossy().into_owned())
         .collect();
-    if entry.is_empty() {
-        return None;
+    let is_stub = key.as_os_str().to_string_lossy().ends_with(CLASSES_SUFFIX);
+    let file_name = entry.last_mut()?;
+    if is_stub {
+        *file_name = format!("{}.class", file_name.strip_suffix(".java")?);
     }
     let prefix = read_jar_prefix(&root.join(key).join(PREFIX_FILE))?;
     let entry = entry
@@ -691,7 +760,7 @@ mod tests {
             "id": 1,
             "result": [{ "targetUri": uri, "targetRange": {} }]
         });
-        assert!(materialize_in(&mut response, &root));
+        assert!(materialize_in(&mut response, &root, None));
         let file_uri = response["result"][0]["targetUri"]
             .as_str()
             .unwrap()
@@ -883,7 +952,7 @@ mod tests {
                 "items": [{ "uri": uri }]
             }
         });
-        assert!(materialize_in(&mut message, &root));
+        assert!(materialize_in(&mut message, &root, None));
         assert_eq!(message["result"]["newText"], json!(uri));
         assert_eq!(message["result"]["insertText"], json!(uri));
         assert_ne!(message["result"]["items"][0]["uri"], json!(uri));
@@ -902,12 +971,58 @@ mod tests {
             { "uri": "plain text with jar: inside" },
         ]);
         let before = message.clone();
-        assert!(!materialize_in(&mut message, &root));
+        assert!(!materialize_in(&mut message, &root, None));
         assert_eq!(message, before);
         assert!(is_known_miss(
             &jar_uri(&archive, "a/Missing.java"),
             ArchiveIdentity::of(&archive)
         ));
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn classes_without_sources_become_server_stubs() {
+        let dir = temp_dir("stub");
+        let root = dir.join("cache");
+        let archive = dir.join("lib.jar");
+        make_zip(&archive, &[("a/B.class", "\u{ca}\u{fe}")]);
+        let jdk = dir.join("jdk");
+        fs::create_dir_all(&jdk).unwrap();
+        let class_uri = jar_uri(&archive, "a/B.class");
+        let runtime_uri = format!(
+            "jrt:{}!/java.base/java/util/Optional.class",
+            path_to_file_uri(&jdk).strip_prefix("file:").unwrap()
+        );
+        let fetched = std::cell::RefCell::new(Vec::new());
+        let fetch = |uri: &str| {
+            fetched.borrow_mut().push(uri.to_string());
+            Some(format!("// stub of {uri}"))
+        };
+
+        let mut message = json!([{ "uri": class_uri }, { "targetUri": runtime_uri }]);
+        assert!(materialize_in(&mut message, &root, Some(&fetch)));
+        let stub = file_uri_to_path(message[0]["uri"].as_str().unwrap()).unwrap();
+        assert!(stub.ends_with("a/B.java"), "{}", stub.display());
+        assert_eq!(
+            fs::read_to_string(&stub).unwrap(),
+            format!("// stub of {class_uri}")
+        );
+        let runtime = file_uri_to_path(message[1]["targetUri"].as_str().unwrap()).unwrap();
+        assert!(runtime.ends_with("java.base/java/util/Optional.java"));
+
+        // The editor's requests on a stub reach the server as the class URI.
+        assert_eq!(jar_uri_for_cached(&stub, &root), Some(class_uri.clone()));
+        assert_eq!(
+            jar_uri_for_cached(&runtime, &root),
+            Some(runtime_uri.clone())
+        );
+
+        // Asked once per class; without a server connection nothing changes.
+        let mut again = json!({ "uri": class_uri });
+        assert!(materialize_in(&mut again, &root, Some(&fetch)));
+        assert_eq!(fetched.borrow().len(), 2);
+        let mut offline = json!({ "uri": jar_uri(&archive, "a/C.class") });
+        assert!(!materialize_in(&mut offline, &root, None));
         remove_dir(&dir);
     }
 

@@ -16,7 +16,11 @@ use std::{
 
 use serde_json::Value;
 
-use crate::{library_sources, lsp_warn, navigation_links, output::Output};
+use crate::{
+    library_sources::{self, FetchClass},
+    lsp_warn, navigation_links,
+    output::Output,
+};
 
 /// Archives are locked individually, so workers extract from different
 /// archives in parallel.
@@ -32,10 +36,10 @@ pub struct Job {
 
 impl Job {
     /// Rewrite the message; the frame to send to the editor.
-    pub fn finish(mut self, root: &Path) -> Finished {
+    pub fn finish(mut self, root: &Path, classes: Option<FetchClass>) -> Finished {
         let mut changed = false;
         if self.has_jar_uri {
-            changed |= library_sources::materialize_in(&mut self.message, root);
+            changed |= library_sources::materialize_in(&mut self.message, root, classes);
         }
         if self.has_nav_link {
             changed |= navigation_links::rewrite_in(&mut self.message, root);
@@ -59,18 +63,25 @@ pub struct LibraryJobs {
 }
 
 impl LibraryJobs {
-    pub fn start(output: Output, root: &'static Path) -> Self {
+    /// `fetch_class` asks the server for a class file's stub source; it
+    /// blocks, which is why only the workers use it.
+    pub fn start(
+        output: Output,
+        root: &'static Path,
+        fetch_class: impl Fn(&str) -> Option<String> + Clone + Send + 'static,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel::<Job>();
         let receiver = Arc::new(Mutex::new(receiver));
         for _ in 0..WORKERS {
             let receiver = Arc::clone(&receiver);
             let output = output.clone();
+            let fetch_class = fetch_class.clone();
             let spawned = thread::Builder::new()
                 .name("intellij-library".into())
                 .spawn(move || loop {
                     let job = receiver.lock().unwrap().recv();
                     let Ok(job) = job else { break };
-                    match job.finish(root) {
+                    match job.finish(root, Some(&fetch_class)) {
                         Finished::Raw(raw) => output.send_raw(raw),
                         Finished::Value(message) => output.send_value(&message),
                     };
@@ -126,7 +137,11 @@ mod tests {
         zip.finish().unwrap();
 
         let (frames, received) = mpsc::channel();
-        let jobs = LibraryJobs::start(Output::start_with_writer(ChannelWriter(frames)), root);
+        let jobs = LibraryJobs::start(
+            Output::start_with_writer(ChannelWriter(frames)),
+            root,
+            |_| None,
+        );
         let uri = format!("jar://{}!/a/A.java", archive.display());
         let message = json!({ "jsonrpc": "2.0", "id": 1, "result": { "uri": uri } });
         let raw = encode_lsp(&message).into_bytes();

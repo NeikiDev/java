@@ -145,7 +145,9 @@ The server runs on its own bundled Java runtime, so you do not need a special JD
 
 Go to definition into the JDK or a dependency opens its source code. The proxy extracts the file from the source archive (`src.zip` of the JDK, `*-sources.jar` of a dependency) into a read-only cache in your temp folder (`intellij_library_sources-<uid>/`). Your OS cleans it up.
 
-Links inside hover documentation open in Zed. Libraries without a sources jar are not decompiled yet.
+A class without sources (a dependency that has no sources jar, or a JDK without `src.zip`) opens as a stub the server generates from the class file: all declarations and signatures, but no method bodies (`/* compiled code */`). Hover, go to definition and the outline work inside the stub.
+
+Links inside hover documentation open in Zed, except links to classes without sources, which are shown as plain text.
 
 ## Debugging and tests
 
@@ -201,7 +203,7 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 - Diagnostics and IntelliJ inspections, for example raw types and unused variables
 - Quick fixes and code actions
 - Hover documentation, go to definition, find references, rename, formatting, inlay hints
-- Go to definition into the JDK and into dependencies with sources
+- Go to definition into the JDK and into dependencies, with sources where they exist and a signature stub where they do not
 - Debugging of `main` methods and of single tests, including Spring Boot apps
 - Spring: missing beans ("Could not autowire. No beans of 'X' type found")
 - Spring Data: wrong property names in derived queries (`findByMail` → "Cannot resolve property 'mail'")
@@ -214,7 +216,7 @@ These are limits of the JetBrains server, not of Zed or this extension:
 - Spring Data: completion of query method names from entity fields (`findByEmailAndActive…`)
 - Spring: no warning for unknown properties in `@Value("${...}")`
 - Completion in `application.properties` / `application.yml` (the server is only used for Java files)
-- Decompiling libraries that have no sources jar
+- Method bodies of classes without sources (the server only produces signature stubs, it does not run a full decompiler)
 
 If you miss one of these, ask JetBrains for it, since they want feedback on the extension.
 

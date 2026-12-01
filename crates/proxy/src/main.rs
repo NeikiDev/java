@@ -43,6 +43,9 @@ use std::{
     thread,
 };
 
+/// How long a worker waits for the server to generate a class stub.
+const CLASS_STUB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Part of every proxy-owned request id (`<proxy id>-proxy-<kind>-<n>`).
 const OWNED_ID_MARKER: &str = "-proxy-";
 
@@ -203,11 +206,23 @@ fn main() {
             owned_id_prefix.clone(),
         ),
     };
+    let id_counter = Arc::new(AtomicU64::new(1));
+    let http_channel = LspChannel {
+        writer: Arc::clone(&child_stdin),
+        pending: Arc::clone(&pending),
+        counter: Arc::clone(&id_counter),
+        owned_id_prefix: owned_id_prefix.as_str().into(),
+    };
     let library = match server_mode() {
         ServerMode::Jdtls => None,
         ServerMode::Intellij => {
             library_sources::init_cache_root();
-            library_sources::cache_root().map(|root| LibraryJobs::start(output.clone(), root))
+            let channel = http_channel.clone();
+            library_sources::cache_root().map(|root| {
+                LibraryJobs::start(output.clone(), root, move |uri| {
+                    fetch_class_stub(&channel, uri)
+                })
+            })
         }
     };
 
@@ -224,7 +239,6 @@ fn main() {
     fs::write(&port_file, port.to_string()).unwrap();
     lsp_info!("HTTP server listening on 127.0.0.1:{port}");
 
-    let id_counter = Arc::new(AtomicU64::new(1));
     let job_counter = Arc::new(AtomicU64::new(1));
 
     // Track requests whose responses may contain jdt:// URIs so they can be
@@ -263,12 +277,6 @@ fn main() {
     let stdout_thread = thread::spawn(move || run_jdtls_output(child_stdout, stdout_context));
 
     // --- Thread 3: HTTP server for extension requests ---
-    let http_channel = LspChannel {
-        writer: Arc::clone(&child_stdin),
-        pending: Arc::clone(&pending),
-        counter: Arc::clone(&id_counter),
-        owned_id_prefix: owned_id_prefix.as_str().into(),
-    };
     let http_alive = Arc::clone(&alive);
     thread::spawn(move || {
         for stream in listener.incoming() {
@@ -684,7 +692,7 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     // Only the proxy's own requests are tracked here; their ids all carry
     // the owned prefix (`<proxy id>-proxy-`).
     let has_id = raw_has_id(&raw) && contains_subslice(&raw, OWNED_ID_MARKER.as_bytes());
-    let has_jar_uri = contains_subslice(&raw, b"\"jar:");
+    let has_jar_uri = contains_subslice(&raw, b"\"jar:") || contains_subslice(&raw, b"\"jrt:");
     let has_nav_link = navigation_links::may_contain_links(&raw);
     if !has_id && !has_jar_uri && !has_nav_link {
         return OutputRoute::Raw(raw);
@@ -713,10 +721,24 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
             }
         }
     }
-    match job.finish(root) {
+    match job.finish(root, None) {
         Finished::Raw(raw) => OutputRoute::Raw(raw),
         Finished::Value(message) => OutputRoute::Value(message),
     }
+}
+
+/// The stub source the IntelliJ server generates for a class file
+/// (`workspace/textDocumentContent`, which it offers for `jar:` and `jrt:`).
+fn fetch_class_stub<W: Write>(channel: &LspChannel<W>, uri: &str) -> Option<String> {
+    let response = channel.send_request(
+        "workspace/textDocumentContent".into(),
+        json!({ "uri": uri }),
+        CLASS_STUB_TIMEOUT,
+    );
+    response
+        .pointer("/result/text")?
+        .as_str()
+        .map(str::to_string)
 }
 
 // --- Utilities ---
