@@ -248,10 +248,7 @@ impl EditorChannelInner {
 mod tests {
     use super::*;
 
-    /// Wrap a JSON body in LSP framing the way the language server transmits it.
-    fn frame(body: &str) -> Vec<u8> {
-        format!("Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
-    }
+    use proxy_common::test_util::frame;
 
     #[test]
     fn detects_injected_response_with_string_id() {

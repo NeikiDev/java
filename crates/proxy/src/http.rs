@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -10,44 +10,32 @@ use std::{
 };
 
 use crate::pending::PendingResponses;
-use proxy_common::encode_lsp;
+use proxy_common::contract::ProxyRequest;
+use proxy_common::{send_cancel, send_lsp};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 
-#[derive(Deserialize)]
-struct HttpBody {
-    method: String,
-    params: Value,
-}
-
-impl HttpBody {
-    fn timeout(&self) -> Duration {
-        if self.method == "workspace/executeCommand"
-            && self.params["command"] == "java.project.getAll"
-        {
-            return STARTUP_TIMEOUT;
+/// How long to wait for the server's answer: commands that wait for a
+/// project import or a build get longer.
+fn timeout_for(request: &ProxyRequest) -> Duration {
+    if request.method != "workspace/executeCommand" {
+        return DEFAULT_TIMEOUT;
+    }
+    match request.params["command"].as_str() {
+        Some("java.project.getAll" | "start_debug_server" | "intellij.jvm.discoverTestsInFile") => {
+            STARTUP_TIMEOUT
         }
-        if self.method == "workspace/executeCommand"
-            && self
-                .params
-                .get("command")
-                .and_then(Value::as_str)
-                .is_some_and(|command| {
-                    matches!(
-                        command,
-                        "vscode.java.buildWorkspace"
-                            | "java.reloadBundles"
-                            | "vscode.java.test.findTestTypesAndMethods"
-                            | "vscode.java.test.junit.argument"
-                    )
-                })
-        {
-            BUILD_TIMEOUT
-        } else {
-            DEFAULT_TIMEOUT
-        }
+        Some(
+            "vscode.java.buildWorkspace"
+            | "java.reloadBundles"
+            | "vscode.java.test.findTestTypesAndMethods"
+            | "vscode.java.test.junit.argument"
+            | "intellij.build"
+            | "intellij.jvm.resolveTestLaunch",
+        ) => BUILD_TIMEOUT,
+        _ => DEFAULT_TIMEOUT,
     }
 }
 
@@ -59,12 +47,29 @@ struct LspRequest {
     params: Value,
 }
 
-pub fn handle_http(
+/// How the proxy talks to the server: requests are written to its stdin
+/// with proxy-owned ids, and their responses are routed back via `pending`.
+pub struct LspChannel<W> {
+    pub writer: Arc<Mutex<W>>,
+    pub pending: Arc<PendingResponses>,
+    pub counter: Arc<AtomicU64>,
+    pub owned_id_prefix: Arc<str>,
+}
+
+impl<W> Clone for LspChannel<W> {
+    fn clone(&self) -> Self {
+        Self {
+            writer: Arc::clone(&self.writer),
+            pending: Arc::clone(&self.pending),
+            counter: Arc::clone(&self.counter),
+            owned_id_prefix: Arc::clone(&self.owned_id_prefix),
+        }
+    }
+}
+
+pub fn handle_http<W: Write + Send + 'static>(
     mut stream: std::net::TcpStream,
-    writer: Arc<Mutex<impl Write>>,
-    pending: Arc<PendingResponses>,
-    counter: Arc<AtomicU64>,
-    owned_id_prefix: &str,
+    channel: LspChannel<W>,
 ) {
     let mut reader = BufReader::new(&stream);
 
@@ -100,7 +105,7 @@ pub fn handle_http(
         return;
     }
 
-    let req: HttpBody = match serde_json::from_slice(&body) {
+    let req: ProxyRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(_) => {
             let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
@@ -129,63 +134,101 @@ pub fn handle_http(
         return;
     }
 
-    let seq = counter.fetch_add(1, Ordering::Relaxed);
-    let id = Value::String(format!("{owned_id_prefix}http-{seq}"));
-    let rx = pending.register(id.clone());
-    let timeout = req.timeout();
-
-    let lsp_req = LspRequest {
-        jsonrpc: "2.0",
-        id: id.clone(),
-        method: req.method,
-        params: req.params,
+    let timeout = timeout_for(&req);
+    let debug_server_params = (req.method == "workspace/executeCommand"
+        && req.params["command"] == "start_debug_server")
+        .then(|| req.params.clone());
+    let response = channel.send_request(req.method, req.params, timeout);
+    let response = match debug_server_params {
+        Some(params) => relay_debug_server(response, params, channel),
+        None => response,
     };
-    let encoded = encode_lsp(&lsp_req);
-    let request_sent = {
-        let mut w = writer.lock().unwrap();
-        w.write_all(encoded.as_bytes()).is_ok() && w.flush().is_ok()
-    };
+    write_response(&mut stream, &response);
+}
 
-    let response = if request_sent {
-        match rx.recv_timeout(timeout) {
-            Ok(resp) => resp,
-            Err(_) => {
-                pending.remove(&id);
-                let cancel = encode_lsp(&serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "$/cancelRequest",
-                    "params": { "id": id }
-                }));
-                let mut w = writer.lock().unwrap();
-                let _ = w.write_all(cancel.as_bytes());
-                let _ = w.flush();
+impl<W: Write> LspChannel<W> {
+    /// Send an LSP request into the server's stdin and wait for its response
+    /// (or a timeout/write-failure error response).
+    fn send_request(&self, method: String, params: Value, timeout: Duration) -> Value {
+        let seq = self.counter.fetch_add(1, Ordering::Relaxed);
+        let id = Value::String(format!("{}http-{seq}", self.owned_id_prefix));
+        let rx = self.pending.register(id.clone());
 
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": {
-                        "code": -32803,
-                        "message": format!(
-                            "Request to language server timed out after {}ms.",
-                            timeout.as_millis()
-                        )
-                    }
-                })
-            }
+        let lsp_req = LspRequest {
+            jsonrpc: "2.0",
+            id: id.clone(),
+            method,
+            params,
+        };
+        if !send_lsp(&self.writer, &lsp_req) {
+            self.pending.remove(&id);
+            return serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32603,
+                    "message": "Failed to write request to language server."
+                }
+            });
         }
-    } else {
-        pending.remove(&id);
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {
-                "code": -32603,
-                "message": "Failed to write request to language server."
-            }
+        rx.recv_timeout(timeout).unwrap_or_else(|_| {
+            self.pending.remove(&id);
+            send_cancel(&self.writer, &id);
+
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32803,
+                    "message": format!(
+                        "Request to language server timed out after {}ms.",
+                        timeout.as_millis()
+                    )
+                }
+            })
+        })
+    }
+}
+
+fn result_port(response: &Value) -> Option<u16> {
+    response["result"]
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+}
+
+/// Put the IntelliJ debugger behind [`crate::dap_relay`], which rewrites its
+/// URI source paths into the file paths Zed needs: the editor is handed the
+/// relay's port instead of the adapter's. Zed restarts a session by
+/// reconnecting to that same port, so the relay asks the server for a fresh
+/// debug server (re-sending this request) for every later connection.
+fn relay_debug_server<W: Write + Send + 'static>(
+    mut response: Value,
+    params: Value,
+    channel: LspChannel<W>,
+) -> Value {
+    let Some(adapter_port) = result_port(&response) else {
+        return response;
+    };
+    let reopen = move || {
+        let response = channel.send_request(
+            "workspace/executeCommand".into(),
+            params.clone(),
+            STARTUP_TIMEOUT,
+        );
+        result_port(&response).ok_or_else(|| {
+            std::io::Error::other(format!(
+                "start_debug_server failed: {}",
+                response.get("error").unwrap_or(&Value::Null)
+            ))
         })
     };
-
-    write_response(&mut stream, &response);
+    match crate::dap_relay::start(adapter_port, reopen) {
+        Ok(relay_port) => response["result"] = relay_port.into(),
+        Err(error) => {
+            crate::lsp_warn!("Cannot start the debug relay, connecting directly: {error}");
+        }
+    }
+    response
 }
 
 fn write_response(stream: &mut std::net::TcpStream, response: &Value) {
@@ -222,13 +265,13 @@ mod tests {
             let pending = Arc::new(PendingResponses::new());
             let handler_pending = pending.clone();
             let handler = thread::spawn(move || {
-                handle_http(
-                    server,
-                    Arc::new(Mutex::new(writer)),
-                    handler_pending,
-                    Arc::new(AtomicU64::new(1)),
-                    "test-",
-                );
+                let channel = LspChannel {
+                    writer: Arc::new(Mutex::new(writer)),
+                    pending: handler_pending,
+                    counter: Arc::new(AtomicU64::new(1)),
+                    owned_id_prefix: "test-".into(),
+                };
+                handle_http(server, channel);
             });
             let body = json!({ "method": method, "params": params }).to_string();
             write!(
@@ -314,11 +357,11 @@ mod tests {
 
     #[test]
     fn build_command_in_another_method_keeps_the_default_timeout() {
-        let request = HttpBody {
+        let request = ProxyRequest {
             method: "textDocument/hover".into(),
             params: json!({ "command": "vscode.java.buildWorkspace" }),
         };
 
-        assert_eq!(request.timeout(), DEFAULT_TIMEOUT);
+        assert_eq!(timeout_for(&request), DEFAULT_TIMEOUT);
     }
 }

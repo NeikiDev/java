@@ -1,0 +1,39 @@
+# Spring Boot + JPA with the IntelliJ LSP: test checklist
+
+Undo each "break it" edit after checking it. Items marked "known gap" are limits of the JetBrains server, see `docs/intellij.md` in the repository.
+
+## Import
+- [ ] Maven import finishes (LSP log, `intellij`), no red squiggles on `org.springframework...` imports
+
+## Spring Data JPA (`CustomerRepository.java`)
+- [ ] Completion while typing a new method: `List<Customer> findBy` suggests `Name`, `Email`, `Active`, `Orders`. Known gap: the server does not offer this yet
+- [ ] Break it: rename `findByEmail` to `findByMail`, expect an error on the unknown property
+- [ ] Completion inside `@Query`: after `c.` suggests `name`, `email`, `active`, `orders`
+- [ ] Break it: in `searchByName` change `c.name` to `c.nme`, expect a JPQL error
+- [ ] Break it: change `:name` to `:nam` in the query, expect a parameter mismatch
+- [ ] Go to definition on `Customer` inside the JPQL string
+
+## JPA entities (`Customer.java`, `PurchaseOrder.java`)
+- [ ] Break it: change `mappedBy = "customer"` to `mappedBy = "owner"`, expect an error
+- [ ] Break it: remove `@Id` from `PurchaseOrder`, expect an entity error
+
+## Spring beans
+- [ ] Break it: remove `@Service` from `CustomerService`, expect "no bean found" on the controller constructor
+- [ ] Break it: change `${shop.greeting}` to `${shop.greting}`, expect an unresolved property warning. Known gap: the server does not report this yet
+- [ ] Go to definition / hover on `${shop.greeting}` goes to `application.properties`
+- [ ] Hover on `@Transactional`, `@RestController` shows Javadoc from Spring sources
+
+## Web
+- [ ] Break it: `@RequestParam String nme` in `search`, nothing should break (sanity check, no false positives)
+- [ ] Find references on `CustomerService.register` finds the controller
+
+## application.properties
+- [ ] Completion for `spring.jpa.` keys: expected to be missing. The official client only sends Java, Kotlin and XML to the server; in VS Code, properties support comes from the separate Spring Tools extension
+
+## Run and debug
+- [ ] Gutter Debug on `ShopApplication.main` starts the app (log shows Hibernate SQL)
+- [ ] `curl localhost:8080/api/customers` returns Ada and Grace
+- [ ] Breakpoint in `CustomerController.active` is hit by the curl call, variables visible
+- [ ] Step into `service.activeCustomers()` and into the Spring Data proxy call
+- [ ] Gutter Debug on `CustomerRepositoryTest.findBigSpenders` runs the test
+- [ ] Stop the debug session, port 8080 is free again (`lsof -i :8080`)

@@ -1,22 +1,34 @@
 mod completions;
+mod dap_relay;
 mod decompile;
 mod http;
+mod json_walk;
+mod library_jobs;
+mod library_sources;
 mod log;
+mod navigation_cache;
+mod navigation_links;
 mod output;
 mod pending;
+mod tcp;
 mod test_runner;
+mod user_temp;
 
 use completions::{process_completions, sanitize_resolved_completion};
 use decompile::{DecompileCoordinator, Priority, RewriteJob, RewriteMode, SharedWriter};
-use http::handle_http;
+use http::{handle_http, LspChannel};
+use library_jobs::{Finished, Job, LibraryJobs};
+use navigation_cache::Foreign;
 use output::Output;
 use pending::PendingResponses;
+use proxy_common::contract::{
+    sha1_hex, ServerMode, DECOMPILED_DIR, LIBRARY_SOURCES_DIR, SERVER_MODE_ENV,
+};
 use proxy_common::{
-    contains_subslice, encode_lsp, file_uri_to_path, parse_lsp_content, raw_has_id,
+    contains_subslice, encode_lsp, file_uri_to_path, parse_lsp_content, raw_has_id, send_cancel,
     spawn_parent_monitor, LspReader,
 };
 use serde_json::{json, Value};
-use sha1::{Digest, Sha1};
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
@@ -30,6 +42,14 @@ use std::{
     },
     thread,
 };
+
+/// Part of every proxy-owned request id (`<proxy id>-proxy-<kind>-<n>`).
+const OWNED_ID_MARKER: &str = "-proxy-";
+
+fn server_mode() -> ServerMode {
+    static MODE: OnceLock<ServerMode> = OnceLock::new();
+    *MODE.get_or_init(|| ServerMode::from_env_value(env::var(SERVER_MODE_ENV).ok().as_deref()))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RewriteKind {
@@ -102,6 +122,9 @@ struct StdoutContext {
     output: Output,
     suppressed: SharedSuppressedResponses,
     latest_workspace: LatestWorkspaceJob,
+    /// IntelliJ mode: workers rewriting responses that reference library
+    /// sources.
+    library: Option<LibraryJobs>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,30 +158,24 @@ fn main() {
 
     lsp_info!("java-lsp-proxy starting: bin={bin}, workdir={workdir}");
 
-    let proxy_id = hex_encode(
-        env::current_dir()
-            .unwrap()
-            .to_string_lossy()
-            .trim_end_matches('/'),
-    );
+    let workspace = env::current_dir().unwrap().to_string_lossy().into_owned();
+    let proxy_id = sha1_hex(workspace.trim_end_matches('/'));
 
-    // Spawn JDTLS (use shell on Windows for .bat files)
+    // Spawn the server (through the shell on Windows for .bat/.cmd files).
+    #[cfg(windows)]
+    let mut cmd = if bin.ends_with(".bat") || bin.ends_with(".cmd") {
+        let mut shell = Command::new("cmd");
+        shell.arg("/C").arg(bin);
+        shell
+    } else {
+        Command::new(bin)
+    };
+    #[cfg(not(windows))]
     let mut cmd = Command::new(bin);
     cmd.args(child_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-
-    #[cfg(windows)]
-    if bin.ends_with(".bat") || bin.ends_with(".cmd") {
-        cmd = Command::new("cmd");
-        cmd.arg("/C")
-            .arg(bin)
-            .args(child_args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-    }
 
     let mut child = cmd.spawn().unwrap_or_else(|e| {
         eprintln!("Failed to spawn {bin}: {e}");
@@ -166,27 +183,45 @@ fn main() {
         process::exit(1);
     });
 
-    lsp_info!("JDTLS process spawned (pid={})", child.id());
+    lsp_info!("{:?} process spawned (pid={})", server_mode(), child.id());
 
     let child_stdin: SharedWriter = Arc::new(Mutex::new(Box::new(child.stdin.take().unwrap())));
     let child_stdout = child.stdout.take().unwrap();
     let alive = Arc::new(AtomicBool::new(true));
 
-    let owned_id_prefix = format!("{proxy_id}-proxy-");
+    let owned_id_prefix = format!("{proxy_id}{OWNED_ID_MARKER}");
     let pending = Arc::new(PendingResponses::new());
-    let decompile = DecompileCoordinator::new(
-        Arc::clone(&child_stdin),
-        Arc::clone(&pending),
-        owned_id_prefix.clone(),
-    );
+    let decompile = match server_mode() {
+        ServerMode::Jdtls => DecompileCoordinator::new(
+            Arc::clone(&child_stdin),
+            Arc::clone(&pending),
+            owned_id_prefix.clone(),
+        ),
+        ServerMode::Intellij => DecompileCoordinator::inactive(
+            Arc::clone(&child_stdin),
+            Arc::clone(&pending),
+            owned_id_prefix.clone(),
+        ),
+    };
+    let library = match server_mode() {
+        ServerMode::Jdtls => None,
+        ServerMode::Intellij => {
+            library_sources::init_cache_root();
+            library_sources::cache_root().map(|root| LibraryJobs::start(output.clone(), root))
+        }
+    };
 
+    // Side channel for the extension's LSP requests (src/lsp.rs): JDTLS
+    // class-path/main-class/debug-session queries, and the IntelliJ server's
+    // `start_debug_server`. Loopback only; the port file is per server so a
+    // JDTLS and an IntelliJ proxy on the same worktree do not collide.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-
-    let port_file = Path::new(workdir).join("proxy").join(&proxy_id);
+    let port_file = Path::new(workdir)
+        .join("proxy")
+        .join(server_mode().port_file_name(&workspace));
     fs::create_dir_all(port_file.parent().unwrap()).unwrap();
     fs::write(&port_file, port.to_string()).unwrap();
-
     lsp_info!("HTTP server listening on 127.0.0.1:{port}");
 
     let id_counter = Arc::new(AtomicU64::new(1));
@@ -223,29 +258,26 @@ fn main() {
         output: output.clone(),
         suppressed: Arc::clone(&suppressed_responses),
         latest_workspace: Arc::clone(&latest_workspace_job),
+        library,
     };
     let stdout_thread = thread::spawn(move || run_jdtls_output(child_stdout, stdout_context));
 
     // --- Thread 3: HTTP server for extension requests ---
-    let http_writer = Arc::clone(&child_stdin);
-    let http_pending = Arc::clone(&pending);
+    let http_channel = LspChannel {
+        writer: Arc::clone(&child_stdin),
+        pending: Arc::clone(&pending),
+        counter: Arc::clone(&id_counter),
+        owned_id_prefix: owned_id_prefix.as_str().into(),
+    };
     let http_alive = Arc::clone(&alive);
-    let http_id_counter = Arc::clone(&id_counter);
-    let http_owned_id_prefix = owned_id_prefix.clone();
     thread::spawn(move || {
         for stream in listener.incoming() {
             if !http_alive.load(Ordering::Relaxed) {
                 break;
             }
             let Ok(stream) = stream else { continue };
-            let writer = Arc::clone(&http_writer);
-            let pend = Arc::clone(&http_pending);
-            let counter = Arc::clone(&http_id_counter);
-            let owned_id_prefix = http_owned_id_prefix.clone();
-
-            thread::spawn(move || {
-                handle_http(stream, writer, pend, counter, &owned_id_prefix);
-            });
+            let channel = http_channel.clone();
+            thread::spawn(move || handle_http(stream, channel));
         }
     });
 
@@ -269,7 +301,7 @@ fn main() {
     };
     alive.store(false, Ordering::Relaxed);
     let _ = stdout_thread.join();
-    lsp_info!("JDTLS process exited: {status:?}");
+    lsp_info!("{:?} process exited: {status:?}", server_mode());
     pending.clear();
     decompile.shutdown();
     output.shutdown();
@@ -285,6 +317,20 @@ fn run_zed_input(context: StdinContext) {
             Ok(Some(raw)) => raw,
             Ok(None) | Err(_) => break,
         };
+        if server_mode() == ServerMode::Intellij {
+            match route_intellij_input(raw) {
+                IntellijInput::Forward(raw) => {
+                    if !write_to_jdtls(&context.writer, &raw) {
+                        break;
+                    }
+                }
+                IntellijInput::Respond(response) => {
+                    context.output.send_value(&response);
+                }
+                IntellijInput::Drop => {}
+            }
+            continue;
+        }
         let raw = if raw_has_id(&raw) {
             rewrite_request_uri(raw)
         } else {
@@ -301,22 +347,37 @@ fn run_zed_input(context: StdinContext) {
 
 fn route_zed_message(context: &StdinContext, raw: &[u8]) -> InputRoute {
     let has_id = raw_has_id(raw);
-    if !has_id && !contains_subslice(raw, b"$/cancelRequest") {
-        // Editor notifications carry no id. Decompiled-source worktrees must not
-        // leak didOpen/didChange/didSave/didClose into JDTLS: those documents
-        // live under /tmp/jdtls_decompiled and only exist as a navigation target.
-        if contains_subslice(raw, b"jdtls_decompiled") {
-            if let Some(message) = parse_lsp_content(raw) {
-                if is_decompiled_document_notification(&message) {
-                    return InputRoute::Consumed;
-                }
-            }
-        }
+    let has_decompiled_file = contains_subslice(raw, DECOMPILED_DIR.as_bytes());
+    let has_library_file = contains_subslice(raw, LIBRARY_SOURCES_DIR.as_bytes());
+    if !has_id
+        && !has_decompiled_file
+        && !has_library_file
+        && !contains_subslice(raw, b"$/cancelRequest")
+    {
         return InputRoute::Forward;
     }
     let Some(message) = parse_lsp_content(raw) else {
         return InputRoute::Forward;
     };
+    // Decompiled sources only exist as navigation targets: JDTLS must not
+    // see their didOpen/didChange/didSave/didClose.
+    if has_decompiled_file
+        && navigation_cache::is_lifecycle_notification_in(&message, DECOMPILED_DIR)
+    {
+        return InputRoute::Consumed;
+    }
+    // Library sources extracted for the IntelliJ server are another server's
+    // cache.
+    if has_library_file {
+        match navigation_cache::route_foreign(&message, LIBRARY_SOURCES_DIR) {
+            Some(Foreign::Drop) => return InputRoute::Consumed,
+            Some(Foreign::Respond(response)) => {
+                context.output.send_value(&response);
+                return InputRoute::Consumed;
+            }
+            None => {}
+        }
+    }
     if message.get("method").and_then(Value::as_str) == Some("$/cancelRequest") {
         return route_zed_cancellation(context, &message);
     }
@@ -330,7 +391,7 @@ fn route_zed_message(context: &StdinContext, raw: &[u8]) -> InputRoute {
 /// file back to their original `jdt://` URI before forwarding to JDTLS. This is
 /// what makes further navigation *inside* a decompiled class work.
 fn rewrite_request_uri(raw: Vec<u8>) -> Vec<u8> {
-    if !contains_subslice(&raw, b"jdtls_decompiled") {
+    if !contains_subslice(&raw, DECOMPILED_DIR.as_bytes()) {
         return raw;
     }
     let Some(mut message) = parse_lsp_content(&raw) else {
@@ -352,28 +413,6 @@ fn rewrite_request_uri(raw: Vec<u8>) -> Vec<u8> {
 
     *message.pointer_mut("/params/textDocument/uri").unwrap() = Value::String(jdt_uri);
     encode_lsp(&message).into_bytes()
-}
-
-/// Whether an editor notification concerns a decompiled-source document whose
-/// lifecycle JDTLS must not observe.
-fn is_decompiled_document_notification(message: &Value) -> bool {
-    let Some(method) = message.get("method").and_then(Value::as_str) else {
-        return false;
-    };
-    if !matches!(
-        method,
-        "textDocument/didOpen"
-            | "textDocument/didChange"
-            | "textDocument/didSave"
-            | "textDocument/didClose"
-    ) {
-        return false;
-    }
-
-    message
-        .pointer("/params/textDocument/uri")
-        .and_then(Value::as_str)
-        .is_some_and(|uri| uri.contains("jdtls_decompiled"))
 }
 
 fn route_zed_cancellation(context: &StdinContext, message: &Value) -> InputRoute {
@@ -432,7 +471,7 @@ fn supersede_workspace_job(context: &StdinContext, token: u64) {
     let (suppressed, active) = retire_request_token(&context.tracked, &context.active, previous);
     if let Some(id) = suppressed {
         context.suppressed.lock().unwrap().insert(id.clone());
-        cancel_jdtls_request(&context.writer, &id);
+        send_cancel(&context.writer, &id);
     }
     if active {
         context.decompile.cancel(previous);
@@ -461,6 +500,9 @@ fn run_jdtls_output(reader: impl io::Read, context: StdoutContext) {
 }
 
 fn route_jdtls_message(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
+    if server_mode() == ServerMode::Intellij {
+        return route_intellij_output(context, raw);
+    }
     // Notifications cannot be responses that the proxy needs to intercept.
     if !raw_has_id(&raw) {
         return OutputRoute::Raw(raw);
@@ -587,11 +629,97 @@ fn queue_rewrite_response(
     OutputRoute::Consumed
 }
 
-// --- Utilities ---
+// --- IntelliJ mode ---
 
-fn hex_encode(s: &str) -> String {
-    hex::encode(Sha1::digest(s.as_bytes()))
+/// What to do with an editor message in IntelliJ mode.
+#[derive(Debug, PartialEq)]
+enum IntellijInput {
+    Forward(Vec<u8>),
+    /// Answer the editor directly; the server never sees the request.
+    Respond(Value),
+    Drop,
 }
+
+/// Editor → server: map extracted library files back to their `jar:` URIs
+/// (edits included, so the server's view of the document matches the
+/// editor's), and keep JDTLS's decompiled classes, which this server never
+/// opened, away from it. Everything else passes through untouched.
+fn route_intellij_input(raw: Vec<u8>) -> IntellijInput {
+    let has_library_file = contains_subslice(&raw, LIBRARY_SOURCES_DIR.as_bytes());
+    let has_decompiled_file = contains_subslice(&raw, DECOMPILED_DIR.as_bytes());
+    if !has_library_file && !has_decompiled_file {
+        return IntellijInput::Forward(raw);
+    }
+    let Some(mut message) = parse_lsp_content(&raw) else {
+        return IntellijInput::Forward(raw);
+    };
+    // JDTLS's decompiled classes may be attached to this server too.
+    if has_decompiled_file {
+        match navigation_cache::route_foreign(&message, DECOMPILED_DIR) {
+            Some(Foreign::Drop) => return IntellijInput::Drop,
+            Some(Foreign::Respond(response)) => return IntellijInput::Respond(response),
+            None => {}
+        }
+    }
+    // Workspace roots are never library files; leave them alone.
+    if matches!(
+        message.get("method").and_then(Value::as_str),
+        Some("initialize" | "workspace/didChangeWorkspaceFolders")
+    ) {
+        return IntellijInput::Forward(raw);
+    }
+    let restored = has_library_file
+        && library_sources::cache_root()
+            .is_some_and(|root| library_sources::restore_in(&mut message, root));
+    if restored {
+        IntellijInput::Forward(encode_lsp(&message).into_bytes())
+    } else {
+        IntellijInput::Forward(raw)
+    }
+}
+
+/// Server → editor: answer proxy-injected HTTP requests, and replace `jar:`
+/// library URIs with extracted `file://` copies Zed can open.
+fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
+    // Only the proxy's own requests are tracked here; their ids all carry
+    // the owned prefix (`<proxy id>-proxy-`).
+    let has_id = raw_has_id(&raw) && contains_subslice(&raw, OWNED_ID_MARKER.as_bytes());
+    let has_jar_uri = contains_subslice(&raw, b"\"jar:");
+    let has_nav_link = navigation_links::may_contain_links(&raw);
+    if !has_id && !has_jar_uri && !has_nav_link {
+        return OutputRoute::Raw(raw);
+    }
+    let Some(message) = parse_lsp_content(&raw) else {
+        return OutputRoute::Raw(raw);
+    };
+    if has_id && context.pending.route(&message) {
+        return OutputRoute::Consumed;
+    }
+    let Some(root) = library_sources::cache_root() else {
+        return OutputRoute::Raw(raw);
+    };
+    let is_response = message.get("method").is_none();
+    let mut job = Job {
+        raw,
+        message,
+        has_jar_uri,
+        has_nav_link,
+    };
+    if is_response {
+        if let Some(library) = &context.library {
+            match library.submit(job) {
+                Ok(()) => return OutputRoute::Consumed,
+                Err(returned) => job = returned,
+            }
+        }
+    }
+    match job.finish(root) {
+        Finished::Raw(raw) => OutputRoute::Raw(raw),
+        Finished::Value(message) => OutputRoute::Value(message),
+    }
+}
+
+// --- Utilities ---
 
 fn clear_latest_workspace(latest: &Mutex<Option<u64>>, token: u64) {
     let mut latest = latest.lock().unwrap();
@@ -609,17 +737,6 @@ fn request_canceled(id: &Value) -> Value {
             "message": "Request cancelled."
         }
     })
-}
-
-fn cancel_jdtls_request(writer: &SharedWriter, id: &Value) {
-    let cancel = encode_lsp(&json!({
-        "jsonrpc": "2.0",
-        "method": "$/cancelRequest",
-        "params": { "id": id }
-    }));
-    let mut writer = writer.lock().unwrap();
-    let _ = writer.write_all(cancel.as_bytes());
-    let _ = writer.flush();
 }
 
 fn take_request_for_cancellation(
@@ -819,6 +936,7 @@ mod tests {
                 output: self.output.clone(),
                 suppressed: Arc::clone(&self.suppressed),
                 latest_workspace: Arc::clone(&self.latest_workspace),
+                library: None,
             }
         }
     }
@@ -905,34 +1023,6 @@ mod tests {
     }
 
     #[test]
-    fn decompiled_document_notifications_are_recognized() {
-        assert!(is_decompiled_document_notification(&json!({
-            "method": "textDocument/didOpen",
-            "params": {
-                "textDocument": {
-                    "uri": "file:///tmp/jdtls_decompiled/session_x/uri_y/String.java"
-                }
-            }
-        })));
-        assert!(!is_decompiled_document_notification(&json!({
-            "method": "textDocument/didOpen",
-            "params": {
-                "textDocument": {
-                    "uri": "file:///workspace/Foo.java"
-                }
-            }
-        })));
-        assert!(!is_decompiled_document_notification(&json!({
-            "method": "textDocument/publishDiagnostics",
-            "params": {
-                "textDocument": {
-                    "uri": "file:///tmp/jdtls_decompiled/session_x/uri_y/String.java"
-                }
-            }
-        })));
-    }
-
-    #[test]
     fn suppresses_decompiled_document_notifications() {
         let fixture = RoutingFixture::new();
         let context = fixture.stdin_context();
@@ -949,6 +1039,67 @@ mod tests {
         assert_eq!(
             route_zed_message(&context, &frame(&notification)),
             InputRoute::Consumed
+        );
+    }
+
+    #[test]
+    fn jdtls_never_sees_intellij_library_sources() {
+        let fixture = RoutingFixture::new();
+        let context = fixture.stdin_context();
+        let uri = "file:///work/intellij_library_sources/k/java.base/java/lang/String.java";
+        let did_open = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "languageId": "java", "version": 1, "text": "" } }
+        });
+        assert_eq!(
+            route_zed_message(&context, &frame(&did_open)),
+            InputRoute::Consumed
+        );
+
+        let hover = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 0, "character": 0 } }
+        });
+        assert_eq!(
+            route_zed_message(&context, &frame(&hover)),
+            InputRoute::Consumed
+        );
+        assert!(fixture.tracked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn intellij_server_never_sees_jdtls_decompiled_sources() {
+        let uri = "file:///tmp/jdtls_decompiled/session_x/uri_y/String.java";
+        let did_open = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri } }
+        });
+        assert_eq!(route_intellij_input(frame(&did_open)), IntellijInput::Drop);
+
+        let definition = json!({
+            "jsonrpc": "2.0",
+            "id": "d-1",
+            "method": "textDocument/definition",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 1, "character": 2 } }
+        });
+        assert_eq!(
+            route_intellij_input(frame(&definition)),
+            IntellijInput::Respond(json!({ "jsonrpc": "2.0", "id": "d-1", "result": null }))
+        );
+
+        let project_hover = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": "file:///p/A.java" } }
+        });
+        assert_eq!(
+            route_intellij_input(frame(&project_hover)),
+            IntellijInput::Forward(frame(&project_hover))
         );
     }
 
@@ -1250,28 +1401,15 @@ mod tests {
     }
 
     #[test]
-    fn proxy_id_stays_under_macos_filename_limit() {
-        let long_workspace = format!("/Users/test/{}", "a".repeat(200));
-
-        let id = hex_encode(&long_workspace);
-
-        assert!(
-            id.len() <= 255,
-            "proxy_id exceeded macOS filename limit: {} bytes",
-            id.len()
-        );
-        assert_eq!(id.len(), 40, "SHA-1 hex should always be 40 chars");
-    }
-
-    #[test]
     fn proxy_port_file_works_for_long_workdir() {
         let temp = std::env::temp_dir().join("java-proxy-long-path-test");
         let _ = fs::remove_dir_all(&temp);
         let long_workspace = temp.join("a".repeat(200));
         fs::create_dir_all(&long_workspace).unwrap();
 
-        let proxy_id = hex_encode(long_workspace.to_string_lossy().trim_end_matches('/'));
-        let port_file = long_workspace.join("proxy").join(&proxy_id);
+        let port_file = long_workspace
+            .join("proxy")
+            .join(ServerMode::Intellij.port_file_name(&long_workspace.to_string_lossy()));
 
         fs::create_dir_all(port_file.parent().unwrap()).unwrap();
         fs::write(&port_file, "3000").unwrap();

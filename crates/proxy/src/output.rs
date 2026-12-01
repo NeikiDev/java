@@ -34,7 +34,7 @@ impl Output {
         Self::start_with_writer(io::stdout())
     }
 
-    fn start_with_writer(writer: impl Write + Send + 'static) -> Self {
+    pub(crate) fn start_with_writer(writer: impl Write + Send + 'static) -> Self {
         let (sender, receiver) = mpsc::channel();
         let (done_sender, done) = mpsc::channel();
         let failed = Arc::new(AtomicBool::new(false));

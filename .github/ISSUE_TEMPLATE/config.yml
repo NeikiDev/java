@@ -1,5 +1,11 @@
 blank_issues_enabled: true
 contact_links:
+  - name: Official Zed Java extension
+    url: https://github.com/zed-extensions/java/issues
+    about: Problems that also happen with the official extension (JDTLS only) belong there.
+  - name: Java and Kotlin by IntelliJ IDEA (JetBrains)
+    url: https://youtrack.jetbrains.com/issues
+    about: Missing features or bugs inside the IntelliJ language server itself.
   - name: Tree-Sitter Java
     url: https://github.com/tree-sitter/tree-sitter-java/issues
     about: Please create issues related to the grammar here first.

@@ -1,0 +1,17 @@
+[
+  {
+    "label": "Debug App (IntelliJ)",
+    "adapter": "intellij_jvm",
+    "request": "launch",
+    "mainClass": "dev.example.demo.App",
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "Debug App (IntelliJ, internal console)",
+    "adapter": "intellij_jvm",
+    "request": "launch",
+    "mainClass": "dev.example.demo.App",
+    "console": "internalConsole",
+    "cwd": "$ZED_WORKTREE_ROOT"
+  }
+]

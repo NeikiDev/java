@@ -1,0 +1,9 @@
+[
+  {
+    "label": "Debug ShopApplication (IntelliJ)",
+    "adapter": "intellij_jvm",
+    "request": "launch",
+    "mainClass": "dev.example.shop.ShopApplication",
+    "cwd": "$ZED_WORKTREE_ROOT"
+  }
+]

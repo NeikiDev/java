@@ -335,15 +335,17 @@ pub fn bind_task_pipe(
     let (accept_task, cleanup_path) = {
         use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
 
-        let mut options = ServerOptions::new();
-        options
-            .first_pipe_instance(true)
-            .pipe_mode(PipeMode::Byte)
-            .access_inbound(true)
-            .access_outbound(true)
-            .reject_remote_clients(true);
-        let first = options
-            .create(pipe_path)
+        // Local, byte-mode, read/write instances of the task pipe.
+        let create = |path: &str, first_instance: bool| {
+            ServerOptions::new()
+                .first_pipe_instance(first_instance)
+                .pipe_mode(PipeMode::Byte)
+                .access_inbound(true)
+                .access_outbound(true)
+                .reject_remote_clients(true)
+                .create(path)
+        };
+        let first = create(pipe_path, true)
             .map_err(|error| format!("Failed to create Gradle task pipe: {error}"))?;
         let path = pipe_path.to_string();
         let task = tokio::spawn(async move {
@@ -354,14 +356,7 @@ pub fn bind_task_pipe(
                     return;
                 }
                 let connected = server;
-                let mut options = ServerOptions::new();
-                options
-                    .first_pipe_instance(first_instance)
-                    .pipe_mode(PipeMode::Byte)
-                    .access_inbound(true)
-                    .access_outbound(true)
-                    .reject_remote_clients(true);
-                server = match options.create(&path) {
+                server = match create(&path, first_instance) {
                     Ok(server) => server,
                     Err(_) => return,
                 };

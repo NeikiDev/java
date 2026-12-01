@@ -3,13 +3,22 @@ description: A bug related to the language server (e.g. autocomplete, diagnostic
 labels: ["language-server"]
 type: "Bug"
 body:
+  - type: dropdown
+    id: server
+    attributes:
+      label: Language server
+      options:
+        - IntelliJ
+        - JDTLS
+    validations:
+      required: true
   - type: checkboxes
     id: relevance-confirmation
     attributes:
       label: Relevance Confirmation
-      description: Have you confirmed by checking Eclipse JDT Language Server first that this is indeed a bug with the Zed Java extension?
+      description: Bugs inside the language server itself belong to its own project (JetBrains for IntelliJ, Eclipse for JDTLS).
       options:
-        - label: I confirmed that this is not an issue with the Eclipse JDT Language Server itself
+        - label: I believe this is a problem of this Zed extension, not of the language server itself
           required: true
   - type: textarea
     id: what-happened
@@ -27,12 +36,20 @@ body:
     validations:
       required: true
   - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: "Run `dev: open language server logs` in Zed, pick the server and paste the relevant part. Remove anything private (paths, project names) first."
+      render: text
+  - type: textarea
     id: environment
     attributes:
       label: Environment
       value: |
-        Zed: <!-- v0.181.2 -->
+        Zed: <!-- 1.30.2 -->
+        Extension: <!-- 6.8.31-intellij.1 -->
         Platform: <!-- macOS 15.4, Ubuntu 24.04.2, Windows 11 Version 24H2, etc. -->
-        Java: <!-- OpenJDK v21.0.6 -->
+        Java: <!-- OpenJDK 21.0.6 -->
+        Build tool: <!-- Maven 3.9, Gradle 8.10 -->
     validations:
       required: true
