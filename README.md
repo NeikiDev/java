@@ -107,6 +107,17 @@ Check it worked with `"$IJ" license status`. Then run **`editor: restart languag
 
 Other ways (license file, company license server, Windows) are described in [docs/intellij.md](docs/intellij.md#license).
 
+### Updating
+
+The IntelliJ server updates itself (checked at most once a day). The extension does not, because it is installed as a dev extension. To update it:
+
+```sh
+cd zed-java-intellij
+git pull
+```
+
+Then click **Rebuild** next to the extension in Zed's extensions panel (`zed: extensions`).
+
 ## Try it
 
 The [`examples/`](examples) folder has two small projects with a checklist each:
