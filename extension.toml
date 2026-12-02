@@ -1,6 +1,6 @@
 id = "java"
 name = "Java (JDTLS + IntelliJ)"
-version = "6.8.31-intellij.5"
+version = "6.8.31-intellij.6"
 schema_version = 1
 authors = [
     "Java Extension Contributors",

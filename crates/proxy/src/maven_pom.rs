@@ -899,4 +899,40 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn a_completion_in_an_open_pom_is_answered_by_the_proxy() {
+        use crate::tcp::connected_streams;
+        use proxy_common::{encode_lsp, LspReader};
+
+        let uri = "file:///p/pom.xml";
+        let (to_editor, editor) = connected_streams();
+        let output = Output::start_with_writer(to_editor);
+        let maven = MavenPom::new(output.clone());
+        let editor_sends = |message: Value| maven.handle(encode_lsp(&message).as_bytes());
+        let completion_after = |marker: &str| {
+            let offset = POM.find(marker).unwrap() + marker.len();
+            let position = crate::documents::position_at(POM, offset);
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "textDocument/completion",
+                "params": { "textDocument": { "uri": uri }, "position": position }
+            })
+        };
+
+        // Not open yet: the server answers.
+        assert!(!editor_sends(completion_after("${gson.v")));
+        assert!(!editor_sends(json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "text": POM } }
+        })));
+        // Element names are not the proxy's business.
+        assert!(!editor_sends(completion_after("<depend")));
+        assert!(editor_sends(completion_after("${gson.v")));
+
+        let frame = LspReader::new(editor).read_message().unwrap().unwrap();
+        let response = parse_lsp_content(&frame).unwrap();
+        assert_eq!(response["id"], json!(3));
+        assert_eq!(labels(&response["result"]), ["gson.version"]);
+        output.shutdown();
+    }
 }

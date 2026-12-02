@@ -6,7 +6,10 @@ Undo each "break it" edit after checking it. Items marked "known gap" are limits
 - [ ] Maven import finishes (LSP log, `intellij`), no red squiggles on `org.springframework...` imports
 
 ## Spring Data JPA (`CustomerRepository.java`)
-- [ ] Completion while typing a new method: `List<Customer> findBy` suggests `Name`, `Email`, `Active`, `Orders`. Known gap: the server does not offer this yet
+- [ ] Completion while typing a new method: `List<Customer> findBy` suggests `findByName`, `findByEmail`, `findByActive`, `findByOrders`
+- [ ] Accept `findByEmail`, type `A`: `findByEmailAnd` is offered, then the fields again, then `OrderBy` with `Asc` and `Desc`
+- [ ] On a new line type `cou`: `countBy` is offered and inserted as `long countBy`
+- [ ] On a new line type `findFirstByEm`: inserted as `Optional<Customer> findFirstByEmail`, with the import of `Optional` if it was missing
 - [ ] Break it: rename `findByEmail` to `findByMail`, expect an error on the unknown property
 - [ ] Completion inside `@Query`: after `c.` suggests `name`, `email`, `active`, `orders`
 - [ ] Break it: in `searchByName` change `c.name` to `c.nme`, expect a JPQL error

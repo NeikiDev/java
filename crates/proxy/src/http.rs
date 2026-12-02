@@ -292,10 +292,11 @@ fn write_response(stream: &mut std::net::TcpStream, response: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tcp::connected_streams;
     use proxy_common::{parse_lsp_content, LspReader};
     use serde_json::json;
     use std::{
-        net::{TcpListener, TcpStream},
+        net::TcpStream,
         thread::{self, JoinHandle},
     };
 
@@ -350,18 +351,6 @@ mod tests {
             assert!(headers.starts_with("HTTP/1.1 200 OK"));
             serde_json::from_str(body).unwrap()
         }
-    }
-
-    fn connected_streams() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        for stream in [&client, &server] {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(15)))
-                .unwrap();
-        }
-        (client, server)
     }
 
     #[test]

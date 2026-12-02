@@ -12,6 +12,8 @@ mod navigation_cache;
 mod navigation_links;
 mod output;
 mod pending;
+mod query_methods;
+mod spring_data;
 mod spring_properties;
 mod tcp;
 mod test_runner;
@@ -33,6 +35,7 @@ use proxy_common::{
     spawn_parent_monitor, zed_file_uri, LspReader,
 };
 use serde_json::{json, Value};
+use spring_data::SpringData;
 use spring_properties::SpringProperties;
 use std::{
     collections::{HashMap, HashSet},
@@ -123,6 +126,8 @@ struct StdinContext {
     spring: Option<SpringProperties<Box<dyn Write + Send>>>,
     /// IntelliJ mode: completion in Maven `pom.xml` files.
     maven: Option<MavenPom>,
+    /// IntelliJ mode: completion of Spring Data query method names.
+    spring_data: Option<SpringData<Box<dyn Write + Send>>>,
 }
 
 struct StdoutContext {
@@ -276,6 +281,8 @@ fn main() {
             )
         }),
         maven: (server_mode() == ServerMode::Intellij).then(|| MavenPom::new(output.clone())),
+        spring_data: (server_mode() == ServerMode::Intellij)
+            .then(|| SpringData::new(http_channel.clone(), output.clone())),
     };
     thread::spawn(move || run_zed_input(stdin_context));
 
@@ -378,7 +385,10 @@ fn run_zed_input(context: StdinContext) {
 fn answered_by_proxy(context: &StdinContext, raw: &[u8]) -> bool {
     let spring = context.spring.as_ref();
     let maven = context.maven.as_ref();
-    spring.is_some_and(|spring| spring.handle(raw)) || maven.is_some_and(|maven| maven.handle(raw))
+    let spring_data = context.spring_data.as_ref();
+    spring.is_some_and(|spring| spring.handle(raw))
+        || maven.is_some_and(|maven| maven.handle(raw))
+        || spring_data.is_some_and(|spring_data| spring_data.handle(raw))
 }
 
 fn route_zed_message(context: &StdinContext, raw: &[u8]) -> InputRoute {
@@ -981,6 +991,7 @@ mod tests {
                 latest_workspace: Arc::clone(&self.latest_workspace),
                 spring: None,
                 maven: None,
+                spring_data: None,
             }
         }
 

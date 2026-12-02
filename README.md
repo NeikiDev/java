@@ -25,7 +25,7 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | ✅ | Debugging `main` methods and single tests (also Spring Boot apps) |
 | ✅ | Spring: "Could not autowire" warnings, wrong Spring Data query methods |
 | ✅ | JPQL completion inside `@Query` |
-| ❌ | Spring Data method name completion (`findByEmailAnd…`) |
+| ✅ | Spring Data method name completion (`findByEmailAnd…`) |
 | ✅ | `application.properties`: completion of Spring Boot keys, go to definition on a key |
 | ❌ | Completion in `application.yml` |
 | ✅ | `pom.xml`: completion of `groupId`, `artifactId` and `version` from your local Maven repository, and of `${...}` properties |
@@ -250,7 +250,6 @@ Ideas for what could come next. None of this is built yet. "Seen" means the serv
 |---|---|---|
 | Completion in `application.yml` | A YAML plugin and the same Spring Boot key list that `application.properties` uses | Tried: the server's own YAML completion is empty, the key list works |
 | Values and hover in `application.properties` | Type, default value and the values set in the project for each key (`intellij.spring.boot.configValues`) | Tried: no list of allowed values, so only booleans and existing values could be offered |
-| Spring Data method names (`findByEmailAnd…`) | Nothing, the server only suggests generic names | Would have to be built in the proxy from the entity's fields |
 | Hover links to classes without sources | Signature stubs, already used for go to definition | Small: the link rewriting does not ask for stubs yet |
 | Kotlin files | A Kotlin plugin and Kotlin debug support | Seen. The extension only attaches the server to Java and Properties |
 | More in `pom.xml` | Nothing: the server answers every request in a `pom.xml` with an empty result | Tried. Go to definition on a dependency and artifacts that are not in the local repository would have to be built in the proxy |
@@ -302,7 +301,7 @@ This fork is based on [zed-extensions/java](https://github.com/zed-extensions/ja
 
 - The opt-in `intellij` language server: download, license and privacy settings, configuration
 - IntelliJ debug adapters (`intellij_jvm`, `intellij_gradle`, `intellij_bazel`) and gutter debugging of mains and tests
-- Proxy support for IntelliJ: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`
+- Proxy support for IntelliJ: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion
 - Completion labels that show the package (`List (java.util)`), with rarely wanted types (`java.awt`, JDK internals) sorted last
 - Native binaries downloaded from this repository's releases
 

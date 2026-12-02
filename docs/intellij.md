@@ -9,6 +9,7 @@ This page explains everything about the IntelliJ mode in detail. For a quick set
 - [Build tools and JDKs](#build-tools-and-jdks)
 - [Library sources](#library-sources)
 - [Spring Boot properties files](#spring-boot-properties-files)
+- [Spring Data query methods](#spring-data-query-methods)
 - [Maven pom.xml files](#maven-pomxml-files)
 - [Debugging and tests](#debugging-and-tests)
 - [What works and what does not](#what-works-and-what-does-not)
@@ -22,7 +23,8 @@ Zed  ──LSP──>  java-lsp-proxy  ──LSP──>  intellij-server
                   │
                   ├─ turns jar: library links into real files Zed can open
                   ├─ rewrites IntelliJ hover links into links Zed can follow
-                  ├─ completes Spring Boot keys and Maven dependencies itself
+                  ├─ completes Spring Boot keys, Spring Data method names
+                  │  and Maven dependencies itself
                   └─ relays the debugger and fixes its source paths
 ```
 
@@ -119,6 +121,21 @@ The server itself answers completion in these files with an empty list. The prox
 
 That command is not documented by JetBrains, and the server updates itself, so key completion can stop working after a server update. If the list stays empty, look for a `[spring]` warning in the language server logs and [open an issue](https://github.com/NeikiDev/java/issues). Go to definition and the class stubs use standard LSP features and are not affected.
 
+## Spring Data query methods
+
+In an interface that extends a Spring Data repository (`JpaRepository<Customer, Long>`, `CrudRepository<...>` or any other type whose name ends with `Repository`), the names of derived query methods are completed step by step:
+
+- Type `find`, `count`, `exi` or `del` to get the beginnings: `findBy`, `findFirstBy`, `countBy`, `existsBy`, `deleteBy` and so on.
+- After `By` the fields of the entity are offered with their types: `findByEmail`, `findByActive`.
+- After a field you get the keywords that fit its type (`Containing` and `IgnoreCase` for a `String`, `True` and `False` for a `boolean`, `LessThan` and `Between` for numbers and dates), then `And`, `Or` and `OrderBy`.
+- After `OrderBy` the fields again, then `Asc` or `Desc`.
+
+Each suggestion is the whole name so far plus one step, so you can keep accepting suggestions until the name is complete. If you start a line with the name and no return type, the suggestion adds one: `List<Customer>` for `find`, `Optional<Customer>` for `findFirst`, `long` for `count`, `boolean` for `exists`, `void` for `delete`. A missing import of `List` or `Optional` is added too.
+
+The server does not offer these names. The proxy asks it for the entity's fields and puts its own suggestions in front of the server's.
+
+Not covered: the parameters of the method (write them yourself), fields inherited from a superclass of the entity, and nested properties such as `findByAddressCity`. Methods with an annotation that has arguments, like `@Query(...)`, get no suggestions.
+
 ## Maven pom.xml files
 
 The server imports Maven projects, but it answers every request inside a `pom.xml` with an empty result. The proxy fills in the two things an XML schema cannot know.
@@ -198,6 +215,7 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 - Debugging of `main` methods and of single tests, including Spring Boot apps
 - Spring: missing beans ("Could not autowire. No beans of 'X' type found")
 - Spring Data: wrong property names in derived queries (`findByMail` → "Cannot resolve property 'mail'")
+- Spring Data: completion of query method names from the entity's fields (see [Spring Data query methods](#spring-data-query-methods))
 - JPQL: completion of entity fields inside `@Query`
 - `application.properties`: completion of Spring Boot keys and go to definition on a key (see [Spring Boot properties files](#spring-boot-properties-files))
 - `pom.xml`: completion of dependency coordinates from the local Maven repository and of `${...}` properties (see [Maven pom.xml files](#maven-pomxml-files))
@@ -206,7 +224,6 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 
 These are limits of the JetBrains server, not of Zed or this extension:
 
-- Spring Data: completion of query method names from entity fields (`findByEmailAndActive…`)
 - Spring: no warning for unknown properties in `@Value("${...}")`
 - Completion of values in `application.properties` (the server knows a key's type and default, not its allowed values)
 - Completion in `application.yml`

@@ -56,13 +56,20 @@ fn apply_change(text: &mut String, change: &Value) {
     let Some(new_text) = change.get("text").and_then(Value::as_str) else {
         return;
     };
-    let range = change
-        .pointer("/range/start")
-        .zip(change.pointer("/range/end"))
-        .and_then(|(start, end)| Some((offset_at(text, start)?, offset_at(text, end)?)));
-    match range {
-        Some((start, end)) if start <= end => text.replace_range(start..end, new_text),
-        _ => *text = new_text.to_string(),
+    let Some(range) = change.get("range").filter(|range| !range.is_null()) else {
+        *text = new_text.to_string();
+        return;
+    };
+    // A position past the last line means the end of the text.
+    let offset = |edge: &str| {
+        let position = range.get(edge);
+        position
+            .and_then(|position| offset_at(text, position))
+            .unwrap_or(text.len())
+    };
+    let (start, end) = (offset("start"), offset("end"));
+    if start <= end {
+        text.replace_range(start..end, new_text);
     }
 }
 
@@ -84,6 +91,16 @@ pub fn offset_at(text: &str, position: &Value) -> Option<usize> {
         units += character_in_line.len_utf16();
     }
     Some(line_start + line_text.len())
+}
+
+/// The LSP position (line and UTF-16 column) of a byte offset.
+pub fn position_at(text: &str, offset: usize) -> Value {
+    let before = &text[..offset];
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    serde_json::json!({
+        "line": before.matches('\n').count(),
+        "character": before[line_start..].encode_utf16().count(),
+    })
 }
 
 /// The text edit range of a completion: the typed text on one line, in
@@ -161,12 +178,38 @@ mod tests {
     }
 
     #[test]
+    fn a_change_past_the_last_line_appends() {
+        let uri = "file:///p/a.txt";
+        let mut documents = HashMap::from([(uri.to_string(), "one\ntwo".to_string())]);
+        let change = |documents: &mut HashMap<String, String>, start: Value, end: Value| {
+            let changes = json!([{ "range": { "start": start, "end": end }, "text": "!" }]);
+            let params = json!({ "contentChanges": changes });
+            let message = json!({ "method": "textDocument/didChange", "params": params });
+            track(documents, uri, &message);
+        };
+        change(&mut documents, position(9, 0), position(9, 0));
+        assert_eq!(documents[uri], "one\ntwo!");
+        // A range that ends before it starts changes nothing.
+        change(&mut documents, position(1, 2), position(0, 1));
+        assert_eq!(documents[uri], "one\ntwo!");
+    }
+
+    #[test]
     fn positions_count_utf16_units_and_clamp_to_the_line() {
         let text = "k=\u{1F600}x\r\nnext";
         assert_eq!(offset_at(text, &position(0, 4)), Some(6));
         assert_eq!(offset_at(text, &position(0, 99)), Some(7));
         assert_eq!(offset_at(text, &position(1, 2)), Some(11));
         assert_eq!(offset_at(text, &position(5, 0)), None);
+    }
+
+    #[test]
+    fn offsets_convert_back_to_positions() {
+        let text = "k=\u{1F600}x\r\nnext";
+        for target in [position(0, 0), position(0, 4), position(1, 2)] {
+            let offset = offset_at(text, &target).unwrap();
+            assert_eq!(position_at(text, offset), target);
+        }
     }
 
     #[test]
