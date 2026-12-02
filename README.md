@@ -28,6 +28,7 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | ❌ | Spring Data method name completion (`findByEmailAnd…`) |
 | ✅ | `application.properties`: completion of Spring Boot keys, go to definition on a key |
 | ❌ | Completion in `application.yml` |
+| ✅ | `pom.xml`: completion of `groupId`, `artifactId` and `version` from your local Maven repository, and of `${...}` properties |
 
 The full list and the reasons are in [docs/intellij.md](docs/intellij.md#what-works-and-what-does-not).
 
@@ -69,6 +70,9 @@ Open your Zed settings (`zed: open settings`) and add:
     },
     "Properties": {
       "language_servers": ["intellij", "..."]
+    },
+    "XML": {
+      "language_servers": ["intellij", "..."]
     }
   },
   "lsp": {
@@ -81,6 +85,8 @@ Open your Zed settings (`zed: open settings`) and add:
   }
 }
 ```
+
+The `XML` part is for `pom.xml` and needs Zed's XML extension, see [Maven pom.xml files](docs/intellij.md#maven-pomxml-files). Leave it out if you do not want it.
 
 Want IntelliJ only in some projects? Put the `languages` part into `.zed/settings.json` of those projects instead.
 
@@ -225,7 +231,7 @@ All of them in one block:
 }
 ```
 
-The server itself is turned on per language, not here: see [step 4](#4-turn-intellij-on) for `Java` and [Spring Boot properties files](docs/intellij.md#spring-boot-properties-files) for `.properties` files.
+The server itself is turned on per language, not here: see [step 4](#4-turn-intellij-on) for `Java`, [Spring Boot properties files](docs/intellij.md#spring-boot-properties-files) for `.properties` files and [Maven pom.xml files](docs/intellij.md#maven-pomxml-files) for `pom.xml`.
 
 ## Try it
 
@@ -247,7 +253,8 @@ Ideas for what could come next. None of this is built yet. "Seen" means the serv
 | Spring Data method names (`findByEmailAnd…`) | Nothing, the server only suggests generic names | Would have to be built in the proxy from the entity's fields |
 | Hover links to classes without sources | Signature stubs, already used for go to definition | Small: the link rewriting does not ask for stubs yet |
 | Kotlin files | A Kotlin plugin and Kotlin debug support | Seen. The extension only attaches the server to Java and Properties |
-| XML files (`pom.xml`, Spring XML) | An XML plugin | Seen |
+| More in `pom.xml` | Nothing: the server answers every request in a `pom.xml` with an empty result | Tried. Go to definition on a dependency and artifacts that are not in the local repository would have to be built in the proxy |
+| Spring XML files | An XML plugin | Seen |
 | Bazel projects | A Bazel plugin; the `intellij_bazel` debug adapter is already wired up | Seen, never tested with a Bazel project |
 | Run tests without the debugger, with results | Test discovery per file and module, used today only for the debug buttons | Tried for discovery. Zed has no test results view for extensions |
 | Spring beans and endpoints | Lists of beans and HTTP endpoints with their locations (`intellij.spring.beans`, `intellij.spring.endpoints`) | Tried. Needs a place in Zed to show them |
@@ -295,7 +302,7 @@ This fork is based on [zed-extensions/java](https://github.com/zed-extensions/ja
 
 - The opt-in `intellij` language server: download, license and privacy settings, configuration
 - IntelliJ debug adapters (`intellij_jvm`, `intellij_gradle`, `intellij_bazel`) and gutter debugging of mains and tests
-- Proxy support for IntelliJ: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`
+- Proxy support for IntelliJ: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`
 - Completion labels that show the package (`List (java.util)`), with rarely wanted types (`java.awt`, JDK internals) sorted last
 - Native binaries downloaded from this repository's releases
 

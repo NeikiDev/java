@@ -1,11 +1,13 @@
 mod completions;
 mod dap_relay;
 mod decompile;
+mod documents;
 mod http;
 mod json_walk;
 mod library_jobs;
 mod library_sources;
 mod log;
+mod maven_pom;
 mod navigation_cache;
 mod navigation_links;
 mod output;
@@ -19,6 +21,7 @@ use completions::{process_completions, sanitize_resolved_completion};
 use decompile::{DecompileCoordinator, Priority, RewriteJob, RewriteMode, SharedWriter};
 use http::{handle_http, LspChannel};
 use library_jobs::{Finished, Job, LibraryJobs};
+use maven_pom::MavenPom;
 use navigation_cache::Foreign;
 use output::Output;
 use pending::PendingResponses;
@@ -118,6 +121,8 @@ struct StdinContext {
     latest_workspace: LatestWorkspaceJob,
     /// IntelliJ mode: key completion in Spring Boot properties files.
     spring: Option<SpringProperties<Box<dyn Write + Send>>>,
+    /// IntelliJ mode: completion in Maven `pom.xml` files.
+    maven: Option<MavenPom>,
 }
 
 struct StdoutContext {
@@ -270,6 +275,7 @@ fn main() {
                 zed_file_uri(&workspace, cfg!(windows)),
             )
         }),
+        maven: (server_mode() == ServerMode::Intellij).then(|| MavenPom::new(output.clone())),
     };
     thread::spawn(move || run_zed_input(stdin_context));
 
@@ -337,11 +343,7 @@ fn run_zed_input(context: StdinContext) {
             Ok(None) | Err(_) => break,
         };
         if server_mode() == ServerMode::Intellij {
-            if context
-                .spring
-                .as_ref()
-                .is_some_and(|spring| spring.handle(&raw))
-            {
+            if answered_by_proxy(&context, &raw) {
                 continue;
             }
             match route_intellij_input(raw) {
@@ -369,6 +371,14 @@ fn run_zed_input(context: StdinContext) {
         }
     }
     context.alive.store(false, Ordering::Relaxed);
+}
+
+/// IntelliJ mode: whether one of the proxy's own completion providers
+/// answers this editor message, so the server must not see it.
+fn answered_by_proxy(context: &StdinContext, raw: &[u8]) -> bool {
+    let spring = context.spring.as_ref();
+    let maven = context.maven.as_ref();
+    spring.is_some_and(|spring| spring.handle(raw)) || maven.is_some_and(|maven| maven.handle(raw))
 }
 
 fn route_zed_message(context: &StdinContext, raw: &[u8]) -> InputRoute {
@@ -970,6 +980,7 @@ mod tests {
                 suppressed: Arc::clone(&self.suppressed),
                 latest_workspace: Arc::clone(&self.latest_workspace),
                 spring: None,
+                maven: None,
             }
         }
 

@@ -32,6 +32,13 @@ Undo each "break it" edit after checking it. Items marked "known gap" are limits
 - [ ] Go to definition on `spring.datasource.url` opens `DataSourceProperties`
 - [ ] After `=`, no values are offered (expected, the server does not provide them)
 
+## pom.xml (needs Zed's XML extension)
+- [ ] In a new `<dependency>`, type `org.spr` inside `<groupId>`: groups from the local repository are offered (`org.springframework.boot`, ...)
+- [ ] With that group set, type `spring-boot-starter-` inside `<artifactId>`: the starters are offered
+- [ ] Inside `<version>`, the downloaded versions are offered, newest first
+- [ ] Type `${ja` inside a `<version>`: `java.version` is offered and inserted with the closing `}`
+- [ ] The project's own `<groupId>` at the top offers nothing (expected)
+
 ## Run and debug
 - [ ] Gutter Debug on `ShopApplication.main` starts the app (log shows Hibernate SQL)
 - [ ] `curl localhost:8080/api/customers` returns Ada and Grace

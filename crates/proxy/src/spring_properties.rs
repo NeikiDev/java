@@ -11,20 +11,20 @@
 //! their `didOpen`/`didChange` notifications.
 
 use std::{
-    collections::HashMap,
     io::Write,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
-    thread,
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
 use proxy_common::{contains_subslice, parse_lsp_content};
 use serde_json::{json, Value};
 
-use crate::{http::LspChannel, lsp_warn, output::Output};
+use crate::{
+    documents::{document_uri, is_lifecycle_notification, offset_at, track, Documents, TypedRange},
+    http::LspChannel,
+    lsp_warn,
+    output::Output,
+};
 
 const KEYS_COMMAND: &str = "intellij.spring.boot.configKeys";
 /// The most keys the server returns for one query.
@@ -32,8 +32,6 @@ const MAX_KEYS: u64 = 500;
 const KEYS_TIMEOUT: Duration = Duration::from_secs(5);
 /// LSP `CompletionItemKind.Property`.
 const KIND_PROPERTY: u8 = 10;
-
-type Documents = Arc<Mutex<HashMap<String, String>>>;
 
 pub struct SpringProperties<W> {
     channel: LspChannel<W>,
@@ -64,14 +62,12 @@ impl<W: Write + Send + 'static> SpringProperties<W> {
         let Some(uri) = document_uri(&message).filter(|uri| is_spring_config(uri)) else {
             return false;
         };
-        match message.get("method").and_then(Value::as_str) {
-            Some("textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose") => {
-                track(&mut self.documents.lock().unwrap(), uri, &message);
-                false
-            }
-            Some("textDocument/completion") => self.complete(uri, &message),
-            _ => false,
+        let method = message.get("method").and_then(Value::as_str);
+        if is_lifecycle_notification(method) {
+            track(&mut self.documents.lock().unwrap(), uri, &message);
+            return false;
         }
+        method == Some("textDocument/completion") && self.complete(uri, &message)
     }
 
     fn complete(&self, uri: &str, message: &Value) -> bool {
@@ -87,25 +83,19 @@ impl<W: Write + Send + 'static> SpringProperties<W> {
         let Some(typed) = typed else {
             return false;
         };
-        let (channel, output) = (self.channel.clone(), self.output.clone());
+        let channel = self.channel.clone();
         let argument =
             json!({ "uri": self.workspace_uri, "contains": typed.text, "limit": MAX_KEYS });
-        let spawned = thread::Builder::new()
-            .name("spring-properties".into())
-            .spawn(move || {
+        self.output
+            .respond_from_worker("spring-properties", id, move || {
                 let response = channel.send_request(
                     "workspace/executeCommand".into(),
                     json!({ "command": KEYS_COMMAND, "arguments": [argument] }),
                     KEYS_TIMEOUT,
                 );
                 warn_once_if_unavailable(&response);
-                let result = completion_list(&response["result"], &typed);
-                output.send_value(&json!({ "jsonrpc": "2.0", "id": id, "result": result }));
-            });
-        if let Err(error) = &spawned {
-            lsp_warn!("[spring] cannot start a completion worker: {error}");
-        }
-        spawned.is_ok()
+                completion_list(&response["result"], &typed)
+            })
     }
 }
 
@@ -125,10 +115,6 @@ fn warn_once_if_unavailable(response: &Value) {
     }
 }
 
-fn document_uri(message: &Value) -> Option<&str> {
-    message.pointer("/params/textDocument/uri")?.as_str()
-}
-
 /// `application.properties`, `application-<profile>.properties` and the
 /// `bootstrap` equivalents.
 fn is_spring_config(uri: &str) -> bool {
@@ -141,76 +127,11 @@ fn is_spring_config(uri: &str) -> bool {
     })
 }
 
-/// Keep the mirrored text of `uri` in step with a lifecycle notification.
-fn track(documents: &mut HashMap<String, String>, uri: &str, message: &Value) {
-    match message["method"].as_str() {
-        Some("textDocument/didOpen") => {
-            if let Some(text) = message
-                .pointer("/params/textDocument/text")
-                .and_then(Value::as_str)
-            {
-                documents.insert(uri.to_string(), text.to_string());
-            }
-        }
-        Some("textDocument/didChange") => {
-            let changes = message
-                .pointer("/params/contentChanges")
-                .and_then(Value::as_array);
-            if let (Some(text), Some(changes)) = (documents.get_mut(uri), changes) {
-                for change in changes {
-                    apply_change(text, change);
-                }
-            }
-        }
-        _ => {
-            documents.remove(uri);
-        }
-    }
-}
-
-/// Apply one `TextDocumentContentChangeEvent` (incremental or full).
-fn apply_change(text: &mut String, change: &Value) {
-    let Some(new_text) = change.get("text").and_then(Value::as_str) else {
-        return;
-    };
-    let range = change
-        .pointer("/range/start")
-        .zip(change.pointer("/range/end"))
-        .and_then(|(start, end)| Some((offset_at(text, start)?, offset_at(text, end)?)));
-    match range {
-        Some((start, end)) if start <= end => text.replace_range(start..end, new_text),
-        _ => *text = new_text.to_string(),
-    }
-}
-
-/// Byte offset of an LSP position (line and UTF-16 column), clamped to the
-/// end of its line.
-fn offset_at(text: &str, position: &Value) -> Option<usize> {
-    let line = position.get("line")?.as_u64()? as usize;
-    let character = position.get("character")?.as_u64()? as usize;
-    let mut line_start = 0;
-    for _ in 0..line {
-        line_start += text[line_start..].find('\n')? + 1;
-    }
-    let line_text = text[line_start..].split(['\n', '\r']).next().unwrap_or("");
-    let mut units = 0;
-    for (index, character_in_line) in line_text.char_indices() {
-        if units >= character {
-            return Some(line_start + index);
-        }
-        units += character_in_line.len_utf16();
-    }
-    Some(line_start + line_text.len())
-}
-
 /// The key being typed at a completion position.
 #[derive(Debug, PartialEq, Eq)]
 struct TypedKey {
     text: String,
-    line: u64,
-    /// UTF-16 columns of the typed text.
-    start: u64,
-    end: u64,
+    range: TypedRange,
 }
 
 /// The text between the start of the line's key and the cursor; `None` in a
@@ -225,12 +146,9 @@ fn typed_key(text: &str, position: &Value) -> Option<TypedKey> {
     if !in_key {
         return None;
     }
-    let end = before.encode_utf16().count() as u64;
     Some(TypedKey {
         text: key.to_string(),
-        line: position.get("line")?.as_u64()?,
-        start: end - key.encode_utf16().count() as u64,
-        end,
+        range: TypedRange::ending_at(position, before, key)?,
     })
 }
 
@@ -251,7 +169,6 @@ fn completion_list(keys: &Value, typed: &TypedKey) -> Value {
 
 fn completion_item(key: &Value, typed: &TypedKey) -> Option<Value> {
     let name = key.get("name")?.as_str()?;
-    let position = |character: u64| json!({ "line": typed.line, "character": character });
     let deprecation = key.get("deprecation").filter(|value| !value.is_null());
     // Keys that start with the typed text come before those that contain
     // it, and deprecated keys come last.
@@ -261,10 +178,7 @@ fn completion_item(key: &Value, typed: &TypedKey) -> Option<Value> {
         "kind": KIND_PROPERTY,
         "filterText": name,
         "sortText": format!("{rank}{name}"),
-        "textEdit": {
-            "range": { "start": position(typed.start), "end": position(typed.end) },
-            "newText": name,
-        },
+        "textEdit": { "range": typed.range.to_lsp(), "newText": name },
     });
     if let Some(type_name) = key.get("type").and_then(Value::as_str) {
         item["detail"] = json!(type_name);
@@ -308,10 +222,7 @@ fn deprecation_note(deprecation: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn position(line: u64, character: u64) -> Value {
-        json!({ "line": line, "character": character })
-    }
+    use crate::documents::position;
 
     #[test]
     fn only_spring_config_files_are_handled() {
@@ -333,60 +244,17 @@ mod tests {
     }
 
     #[test]
-    fn mirrored_text_follows_incremental_and_full_changes() {
-        let uri = "file:///p/application.properties";
-        let mut documents = HashMap::new();
-        let notify = |documents: &mut HashMap<String, String>, method: &str, params: Value| {
-            track(
-                documents,
-                uri,
-                &json!({ "method": method, "params": params }),
-            );
-        };
-        notify(
-            &mut documents,
-            "textDocument/didOpen",
-            json!({ "textDocument": { "uri": uri, "text": "a=1\nserver.port=8080\n" } }),
-        );
-        notify(
-            &mut documents,
-            "textDocument/didChange",
-            json!({ "contentChanges": [
-                { "range": { "start": position(1, 7), "end": position(1, 11) }, "text": "address" },
-                { "range": { "start": position(2, 0), "end": position(2, 0) }, "text": "spring.d" },
-            ] }),
-        );
-        assert_eq!(documents[uri], "a=1\nserver.address=8080\nspring.d");
-
-        notify(
-            &mut documents,
-            "textDocument/didChange",
-            json!({ "contentChanges": [{ "text": "x=y" }] }),
-        );
-        assert_eq!(documents[uri], "x=y");
-        notify(&mut documents, "textDocument/didClose", json!({}));
-        assert!(documents.is_empty());
-    }
-
-    #[test]
-    fn positions_count_utf16_units_and_clamp_to_the_line() {
-        let text = "k=\u{1F600}x\r\nnext";
-        assert_eq!(offset_at(text, &position(0, 4)), Some(6));
-        assert_eq!(offset_at(text, &position(0, 99)), Some(7));
-        assert_eq!(offset_at(text, &position(1, 2)), Some(11));
-        assert_eq!(offset_at(text, &position(5, 0)), None);
-    }
-
-    #[test]
     fn typed_key_is_the_text_before_the_cursor() {
         let text = "spring.datasource.url=x\n  spring.jp\n# server.p\nserver.port = 80";
         assert_eq!(
             typed_key(text, &position(1, 11)),
             Some(TypedKey {
                 text: "spring.jp".into(),
-                line: 1,
-                start: 2,
-                end: 11
+                range: TypedRange {
+                    line: 1,
+                    start: 2,
+                    end: 11
+                }
             })
         );
         assert_eq!(
@@ -407,9 +275,11 @@ mod tests {
     fn keys_become_completion_items_replacing_the_typed_text() {
         let typed = TypedKey {
             text: "datasource.u".into(),
-            line: 4,
-            start: 0,
-            end: 12,
+            range: TypedRange {
+                line: 4,
+                start: 0,
+                end: 12,
+            },
         };
         let list = completion_list(
             &json!({ "total": 2, "keys": [

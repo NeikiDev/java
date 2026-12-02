@@ -1,6 +1,6 @@
 id = "java"
 name = "Java (JDTLS + IntelliJ)"
-version = "6.8.31-intellij.4"
+version = "6.8.31-intellij.5"
 schema_version = 1
 authors = [
     "Java Extension Contributors",
@@ -39,12 +39,14 @@ language = "Java"
 # `"!intellij"` in `language_servers` keeps it from starting.)
 [language_servers.intellij]
 name = "IntelliJ Language Server"
-languages = ["Java", "Properties"]
-opt_in_languages = ["Java", "Properties"]
+languages = ["Java", "Properties", "XML"]
+opt_in_languages = ["Java", "Properties", "XML"]
 
 [language_servers.intellij.language_ids]
 "Java" = "java"
 "Properties" = "properties"
+# The XML language comes from Zed's XML extension; without it this entry does nothing.
+"XML" = "xml"
 
 [language_servers.gradle-language-server]
 name = "Gradle Language Server"

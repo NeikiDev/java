@@ -9,6 +9,7 @@ This page explains everything about the IntelliJ mode in detail. For a quick set
 - [Build tools and JDKs](#build-tools-and-jdks)
 - [Library sources](#library-sources)
 - [Spring Boot properties files](#spring-boot-properties-files)
+- [Maven pom.xml files](#maven-pomxml-files)
 - [Debugging and tests](#debugging-and-tests)
 - [What works and what does not](#what-works-and-what-does-not)
 - [Troubleshooting](#troubleshooting)
@@ -21,6 +22,7 @@ Zed  ──LSP──>  java-lsp-proxy  ──LSP──>  intellij-server
                   │
                   ├─ turns jar: library links into real files Zed can open
                   ├─ rewrites IntelliJ hover links into links Zed can follow
+                  ├─ completes Spring Boot keys and Maven dependencies itself
                   └─ relays the debugger and fixes its source paths
 ```
 
@@ -117,6 +119,27 @@ The server itself answers completion in these files with an empty list. The prox
 
 That command is not documented by JetBrains, and the server updates itself, so key completion can stop working after a server update. If the list stays empty, look for a `[spring]` warning in the language server logs and [open an issue](https://github.com/NeikiDev/java/issues). Go to definition and the class stubs use standard LSP features and are not affected.
 
+## Maven pom.xml files
+
+The server imports Maven projects, but it answers every request inside a `pom.xml` with an empty result. The proxy fills in the two things an XML schema cannot know.
+
+Zed has no built-in XML language. Install the **XML** extension from Zed's extension store first, then list the server for the `XML` language:
+
+```jsonc
+"languages": {
+  "XML": { "language_servers": ["intellij", "..."] }
+}
+```
+
+The `"..."` keeps the XML extension's own language server, which completes element names and validates the file. In a file named `pom.xml` you then also get:
+
+- **Completion of dependencies**: inside a `<dependency>`, `<plugin>`, `<parent>` or any other block with coordinates, `groupId`, `artifactId` and `version` are completed. Type `org.spr` in a `groupId` to see the groups, then the artifacts of that group, then its versions with the newest first. A `<plugin>` without a `groupId` uses `org.apache.maven.plugins`, like Maven does.
+- **Completion of properties**: type `${` to get the properties from the file's `<properties>` block with their values, plus Maven's built-in ones such as `project.version`.
+
+The dependencies come from your **local Maven repository** (`~/.m2/repository`, or `<localRepository>` from `~/.m2/settings.xml`). Nothing is looked up on the network, so only artifacts that were downloaded before are offered, by this or any other project. To use a new one, write its coordinates by hand once and let Maven download it.
+
+Properties inherited from a parent POM (for example the version properties of `spring-boot-starter-parent`) are not offered.
+
 ## Debugging and tests
 
 The server has its own debugger. This extension exposes it as three debug adapters:
@@ -177,6 +200,7 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 - Spring Data: wrong property names in derived queries (`findByMail` → "Cannot resolve property 'mail'")
 - JPQL: completion of entity fields inside `@Query`
 - `application.properties`: completion of Spring Boot keys and go to definition on a key (see [Spring Boot properties files](#spring-boot-properties-files))
+- `pom.xml`: completion of dependency coordinates from the local Maven repository and of `${...}` properties (see [Maven pom.xml files](#maven-pomxml-files))
 
 **Does not work (yet)**
 
@@ -186,6 +210,7 @@ These are limits of the JetBrains server, not of Zed or this extension:
 - Spring: no warning for unknown properties in `@Value("${...}")`
 - Completion of values in `application.properties` (the server knows a key's type and default, not its allowed values)
 - Completion in `application.yml`
+- Anything else in `pom.xml`: hover, go to definition, diagnostics (use the XML extension's language server for element names and validation)
 - Method bodies of classes without sources (the server only produces signature stubs, it does not run a full decompiler)
 
 If you miss one of these, ask JetBrains for it, since they want feedback on the extension.
@@ -211,6 +236,9 @@ The proxy is too old. This happens if `lsp_proxy_path` points to an old build, o
 
 **No completion in `application.properties`**
 The server is only used for `.properties` files if you list it for the `Properties` language too (see [Spring Boot properties files](#spring-boot-properties-files)). Listing it for `Java` is not enough. Add the block, then run `editor: restart language server`.
+
+**No completion in `pom.xml`**
+The XML extension must be installed, and the server must be listed for the `XML` language (see [Maven pom.xml files](#maven-pomxml-files)). Only artifacts that are already in your local Maven repository are offered.
 
 **The first start takes long**
 The first start downloads about 390 MB and indexes the JDK and your dependencies. Later starts are much faster.

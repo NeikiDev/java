@@ -1,5 +1,7 @@
+use crate::lsp_warn;
 use proxy_common::encode_lsp;
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::{
     io::{self, Write},
     sync::{
@@ -69,6 +71,25 @@ impl Output {
 
     pub fn send_value(&self, value: &impl Serialize) -> bool {
         self.send_raw(encode_lsp(value).into_bytes())
+    }
+
+    /// Answer the editor's request `id` with the result `compute` returns,
+    /// computed on a worker thread named `name` so the caller's message loop
+    /// keeps running. Returns whether the worker was started.
+    pub fn respond_from_worker(
+        &self,
+        name: &str,
+        id: Value,
+        compute: impl FnOnce() -> Value + Send + 'static,
+    ) -> bool {
+        let output = self.clone();
+        let spawned = thread::Builder::new().name(name.into()).spawn(move || {
+            output.send_value(&json!({ "jsonrpc": "2.0", "id": id, "result": compute() }));
+        });
+        if let Err(error) = &spawned {
+            lsp_warn!("[{name}] cannot start a completion worker: {error}");
+        }
+        spawned.is_ok()
     }
 
     pub fn failed(&self) -> bool {
