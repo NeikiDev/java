@@ -136,6 +136,12 @@ pub(crate) fn position(line: u64, character: u64) -> Value {
     serde_json::json!({ "line": line, "character": character })
 }
 
+/// The position right after the first `marker` in `text`.
+#[cfg(test)]
+pub(crate) fn position_after(text: &str, marker: &str) -> Value {
+    position_at(text, text.find(marker).unwrap() + marker.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

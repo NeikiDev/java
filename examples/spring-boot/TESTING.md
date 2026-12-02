@@ -20,6 +20,13 @@ Undo each "break it" edit after checking it. Items marked "known gap" are limits
 - [ ] Break it: change `mappedBy = "customer"` to `mappedBy = "owner"`, expect an error
 - [ ] Break it: remove `@Id` from `PurchaseOrder`, expect an entity error
 
+## Generating code (`Customer.java`)
+- [ ] Code actions (cmd-.) on an empty line in the class offer "Generate setters" and "Generate constructor" (the getters already exist, so "Generate getters" is not offered)
+- [ ] With the cursor on the field `email`, "Generate setter for 'email'" comes first
+- [ ] "Generate equals() and hashCode()" is not offered here, because `Customer` is an `@Entity`
+- [ ] In `CustomerService.java` it is offered: it adds both methods at the end of the class and imports `java.util.Objects`
+- [ ] Undo, run "Generate setters" in `Customer.java`, open the menu again: "Generate setters" is no longer offered
+
 ## Spring beans
 - [ ] Break it: remove `@Service` from `CustomerService`, expect "no bean found" on the controller constructor
 - [ ] Break it: change `${shop.greeting}` to `${shop.greting}`, expect an unresolved property warning. Known gap: the server does not report this yet

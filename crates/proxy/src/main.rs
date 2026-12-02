@@ -1,8 +1,13 @@
+mod code_generation;
 mod completions;
 mod dap_relay;
 mod decompile;
+mod document_symbols;
 mod documents;
+mod file_templates;
 mod http;
+mod java_files;
+mod java_source;
 mod json_walk;
 mod library_jobs;
 mod library_sources;
@@ -22,6 +27,7 @@ mod user_temp;
 use completions::{process_completions, sanitize_resolved_completion};
 use decompile::{DecompileCoordinator, Priority, RewriteJob, RewriteMode, SharedWriter};
 use http::{handle_http, LspChannel};
+use java_files::JavaFiles;
 use library_jobs::{Finished, Job, LibraryJobs};
 use maven_pom::MavenPom;
 use navigation_cache::Foreign;
@@ -35,7 +41,6 @@ use proxy_common::{
     spawn_parent_monitor, zed_file_uri, LspReader,
 };
 use serde_json::{json, Value};
-use spring_data::SpringData;
 use spring_properties::SpringProperties;
 use std::{
     collections::{HashMap, HashSet},
@@ -126,8 +131,8 @@ struct StdinContext {
     spring: Option<SpringProperties<Box<dyn Write + Send>>>,
     /// IntelliJ mode: completion in Maven `pom.xml` files.
     maven: Option<MavenPom>,
-    /// IntelliJ mode: completion of Spring Data query method names.
-    spring_data: Option<SpringData<Box<dyn Write + Send>>>,
+    /// IntelliJ mode: the proxy's own completions in Java files.
+    java: Option<JavaFiles<Box<dyn Write + Send>>>,
 }
 
 struct StdoutContext {
@@ -281,8 +286,8 @@ fn main() {
             )
         }),
         maven: (server_mode() == ServerMode::Intellij).then(|| MavenPom::new(output.clone())),
-        spring_data: (server_mode() == ServerMode::Intellij)
-            .then(|| SpringData::new(http_channel.clone(), output.clone())),
+        java: (server_mode() == ServerMode::Intellij)
+            .then(|| JavaFiles::new(http_channel.clone(), output.clone())),
     };
     thread::spawn(move || run_zed_input(stdin_context));
 
@@ -385,10 +390,10 @@ fn run_zed_input(context: StdinContext) {
 fn answered_by_proxy(context: &StdinContext, raw: &[u8]) -> bool {
     let spring = context.spring.as_ref();
     let maven = context.maven.as_ref();
-    let spring_data = context.spring_data.as_ref();
+    let java = context.java.as_ref();
     spring.is_some_and(|spring| spring.handle(raw))
         || maven.is_some_and(|maven| maven.handle(raw))
-        || spring_data.is_some_and(|spring_data| spring_data.handle(raw))
+        || java.is_some_and(|java| java.handle(raw))
 }
 
 fn route_zed_message(context: &StdinContext, raw: &[u8]) -> InputRoute {
@@ -991,7 +996,7 @@ mod tests {
                 latest_workspace: Arc::clone(&self.latest_workspace),
                 spring: None,
                 maven: None,
-                spring_data: None,
+                java: None,
             }
         }
 

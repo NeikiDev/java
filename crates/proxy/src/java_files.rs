@@ -1,0 +1,598 @@
+//! What the proxy adds in Java files: completion items
+//! ([`crate::spring_data`], [`crate::file_templates`]) and code actions
+//! ([`crate::code_generation`]).
+//!
+//! Where one of them applies, the editor's request is not forwarded. The
+//! proxy sends the same request to the server itself, builds its own part
+//! at the same time and answers with both: its completion items before the
+//! server's, its code actions after them.
+//!
+//! These requests carry a position but not the text around it, so the text
+//! of open Java files is mirrored here.
+
+use std::{io::Write, thread, time::Duration};
+
+use proxy_common::{
+    contains_subslice,
+    contract::{DECOMPILED_DIR, LIBRARY_SOURCES_DIR},
+    parse_lsp_content,
+};
+use serde_json::{json, Map, Value};
+
+use crate::{
+    code_generation,
+    completions::demote_unlikely_types,
+    documents::{document_uri, is_lifecycle_notification, track, Documents},
+    file_templates::{new_file_at, NewFile},
+    http::LspChannel,
+    output::Output,
+    spring_data::{method_name_at, MethodName},
+};
+
+/// Marks the proxy's items in `data`, so their `completionItem/resolve` is
+/// answered here: the server does not know them.
+const ITEM_MARKER: &str = "javaLspProxyItem";
+/// How long the server may take for a request the proxy forwards itself,
+/// and for one it only needs to build its own part.
+const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+/// LSP `InsertTextFormat`s.
+pub const PLAIN_TEXT: u8 = 1;
+pub const SNIPPET: u8 = 2;
+
+pub struct JavaFiles<W> {
+    channel: LspChannel<W>,
+    output: Output,
+    documents: Documents,
+}
+
+/// The proxy's completion at a position.
+enum Own {
+    QueryMethod(MethodName),
+    NewFile(NewFile),
+}
+
+impl Own {
+    fn at(text: &str, position: &Value) -> Option<Self> {
+        let query_method = || method_name_at(text, position).map(Self::QueryMethod);
+        let new_file = || new_file_at(text, position).map(Self::NewFile);
+        query_method().or_else(new_file)
+    }
+
+    fn items<W: Write>(&self, channel: &LspChannel<W>, uri: &str) -> Vec<Value> {
+        match self {
+            Self::QueryMethod(method_name) => method_name.items(channel, uri),
+            Self::NewFile(new_file) => new_file.items(channel, uri),
+        }
+    }
+}
+
+impl<W: Write + Send + 'static> JavaFiles<W> {
+    pub fn new(channel: LspChannel<W>, output: Output) -> Self {
+        Self {
+            channel,
+            output,
+            documents: Documents::default(),
+        }
+    }
+
+    /// Look at an editor message; returns whether the proxy answers it
+    /// itself, so the server must not see it.
+    pub fn handle(&self, raw: &[u8]) -> bool {
+        if contains_subslice(raw, ITEM_MARKER.as_bytes()) && self.resolve_own_item(raw) {
+            return true;
+        }
+        if !may_concern_java_text(raw) {
+            return false;
+        }
+        let Some(message) = parse_lsp_content(raw) else {
+            return false;
+        };
+        let Some(uri) = document_uri(&message).filter(|uri| uri.ends_with(".java")) else {
+            return false;
+        };
+        let method = message.get("method").and_then(Value::as_str);
+        if is_lifecycle_notification(method) {
+            track(&mut self.documents.lock().unwrap(), uri, &message);
+            return false;
+        }
+        match method {
+            Some("textDocument/completion") => self.complete(uri, &message),
+            Some("textDocument/codeAction") => self.code_actions(uri, &message),
+            _ => false,
+        }
+    }
+
+    /// Resolving one of the proxy's items adds nothing: answer with the item.
+    fn resolve_own_item(&self, raw: &[u8]) -> bool {
+        let Some(message) = parse_lsp_content(raw) else {
+            return false;
+        };
+        let is_own = message["method"] == "completionItem/resolve"
+            && message
+                .pointer(&format!("/params/data/{ITEM_MARKER}"))
+                .is_some();
+        let Some(id) = message.get("id").filter(|_| is_own) else {
+            return false;
+        };
+        self.output
+            .send_value(&json!({ "jsonrpc": "2.0", "id": id, "result": message["params"] }))
+    }
+
+    fn complete(&self, uri: &str, message: &Value) -> bool {
+        let (Some(id), Some(params)) = (message.get("id"), message.get("params")) else {
+            return false;
+        };
+        let own = {
+            let documents = self.documents.lock().unwrap();
+            documents
+                .get(uri)
+                .and_then(|text| Own::at(text, params.get("position")?))
+        };
+        let Some(own) = own else {
+            return false;
+        };
+        let (channel, uri, params) = (self.channel.clone(), uri.to_string(), params.clone());
+        self.output
+            .respond_from_worker("java-completions", id.clone(), move || {
+                // The proxy's items and the server's do not depend on each
+                // other, so they are fetched at the same time.
+                let (items, mut response) = thread::scope(|scope| {
+                    let items = scope.spawn(|| own.items(&channel, &uri));
+                    let response = channel.send_request(
+                        "textDocument/completion".into(),
+                        params,
+                        FORWARD_TIMEOUT,
+                    );
+                    (items.join().unwrap_or_default(), response)
+                });
+                demote_unlikely_types(&mut response);
+                merged(response["result"].take(), items)
+            })
+    }
+}
+
+impl<W: Write + Send + 'static> JavaFiles<W> {
+    fn code_actions(&self, uri: &str, message: &Value) -> bool {
+        let (Some(id), Some(params)) = (message.get("id"), message.get("params")) else {
+            return false;
+        };
+        if !code_generation::may_offer(params) {
+            return false;
+        }
+        let Some(text) = self.documents.lock().unwrap().get(uri).cloned() else {
+            return false;
+        };
+        let (channel, uri, params) = (self.channel.clone(), uri.to_string(), params.clone());
+        self.output
+            .respond_from_worker("java-code-actions", id.clone(), move || {
+                let (generated, mut response) = thread::scope(|scope| {
+                    let generated =
+                        scope.spawn(|| generated_actions(&channel, &uri, &text, &params));
+                    let response = channel.send_request(
+                        "textDocument/codeAction".into(),
+                        params.clone(),
+                        FORWARD_TIMEOUT,
+                    );
+                    (generated.join().unwrap_or_default(), response)
+                });
+                with_actions(response["result"].take(), generated)
+            })
+    }
+}
+
+/// The proxy's code actions for a request with `params` in the file `uri`
+/// with the text `text`. The members of its classes come from the server.
+fn generated_actions<W: Write>(
+    channel: &LspChannel<W>,
+    uri: &str,
+    text: &str,
+    params: &Value,
+) -> Vec<Value> {
+    let symbols = channel.send_request(
+        "textDocument/documentSymbol".into(),
+        json!({ "textDocument": { "uri": uri } }),
+        LOOKUP_TIMEOUT,
+    );
+    code_generation::actions(text, uri, &symbols["result"], params)
+}
+
+/// The server's code actions (a list, or nothing) followed by `actions`.
+fn with_actions(server_result: Value, actions: Vec<Value>) -> Value {
+    let mut all = match server_result {
+        Value::Array(server_actions) => server_actions,
+        _ => Vec::new(),
+    };
+    all.extend(actions);
+    Value::Array(all)
+}
+
+/// Whether a raw editor message may open, change or close a Java file, or
+/// ask for completion or code actions in one. Checked before parsing,
+/// since most messages do neither. Library sources and decompiled classes
+/// are not the project's files: the server knows them under other names.
+fn may_concern_java_text(raw: &[u8]) -> bool {
+    let mentions = |text: &str| contains_subslice(raw, text.as_bytes());
+    let is_handled = mentions("\"textDocument/did")
+        || mentions("\"textDocument/completion\"")
+        || mentions("\"textDocument/codeAction\"");
+    let is_foreign = mentions(LIBRARY_SOURCES_DIR) || mentions(DECOMPILED_DIR);
+    mentions(".java\"") && is_handled && !is_foreign
+}
+
+/// A completion item of the proxy, without its edit. `index` is its place
+/// among the proxy's items, which all come before the server's.
+pub fn own_item(index: usize, label: &str, kind: u8, insert_text_format: u8) -> Value {
+    json!({
+        "label": label,
+        "kind": kind,
+        "filterText": label,
+        // A space sorts before the server's items.
+        "sortText": format!(" {index:04}"),
+        "insertTextFormat": insert_text_format,
+        "data": { ITEM_MARKER: true },
+    })
+}
+
+/// The server's completion result (a list, an array of items or nothing)
+/// with `items` in front. Always incomplete: the items depend on the typed
+/// text, so the editor must ask again as the user types.
+fn merged(server_result: Value, mut items: Vec<Value>) -> Value {
+    let mut list = match server_result {
+        Value::Object(list) => list,
+        Value::Array(server_items) => Map::from_iter([("items".to_string(), json!(server_items))]),
+        _ => Map::new(),
+    };
+    if let Some(Value::Array(server_items)) = list.remove("items") {
+        items.extend(server_items);
+    }
+    list.insert("isIncomplete".into(), json!(true));
+    list.insert("items".into(), json!(items));
+    Value::Object(list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        documents::{position, position_after},
+        pending::PendingResponses,
+        tcp::connected_streams,
+    };
+    use proxy_common::{encode_lsp, LspReader};
+    use std::{
+        net::TcpStream,
+        sync::{atomic::AtomicU64, Arc, Mutex},
+    };
+
+    const REPOSITORY_URI: &str = "file:///p/CustomerRepository.java";
+    const REPOSITORY: &str = "package shop;\n\n\
+        interface CustomerRepository extends JpaRepository<Customer, Long> {\n\
+        \x20   List<Customer> findByEm\n\
+        \x20   Optional<Cus\n\
+        }\n";
+
+    /// A [`JavaFiles`] whose server and editor are the test itself.
+    struct Session {
+        completions: JavaFiles<TcpStream>,
+        server: LspReader<TcpStream>,
+        editor: LspReader<TcpStream>,
+        pending: Arc<PendingResponses>,
+        output: Output,
+    }
+
+    impl Session {
+        fn start() -> Self {
+            let (to_server, server) = connected_streams();
+            let (to_editor, editor) = connected_streams();
+            let pending = Arc::new(PendingResponses::new());
+            let channel = LspChannel {
+                writer: Arc::new(Mutex::new(to_server)),
+                pending: Arc::clone(&pending),
+                counter: Arc::new(AtomicU64::new(1)),
+                owned_id_prefix: "test-".into(),
+            };
+            let output = Output::start_with_writer(to_editor);
+            Self {
+                completions: JavaFiles::new(channel, output.clone()),
+                server: LspReader::new(server),
+                editor: LspReader::new(editor),
+                pending,
+                output,
+            }
+        }
+
+        /// Whether the proxy answers the editor's `message` itself.
+        fn editor_sends(&self, message: Value) -> bool {
+            self.completions.handle(encode_lsp(&message).as_bytes())
+        }
+
+        fn open(&self, uri: &str, text: &str) -> bool {
+            self.editor_sends(json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": { "textDocument": { "uri": uri, "text": text } }
+            }))
+        }
+
+        fn complete_after(&self, uri: &str, text: &str, marker: &str) -> bool {
+            self.editor_sends(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "textDocument/completion",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": position_after(text, marker)
+                }
+            }))
+        }
+
+        /// Answer the next request the proxy sends to the server; returns
+        /// the request's method.
+        fn server_answers(&mut self, answer: impl Fn(&Value) -> Value) -> String {
+            let frame = self.server.read_message().unwrap().unwrap();
+            let request = parse_lsp_content(&frame).unwrap();
+            let result = answer(&request);
+            let response = json!({ "jsonrpc": "2.0", "id": request["id"], "result": result });
+            assert!(self.pending.route(&response));
+            request["method"].as_str().unwrap().to_string()
+        }
+
+        fn editor_receives(&mut self) -> Value {
+            parse_lsp_content(&self.editor.read_message().unwrap().unwrap()).unwrap()
+        }
+
+        fn received_labels(&mut self) -> Vec<String> {
+            let response = self.editor_receives();
+            assert_eq!(response["id"], json!(7));
+            assert_eq!(response["result"]["isIncomplete"], json!(true));
+            let items = response["result"]["items"].as_array().unwrap();
+            let label = |item: &Value| item["label"].as_str().unwrap().to_string();
+            items.iter().map(label).collect()
+        }
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            self.output.shutdown();
+        }
+    }
+
+    /// What the server answers while a query method name is completed.
+    fn repository_answer(request: &Value) -> Value {
+        match request["method"].as_str() {
+            Some("textDocument/definition") => {
+                assert_eq!(request["params"]["position"], position(2, 51));
+                json!([{ "targetUri": "file:///p/Customer.java" }])
+            }
+            Some("textDocument/documentSymbol") => {
+                let uri = &request["params"]["textDocument"]["uri"];
+                assert_eq!(uri, "file:///p/Customer.java");
+                json!([{ "name": "Customer", "kind": 5, "children": [
+                    { "name": "email", "kind": 8, "detail": ": String" },
+                ] }])
+            }
+            Some("textDocument/completion") => {
+                json!({ "isIncomplete": false, "items": [{ "label": "equals" }] })
+            }
+            other => panic!("unexpected request {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_query_method_gets_own_and_server_items() {
+        let mut session = Session::start();
+        assert!(!session.open(REPOSITORY_URI, REPOSITORY));
+        assert!(session.complete_after(REPOSITORY_URI, REPOSITORY, "findByEm"));
+
+        let mut methods: Vec<String> = (0..3)
+            .map(|_| session.server_answers(repository_answer))
+            .collect();
+        methods.sort();
+        assert_eq!(
+            methods,
+            [
+                "textDocument/completion",
+                "textDocument/definition",
+                "textDocument/documentSymbol"
+            ]
+        );
+        assert_eq!(session.received_labels(), ["findByEmail", "equals"]);
+    }
+
+    #[test]
+    fn a_new_file_gets_templates_and_server_items() {
+        let uri = "file:///p/src/main/java/shop/Order.java";
+        let mut session = Session::start();
+        session.open(uri, "cl");
+        assert!(session.complete_after(uri, "cl", "cl"));
+        for _ in 0..2 {
+            session.server_answers(|request| match request["method"].as_str() {
+                Some("workspace/executeCommand") => {
+                    assert_eq!(request["params"]["arguments"][0], json!(uri));
+                    json!("package shop;\n\npublic class Order {\n\t|\n}")
+                }
+                _ => json!([{ "label": "class" }]),
+            });
+        }
+        let response = session.editor_receives();
+        let items = response["result"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0]["textEdit"]["newText"],
+            json!("package shop;\n\npublic class Order {\n    $0\n\\}")
+        );
+        assert_eq!(items[0]["insertTextFormat"], json!(SNIPPET));
+        assert_eq!(items[1], json!({ "label": "class" }));
+    }
+
+    fn code_action_request(uri: &str, only: Option<Value>) -> Value {
+        let cursor = position(1, 9);
+        let mut context = json!({ "diagnostics": [] });
+        if let Some(only) = only {
+            context["only"] = only;
+        }
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": uri },
+                "range": { "start": cursor, "end": cursor },
+                "context": context
+            }
+        })
+    }
+
+    #[test]
+    fn generated_code_actions_follow_the_servers() {
+        let uri = "file:///p/A.java";
+        let mut session = Session::start();
+        session.open(uri, "class A {\n    int x;\n}\n");
+        assert!(session.editor_sends(code_action_request(uri, None)));
+        for _ in 0..2 {
+            session.server_answers(|request| match request["method"].as_str() {
+                Some("textDocument/documentSymbol") => json!([{
+                    "name": "A",
+                    "kind": 5,
+                    "range": { "start": position(0, 0), "end": position(2, 1) },
+                    "selectionRange": { "start": position(0, 6), "end": position(0, 7) },
+                    "children": [{
+                        "name": "x",
+                        "kind": 8,
+                        "detail": ": int",
+                        "range": { "start": position(1, 4), "end": position(1, 9) },
+                        "selectionRange": { "start": position(1, 8), "end": position(1, 9) }
+                    }]
+                }]),
+                Some("textDocument/codeAction") => json!([{ "title": "Organize imports" }]),
+                other => panic!("unexpected request {other:?}"),
+            });
+        }
+        let response = session.editor_receives();
+        assert_eq!(response["id"], json!(7));
+        let actions = response["result"].as_array().unwrap();
+        assert_eq!(actions[0], json!({ "title": "Organize imports" }));
+        assert_eq!(
+            actions[1]["title"],
+            json!("Generate getter and setter for 'x'")
+        );
+        let edit = &actions[1]["edit"]["changes"][uri][0];
+        assert_eq!(edit["range"]["start"], position(2, 0));
+        assert!(edit["newText"]
+            .as_str()
+            .unwrap()
+            .contains("public int getX() {"));
+    }
+
+    #[test]
+    fn code_actions_the_proxy_has_no_part_in_go_to_the_server() {
+        let uri = "file:///p/A.java";
+        let session = Session::start();
+        // The file is not open, so its text is unknown.
+        assert!(!session.editor_sends(code_action_request(uri, None)));
+        session.open(uri, "class A {\n    int x;\n}\n");
+        // On save the editor asks for one kind only.
+        let on_save = Some(json!(["source.organizeImports"]));
+        assert!(!session.editor_sends(code_action_request(uri, on_save)));
+        assert!(session.editor_sends(code_action_request(uri, Some(json!(["source"])))));
+    }
+
+    #[test]
+    fn code_actions_survive_a_server_that_does_not_answer() {
+        assert_eq!(
+            with_actions(Value::Null, vec![json!({ "title": "ours" })]),
+            json!([{ "title": "ours" }])
+        );
+        assert_eq!(with_actions(json!({ "error": 1 }), Vec::new()), json!([]));
+    }
+
+    #[test]
+    fn the_server_failing_still_yields_own_items() {
+        let text = REPOSITORY.replace("findByEm", "fin");
+        let mut session = Session::start();
+        session.open(REPOSITORY_URI, &text);
+        assert!(session.complete_after(REPOSITORY_URI, &text, "List<Customer> fin"));
+        // Null stands for an error or a timeout: there is no result.
+        for _ in 0..2 {
+            session.server_answers(|_| Value::Null);
+        }
+        assert_eq!(session.received_labels()[0], "findBy");
+    }
+
+    #[test]
+    fn other_completions_and_unknown_files_go_to_the_server() {
+        let session = Session::start();
+        assert!(!session.complete_after(REPOSITORY_URI, REPOSITORY, "findByEm"));
+        session.open(REPOSITORY_URI, REPOSITORY);
+        assert!(!session.complete_after(REPOSITORY_URI, REPOSITORY, "Optional<Cus"));
+        assert!(session.complete_after(REPOSITORY_URI, REPOSITORY, "findByEm"));
+    }
+
+    #[test]
+    fn own_items_are_resolved_by_the_proxy() {
+        let mut session = Session::start();
+        let item = own_item(0, "findByEmail", 2, PLAIN_TEXT);
+        assert!(session.editor_sends(json!({
+            "jsonrpc": "2.0", "id": 9, "method": "completionItem/resolve", "params": item
+        })));
+        assert_eq!(
+            session.editor_receives(),
+            json!({ "jsonrpc": "2.0", "id": 9, "result": item })
+        );
+        // The server's items are its own, whatever they mention.
+        assert!(!session.editor_sends(json!({
+            "jsonrpc": "2.0", "id": 10, "method": "completionItem/resolve",
+            "params": { "label": ITEM_MARKER, "data": 3 }
+        })));
+    }
+
+    #[test]
+    fn a_file_that_mentions_the_marker_is_still_tracked() {
+        let text = REPOSITORY.replace("package shop;", &format!("// {ITEM_MARKER}"));
+        let session = Session::start();
+        assert!(!session.open(REPOSITORY_URI, &text));
+        assert!(session.complete_after(REPOSITORY_URI, &text, "findByEm"));
+    }
+
+    #[test]
+    fn own_items_come_before_the_servers() {
+        let ours = vec![json!({ "label": "findByEmail" })];
+        let list = merged(
+            json!({ "isIncomplete": false, "itemDefaults": { "x": 1 }, "items": [{ "label": "equals" }] }),
+            ours.clone(),
+        );
+        assert_eq!(
+            list,
+            json!({
+                "isIncomplete": true,
+                "itemDefaults": { "x": 1 },
+                "items": [{ "label": "findByEmail" }, { "label": "equals" }]
+            })
+        );
+        let from_array = merged(json!([{ "label": "equals" }]), ours.clone());
+        assert_eq!(from_array["items"].as_array().unwrap().len(), 2);
+        // A failed or empty server answer still yields the proxy's items.
+        let alone = merged(Value::Null, ours);
+        assert_eq!(alone["items"][0]["label"], json!("findByEmail"));
+        assert_eq!(own_item(1, "x", 2, PLAIN_TEXT)["sortText"], json!(" 0001"));
+    }
+
+    #[test]
+    fn only_java_text_messages_are_parsed() {
+        let completion = br#"{"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///R.java"}}}"#;
+        let hover = br#"{"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///R.java"}}}"#;
+        let xml = br#"{"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///pom.xml"}}}"#;
+        let action = br#"{"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///R.java"}}}"#;
+        assert!(may_concern_java_text(completion));
+        assert!(may_concern_java_text(action));
+        assert!(!may_concern_java_text(hover));
+        assert!(!may_concern_java_text(xml));
+        // Files extracted from libraries belong to the server under
+        // another name.
+        let library = format!(
+            r#"{{"method":"textDocument/completion","params":{{"textDocument":{{"uri":"file:///tmp/{LIBRARY_SOURCES_DIR}/x/R.java"}}}}}}"#
+        );
+        assert!(!may_concern_java_text(library.as_bytes()));
+    }
+}

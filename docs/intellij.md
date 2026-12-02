@@ -8,6 +8,8 @@ This page explains everything about the IntelliJ mode in detail. For a quick set
 - [License](#license)
 - [Build tools and JDKs](#build-tools-and-jdks)
 - [Library sources](#library-sources)
+- [Snippets and new files](#snippets-and-new-files)
+- [Generating code](#generating-code)
 - [Spring Boot properties files](#spring-boot-properties-files)
 - [Spring Data query methods](#spring-data-query-methods)
 - [Maven pom.xml files](#maven-pomxml-files)
@@ -23,8 +25,10 @@ Zed  ──LSP──>  java-lsp-proxy  ──LSP──>  intellij-server
                   │
                   ├─ turns jar: library links into real files Zed can open
                   ├─ rewrites IntelliJ hover links into links Zed can follow
-                  ├─ completes Spring Boot keys, Spring Data method names
-                  │  and Maven dependencies itself
+                  ├─ completes Spring Boot keys, Spring Data method names,
+                  │  Maven dependencies and new-file templates itself
+                  ├─ adds code actions that generate getters, setters,
+                  │  constructors, equals() and hashCode()
                   └─ relays the debugger and fixes its source paths
 ```
 
@@ -101,6 +105,55 @@ Go to definition into the JDK or a dependency opens its source code. The proxy e
 A class without sources (a dependency that has no sources jar, or a JDK without `src.zip`) opens as a stub the server generates from the class file: all declarations and signatures, but no method bodies (`/* compiled code */`). Hover, go to definition and the outline work inside the stub.
 
 Links inside hover documentation open in Zed, except links to classes without sources, which are shown as plain text.
+
+## Snippets and new files
+
+**In code** the server brings IntelliJ's live templates. They show up in completion like any other suggestion:
+
+| Type | Where | You get |
+|---|---|---|
+| `sout`, `soutv`, `soutm` | in a method | `System.out.println(...)`, with a variable or the method name |
+| `fori`, `iter` | in a method | a counting loop, a for-each loop |
+| `ifn` | in a method | `if (x == null) { }` |
+| `psvm` or `main` | in a class | `public static void main(String[] args) { }` |
+| `pub` | in a class | getters, `equals`, `hashCode`, `toString` |
+
+**In a new file**, type the kind of type you want: `class`, `interface`, `record`, `enum`, `@interface` or `exception`. The suggestion marked "New class" (or "New record", and so on) inserts the whole declaration, with the package of the folder and the name of the file:
+
+```java
+package dev.example.shop.order;
+
+public class Invoice {
+    
+}
+```
+
+This works as long as the file has no type yet. A license comment, a `package` statement and imports may already be there; an existing `package` statement is not repeated. A file outside the project's source folders gets the declaration without a package.
+
+The server only completes the keyword here. The proxy asks it to fill in a file template (the `interpolateFileTemplate` command the VS Code extension uses when a file is created) and offers the result as a snippet. The templates are the defaults of the VS Code extension and cannot be changed yet.
+
+## Generating code
+
+Open the code actions menu (`cmd-.` on macOS, `ctrl-.` on Linux and Windows) anywhere in a class or enum:
+
+| Action | What it adds |
+|---|---|
+| Generate getters and setters | A getter and a setter for every field that lacks one. Also offered as "Generate getters" and "Generate setters" alone |
+| Generate getter and setter for 'name' | The same for one field, when the cursor is on its declaration |
+| Generate constructor | A constructor that sets the fields |
+| Generate equals() and hashCode() | Both methods over the fields, with `java.util.Objects` |
+| Generate toString() | From the server itself |
+
+The new members are added at the end of the class the cursor is in, indented like the rest of the file. An action is only offered when it has something to add:
+
+- Methods that already exist are not generated again. An existing constructor with the same parameter types, or an existing `equals()` or `hashCode()`, hides the action.
+- Static fields are left out everywhere. A `final` field gets no setter, and a `final` field with an initializer is not a constructor parameter.
+- A `boolean` field gets `isActive()`. A field named `isDone` of type `boolean` or `Boolean` becomes the property `done` (`setDone`).
+- `equals()` compares primitives with `==`, `float` and `double` with `compare`, arrays with `Arrays.equals`, everything else with `Objects.equals`. Missing imports are added.
+- Enums get getters and a constructor, interfaces and records get nothing.
+- JPA entities (`@Entity`, `@MappedSuperclass`) get no "Generate equals() and hashCode()". Comparing all fields is wrong for them: the id changes when the object is saved, reading a lazy collection loads it, and Hibernate may hand out a proxy of another class. Write these two by hand, for example comparing only the id.
+
+The server offers only "Generate toString()". For the rest the proxy asks the server for the class's fields, methods and constructors and writes the members itself. They always cover all fields; there is no dialog to pick some of them. When the editor asks for one kind of action only (for example `source.organizeImports` on save), the generated ones are not added.
 
 ## Spring Boot properties files
 
@@ -210,6 +263,8 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 - Completion, including auto import with the package shown (`List (java.util)`). Types from `java.awt`, `com.sun`, `sun`, `jdk`, `org.graalvm` and `io.micrometer.shaded` are sorted to the end of the list, so `java.util.List` comes before `java.awt.List`. They can still be picked.
 - Diagnostics and IntelliJ inspections, for example raw types and unused variables
 - Quick fixes and code actions
+- Snippets in code (`sout`, `fori`, `psvm`, ...) and templates for a new file (`class`, `record`, ...), see [Snippets and new files](#snippets-and-new-files)
+- Code actions that generate getters, setters, a constructor, `equals()` and `hashCode()`, see [Generating code](#generating-code)
 - Hover documentation, go to definition, find references, rename, formatting, inlay hints
 - Go to definition into the JDK and into dependencies, with sources where they exist and a signature stub where they do not
 - Debugging of `main` methods and of single tests, including Spring Boot apps

@@ -16,6 +16,12 @@ Logs: `zed: open log` and, for the server, the language server log view
 - [ ] Rename `Greeter.greet` (F2) updates `App.java` and `GreeterTest.java`
 - [ ] Format document works
 
+## Snippets and new files
+- [ ] In a method, type `sout`: `System.out.println()` is offered
+- [ ] In a class, type `psvm`: a `main` method is offered
+- [ ] Create `src/main/java/dev/example/demo/Invoice.java`, type `cl`: "class, New class" inserts the package and `public class Invoice { }`, with the cursor inside
+- [ ] Create another file, type `rec`, `en` or `int`: record, enum, interface and annotation are offered the same way
+
 ## Navigation
 - [ ] Go to definition on `Person::isAdult` jumps to `Person.java`
 - [ ] Find references on `Greeter.greet`

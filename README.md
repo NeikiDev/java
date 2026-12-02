@@ -20,6 +20,8 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | | |
 |---|---|
 | ✅ | Completion with auto import (`List (java.util)`) |
+| ✅ | Snippets: `sout`, `fori`, `iter`, `psvm` and more, and `class`, `interface`, `record`, `enum` in a new file |
+| ✅ | Generate getters and setters, a constructor, `equals()` and `hashCode()`, `toString()` from the code actions menu |
 | ✅ | IntelliJ inspections, quick fixes, rename, find references, formatting |
 | ✅ | Go to definition into the JDK and your dependencies (classes without sources open as a signature stub) |
 | ✅ | Debugging `main` methods and single tests (also Spring Boot apps) |
@@ -258,7 +260,6 @@ Ideas for what could come next. None of this is built yet. "Seen" means the serv
 | Run tests without the debugger, with results | Test discovery per file and module, used today only for the debug buttons | Tried for discovery. Zed has no test results view for extensions |
 | Spring beans and endpoints | Lists of beans and HTTP endpoints with their locations (`intellij.spring.beans`, `intellij.spring.endpoints`) | Tried. Needs a place in Zed to show them |
 | Clickable stack traces | Commands that resolve a stack trace line to a file and line | Seen |
-| New class from a template | File templates for class, interface, record, enum, annotation | Seen |
 | Import progress in the status bar | Notifications about the Maven or Gradle import, which Zed currently ignores | Seen in the Zed log |
 | IntelliJ tools for the AI agent | 23 tools (run configurations and more) reachable through the server | Tried: the list is returned. Would need a bridge to a Zed context server |
 
@@ -301,7 +302,7 @@ This fork is based on [zed-extensions/java](https://github.com/zed-extensions/ja
 
 - The opt-in `intellij` language server: download, license and privacy settings, configuration
 - IntelliJ debug adapters (`intellij_jvm`, `intellij_gradle`, `intellij_bazel`) and gutter debugging of mains and tests
-- Proxy support for IntelliJ: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion
+- Proxy support for IntelliJ: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion, templates for new Java files, code actions that generate getters, setters, constructors, `equals()` and `hashCode()`
 - Completion labels that show the package (`List (java.util)`), with rarely wanted types (`java.awt`, JDK internals) sorted last
 - Native binaries downloaded from this repository's releases
 

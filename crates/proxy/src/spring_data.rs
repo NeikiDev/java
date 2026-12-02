@@ -5,145 +5,40 @@
 //! method name is typed in an interface that extends a `...Repository<Entity,
 //! Id>`, the proxy asks the server where the entity is declared and which
 //! fields it has (standard `textDocument/definition` and
-//! `textDocument/documentSymbol`), and puts the names that continue the
-//! typed one in front of the server's own completion items.
+//! `textDocument/documentSymbol`) and offers the names that continue the
+//! typed one ([`crate::java_files`] adds them to the server's items).
 
-use std::{io::Write, ops::Range, thread, time::Duration};
+use std::{io::Write, time::Duration};
 
-use proxy_common::{contains_subslice, parse_lsp_content};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::{
-    completions::demote_unlikely_types,
-    documents::{
-        document_uri, is_lifecycle_notification, offset_at, position_at, track, Documents,
-        TypedRange,
-    },
+    document_symbols,
+    documents::{offset_at, position_at, TypedRange},
     http::LspChannel,
-    output::Output,
+    java_files::{own_item, PLAIN_TEXT},
+    java_source::{
+        after_last_boundary, code_only, hidden_regions, imports_edit, is_hidden_at,
+        is_identifier_character, trailing_identifier,
+    },
     query_methods::{may_be_query_method, return_type, suggestions, Field},
 };
 
-/// Marks the proxy's items in `data`, so their `completionItem/resolve` is
-/// answered here: the server does not know them.
-const ITEM_MARKER: &str = "javaLspProxySpringData";
 const REPOSITORY_TYPE: &str = "Repository<";
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
-const COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ITEMS: usize = 50;
-/// LSP `CompletionItemKind.Method` and `InsertTextFormat.PlainText`.
+/// LSP `CompletionItemKind.Method`.
 const KIND_METHOD: u8 = 2;
-const PLAIN_TEXT: u8 = 1;
-/// LSP `SymbolKind.Property` and `SymbolKind.Field`.
-const FIELD_SYMBOLS: [u64; 2] = [7, 8];
 /// Types of generated return types and the classes to import for them.
 const IMPORTS: &[(&str, &str)] = &[
     ("List<", "java.util.List"),
     ("Optional<", "java.util.Optional"),
 ];
 
-pub struct SpringData<W> {
-    channel: LspChannel<W>,
-    output: Output,
-    documents: Documents,
-}
-
-impl<W: Write + Send + 'static> SpringData<W> {
-    pub fn new(channel: LspChannel<W>, output: Output) -> Self {
-        Self {
-            channel,
-            output,
-            documents: Documents::default(),
-        }
-    }
-
-    /// Look at an editor message; returns whether the proxy answers it
-    /// itself, so the server must not see it.
-    pub fn handle(&self, raw: &[u8]) -> bool {
-        if contains_subslice(raw, ITEM_MARKER.as_bytes()) && self.resolve_own_item(raw) {
-            return true;
-        }
-        if !may_concern_java_text(raw) {
-            return false;
-        }
-        let Some(message) = parse_lsp_content(raw) else {
-            return false;
-        };
-        let Some(uri) = document_uri(&message).filter(|uri| uri.ends_with(".java")) else {
-            return false;
-        };
-        let method = message.get("method").and_then(Value::as_str);
-        if is_lifecycle_notification(method) {
-            track(&mut self.documents.lock().unwrap(), uri, &message);
-            return false;
-        }
-        method == Some("textDocument/completion") && self.complete(uri, &message)
-    }
-
-    /// Resolving one of the proxy's items adds nothing: answer with the item.
-    fn resolve_own_item(&self, raw: &[u8]) -> bool {
-        let Some(message) = parse_lsp_content(raw) else {
-            return false;
-        };
-        let is_own = message["method"] == "completionItem/resolve"
-            && message
-                .pointer(&format!("/params/data/{ITEM_MARKER}"))
-                .is_some();
-        let Some(id) = message.get("id").filter(|_| is_own) else {
-            return false;
-        };
-        self.output
-            .send_value(&json!({ "jsonrpc": "2.0", "id": id, "result": message["params"] }))
-    }
-
-    fn complete(&self, uri: &str, message: &Value) -> bool {
-        let (Some(id), Some(params)) = (message.get("id"), message.get("params")) else {
-            return false;
-        };
-        let method_name = {
-            let documents = self.documents.lock().unwrap();
-            documents
-                .get(uri)
-                .and_then(|text| method_name_at(text, params.get("position")?))
-        };
-        let Some(method_name) = method_name else {
-            return false;
-        };
-        let (channel, uri, params) = (self.channel.clone(), uri.to_string(), params.clone());
-        self.output
-            .respond_from_worker("spring-data", id.clone(), move || {
-                // The field lookup and the server's own completion do not
-                // depend on each other, so they run at the same time.
-                let (fields, mut response) = thread::scope(|scope| {
-                    let fields = scope.spawn(|| entity_fields(&channel, &uri, &method_name));
-                    let response = channel.send_request(
-                        "textDocument/completion".into(),
-                        params,
-                        COMPLETION_TIMEOUT,
-                    );
-                    (fields.join().unwrap_or_default(), response)
-                });
-                demote_unlikely_types(&mut response);
-                merged(
-                    response["result"].take(),
-                    method_name.completion_items(&fields),
-                )
-            })
-    }
-}
-
-/// Whether a raw editor message may open, change, close or complete in a
-/// Java file. Checked before parsing, since most messages do neither.
-fn may_concern_java_text(raw: &[u8]) -> bool {
-    contains_subslice(raw, b".java\"")
-        && (contains_subslice(raw, b"\"textDocument/did")
-            || contains_subslice(raw, b"\"textDocument/completion\""))
-}
-
 // --- Where a query method name is being typed ---
 
 #[derive(Debug, PartialEq)]
-struct MethodName {
+pub struct MethodName {
     /// The name typed so far, which the chosen item replaces.
     typed: String,
     range: TypedRange,
@@ -160,14 +55,13 @@ struct MethodName {
 
 /// The method name ending at `position`, if it is at member level of a
 /// repository interface and can start a derived query method.
-fn method_name_at(text: &str, position: &Value) -> Option<MethodName> {
+pub fn method_name_at(text: &str, position: &Value) -> Option<MethodName> {
     if !text.contains(REPOSITORY_TYPE) {
         return None;
     }
     let cursor = offset_at(text, position)?;
     let hidden = hidden_regions(text);
-    let in_hidden_text = |region: &Range<usize>| region.start < cursor && cursor <= region.end;
-    if hidden.iter().any(in_hidden_text) {
+    if is_hidden_at(&hidden, cursor) {
         return None;
     }
     let code = code_only(text, &hidden);
@@ -190,79 +84,9 @@ fn method_name_at(text: &str, position: &Value) -> Option<MethodName> {
         entity_position: position_at(text, entity_offset),
         import_edits: IMPORTS
             .iter()
-            .map(|(_, class)| import_edit(text, class))
+            .map(|(_, class)| imports_edit(text, &[class]))
             .collect(),
     })
-}
-
-/// The comments and the string and character literals of `text`.
-fn hidden_regions(text: &str) -> Vec<Range<usize>> {
-    let mut regions = Vec::new();
-    let mut position = 0;
-    while let Some(character) = text[position..].chars().next() {
-        let hidden = hidden_length(&text[position..]);
-        if hidden == 0 {
-            position += character.len_utf8();
-        } else {
-            regions.push(position..position + hidden);
-            position += hidden;
-        }
-    }
-    regions
-}
-
-/// `text` with the `hidden` regions replaced by spaces. Offsets and line
-/// breaks stay the same, so braces and semicolons that are left are real
-/// code.
-fn code_only(text: &str, hidden: &[Range<usize>]) -> String {
-    let mut code = String::with_capacity(text.len());
-    let mut position = 0;
-    for region in hidden {
-        code.push_str(&text[position..region.start]);
-        for character in text[region.clone()].chars() {
-            if character == '\n' {
-                code.push('\n');
-            } else {
-                code.extend(std::iter::repeat_n(' ', character.len_utf8()));
-            }
-        }
-        position = region.end;
-    }
-    code.push_str(&text[position..]);
-    code
-}
-
-/// The length of the comment or literal `rest` starts with, else 0.
-fn hidden_length(rest: &str) -> usize {
-    if rest.starts_with("//") {
-        return rest.find('\n').unwrap_or(rest.len());
-    }
-    if let Some(comment) = rest.strip_prefix("/*") {
-        return comment.find("*/").map_or(rest.len(), |end| end + 4);
-    }
-    match rest.chars().next() {
-        Some(quote @ ('"' | '\'')) => literal_length(rest, quote),
-        _ => 0,
-    }
-}
-
-/// The length of the literal `rest` starts with. A literal that is still
-/// being typed ends with its line.
-fn literal_length(rest: &str, quote: char) -> usize {
-    let mut escaped = false;
-    for (index, character) in rest.char_indices().skip(1) {
-        if character == '\n' {
-            return index;
-        }
-        if escaped {
-            escaped = false;
-        } else if character == '\\' {
-            escaped = true;
-        } else if character == quote {
-            return index + 1;
-        }
-    }
-    rest.len()
 }
 
 fn innermost_open_brace(code: &str) -> Option<usize> {
@@ -277,11 +101,6 @@ fn innermost_open_brace(code: &str) -> Option<usize> {
         }
     }
     open.last().copied()
-}
-
-/// The offset after the last `;`, `{` or `}` of `code`.
-fn after_last_boundary(code: &str) -> usize {
-    code.rfind([';', '{', '}']).map_or(0, |index| index + 1)
 }
 
 /// The entity of the repository interface whose body opens at `body`: the
@@ -318,19 +137,6 @@ fn word_offset(text: &str, word: &str) -> Option<usize> {
         .find(stands_alone)
 }
 
-fn is_identifier_character(character: char) -> bool {
-    character.is_alphanumeric() || matches!(character, '_' | '$')
-}
-
-fn trailing_identifier(text: &str) -> &str {
-    let start = text
-        .rfind(|character: char| !is_identifier_character(character))
-        .map_or(0, |index| {
-            index + text[index..].chars().next().map_or(1, char::len_utf8)
-        });
-    &text[start..]
-}
-
 /// Whether `before`, the code between the previous member and a method
 /// name, holds a return type; `None` when it holds anything a method
 /// declaration in a repository does not start with.
@@ -356,26 +162,6 @@ fn return_type_in(before: &str) -> Option<bool> {
     }
     let balanced = before.matches('<').count() == before.matches('>').count();
     balanced.then_some(has_type)
-}
-
-/// The edit that imports `class`, unless the file already does.
-fn import_edit(text: &str, class: &str) -> Option<Value> {
-    let package = class.rsplit_once('.').map_or("", |(package, _)| package);
-    let imported = [format!("import {class};"), format!("import {package}.*;")];
-    if imported.iter().any(|import| text.contains(import)) {
-        return None;
-    }
-    let line_starting_with = |start: &str| text.lines().position(|line| line.starts_with(start));
-    let (line, new_text) = match (
-        line_starting_with("import "),
-        line_starting_with("package "),
-    ) {
-        (Some(line), _) => (line, format!("import {class};\n")),
-        (None, Some(line)) => (line + 1, format!("\nimport {class};\n")),
-        (None, None) => (0, format!("import {class};\n\n")),
-    };
-    let position = json!({ "line": line, "character": 0 });
-    Some(json!({ "range": { "start": position, "end": position }, "newText": new_text }))
 }
 
 // --- The entity's fields, from the server ---
@@ -421,33 +207,35 @@ fn fields_of(symbols: &Value, entity: &str) -> Vec<Field> {
         .iter()
         .find(|class| class["name"] == entity)
         .or_else(|| classes.first());
-    let members = class.and_then(|class| class["children"].as_array());
-    members
-        .map(|members| members.iter().filter_map(field).collect())
-        .unwrap_or_default()
+    let members = class.map(document_symbols::children).unwrap_or_default();
+    members.iter().filter_map(field).collect()
 }
 
-/// A field symbol; its `detail` is `: Type` or `: Type = initializer`.
-/// Constants (names that do not start in lowercase) are not properties.
+/// A field of the entity. Constants (names that do not start in lowercase)
+/// are not properties.
 fn field(symbol: &Value) -> Option<Field> {
-    let name = symbol.get("name")?.as_str()?;
-    let is_field = symbol["kind"]
-        .as_u64()
-        .is_some_and(|kind| FIELD_SYMBOLS.contains(&kind));
+    let name = document_symbols::name(symbol)?;
+    let is_field = matches!(
+        document_symbols::kind(symbol),
+        Some(document_symbols::PROPERTY | document_symbols::FIELD)
+    );
     if !is_field || !name.starts_with(char::is_lowercase) {
         return None;
     }
-    let detail = symbol.get("detail").and_then(Value::as_str).unwrap_or("");
-    let type_name = detail.trim_start_matches(':').split(" = ").next()?.trim();
     Some(Field {
         name: name.to_string(),
-        type_name: type_name.to_string(),
+        type_name: document_symbols::declared_type(symbol).to_string(),
     })
 }
 
 // --- The completion items ---
 
 impl MethodName {
+    /// The completion items for this name in the repository at `uri`.
+    pub fn items<W: Write>(&self, channel: &LspChannel<W>, uri: &str) -> Vec<Value> {
+        self.completion_items(&entity_fields(channel, uri, self))
+    }
+
     fn completion_items(&self, fields: &[Field]) -> Vec<Value> {
         suggestions(&self.typed, fields)
             .into_iter()
@@ -467,16 +255,8 @@ impl MethodName {
             None => name.to_string(),
         };
         let description = generated_type.as_deref().unwrap_or(hint);
-        // A space sorts before the server's items.
-        let mut item = json!({
-            "label": name,
-            "kind": KIND_METHOD,
-            "filterText": name,
-            "sortText": format!(" {index:04}"),
-            "insertTextFormat": PLAIN_TEXT,
-            "textEdit": { "range": self.range.to_lsp(), "newText": new_text },
-            "data": { ITEM_MARKER: true },
-        });
+        let mut item = own_item(index, name, KIND_METHOD, PLAIN_TEXT);
+        item["textEdit"] = json!({ "range": self.range.to_lsp(), "newText": new_text });
         if !description.is_empty() {
             item["labelDetails"] = json!({ "description": description });
         }
@@ -498,29 +278,12 @@ impl MethodName {
     }
 }
 
-/// The server's completion result (a list, an array of items or nothing)
-/// with `items` in front. Always incomplete: the items depend on the typed
-/// name, so the editor must ask again as the user types.
-fn merged(server_result: Value, mut items: Vec<Value>) -> Value {
-    let mut list = match server_result {
-        Value::Object(list) => list,
-        Value::Array(server_items) => Map::from_iter([("items".to_string(), json!(server_items))]),
-        _ => Map::new(),
-    };
-    if let Some(Value::Array(server_items)) = list.remove("items") {
-        items.extend(server_items);
-    }
-    list.insert("isIncomplete".into(), json!(true));
-    list.insert("items".into(), json!(items));
-    Value::Object(list)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::documents::position;
+    use crate::documents::{position, position_after};
 
-    const REPOSITORY: &str = r#"package dev.example.shop.customer;
+    pub(crate) const REPOSITORY: &str = r#"package dev.example.shop.customer;
 
 import org.springframework.data.jpa.repository.JpaRepository;
 import java.util.List;
@@ -545,8 +308,7 @@ public interface CustomerRepository
 
     /// The method name for a completion right after `marker` in `text`.
     fn method_name_after(text: &str, marker: &str) -> Option<MethodName> {
-        let offset = text.find(marker).unwrap() + marker.len();
-        method_name_at(text, &position_at(text, offset))
+        method_name_at(text, &position_after(text, marker))
     }
 
     fn customer_fields() -> Vec<Field> {
@@ -559,16 +321,6 @@ public interface CustomerRepository
             ] }]),
             "Customer",
         )
-    }
-
-    #[test]
-    fn code_only_blanks_comments_and_literals_in_place() {
-        let text = "a /* {\u{1F600}} */ \"x\\\"}\" // {\nb 'c' \"open\nd";
-        let code = code_only(text, &hidden_regions(text));
-        assert_eq!(code.len(), text.len());
-        assert_eq!(code.matches('\n').count(), 2);
-        let words: Vec<&str> = code.split_whitespace().collect();
-        assert_eq!(words, ["a", "b", "d"]);
     }
 
     #[test]
@@ -688,7 +440,6 @@ public interface CustomerRepository
         assert_eq!(items[0]["labelDetails"]["description"], json!("String"));
         assert_eq!(items[0]["textEdit"]["newText"], json!("findByEmail"));
         assert_eq!(items[1]["sortText"], json!(" 0001"));
-        assert_eq!(items[0]["data"][ITEM_MARKER], json!(true));
         assert_eq!(items[0].get("additionalTextEdits"), None);
     }
 
@@ -714,243 +465,5 @@ public interface CustomerRepository
             items[0]["additionalTextEdits"][0]["newText"],
             json!("import java.util.Optional;\n")
         );
-    }
-
-    #[test]
-    fn imports_go_where_the_file_has_room() {
-        assert_eq!(import_edit("import java.util.*;\n", "java.util.List"), None);
-        let after_package = import_edit("package a;\n\ninterface R {}", "java.util.List").unwrap();
-        assert_eq!(after_package["range"]["start"], position(1, 0));
-        assert_eq!(
-            after_package["newText"],
-            json!("\nimport java.util.List;\n")
-        );
-        let at_top = import_edit("interface R {}", "java.util.List").unwrap();
-        assert_eq!(at_top["range"]["start"], position(0, 0));
-    }
-
-    #[test]
-    fn own_items_come_before_the_servers() {
-        let ours = vec![json!({ "label": "findByEmail" })];
-        let list = merged(
-            json!({ "isIncomplete": false, "itemDefaults": { "x": 1 }, "items": [{ "label": "equals" }] }),
-            ours.clone(),
-        );
-        assert_eq!(
-            list,
-            json!({
-                "isIncomplete": true,
-                "itemDefaults": { "x": 1 },
-                "items": [{ "label": "findByEmail" }, { "label": "equals" }]
-            })
-        );
-        let from_array = merged(json!([{ "label": "equals" }]), ours.clone());
-        assert_eq!(from_array["items"].as_array().unwrap().len(), 2);
-        // A failed or empty server answer still yields the proxy's items.
-        assert_eq!(
-            merged(Value::Null, ours)["items"][0]["label"],
-            json!("findByEmail")
-        );
-    }
-
-    #[test]
-    fn only_java_text_messages_are_parsed() {
-        let completion = br#"{"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///R.java"}}}"#;
-        let hover = br#"{"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///R.java"}}}"#;
-        let xml = br#"{"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///pom.xml"}}}"#;
-        assert!(may_concern_java_text(completion));
-        assert!(!may_concern_java_text(hover));
-        assert!(!may_concern_java_text(xml));
-    }
-
-    // --- The whole way: editor, proxy, server and back ---
-
-    use crate::{pending::PendingResponses, tcp::connected_streams};
-    use proxy_common::{encode_lsp, LspReader};
-    use std::{
-        net::TcpStream,
-        sync::{atomic::AtomicU64, Arc, Mutex},
-    };
-
-    const REPOSITORY_URI: &str = "file:///p/CustomerRepository.java";
-
-    /// A [`SpringData`] whose server and editor are the test itself.
-    struct Session {
-        spring_data: SpringData<TcpStream>,
-        server: LspReader<TcpStream>,
-        editor: LspReader<TcpStream>,
-        pending: Arc<PendingResponses>,
-        output: Output,
-    }
-
-    impl Session {
-        fn start() -> Self {
-            let (to_server, server) = connected_streams();
-            let (to_editor, editor) = connected_streams();
-            let pending = Arc::new(PendingResponses::new());
-            let channel = LspChannel {
-                writer: Arc::new(Mutex::new(to_server)),
-                pending: Arc::clone(&pending),
-                counter: Arc::new(AtomicU64::new(1)),
-                owned_id_prefix: "test-".into(),
-            };
-            let output = Output::start_with_writer(to_editor);
-            Self {
-                spring_data: SpringData::new(channel, output.clone()),
-                server: LspReader::new(server),
-                editor: LspReader::new(editor),
-                pending,
-                output,
-            }
-        }
-
-        /// Whether the proxy answers the editor's `message` itself.
-        fn editor_sends(&self, message: Value) -> bool {
-            self.spring_data.handle(encode_lsp(&message).as_bytes())
-        }
-
-        fn open(&self, text: &str) -> bool {
-            self.editor_sends(json!({
-                "jsonrpc": "2.0",
-                "method": "textDocument/didOpen",
-                "params": { "textDocument": { "uri": REPOSITORY_URI, "text": text } }
-            }))
-        }
-
-        fn complete_after(&self, text: &str, marker: &str) -> bool {
-            let offset = text.find(marker).unwrap() + marker.len();
-            self.editor_sends(json!({
-                "jsonrpc": "2.0",
-                "id": 7,
-                "method": "textDocument/completion",
-                "params": {
-                    "textDocument": { "uri": REPOSITORY_URI },
-                    "position": position_at(text, offset)
-                }
-            }))
-        }
-
-        /// Answer the next request the proxy sends to the server.
-        fn server_answers(&mut self, answer: impl Fn(&Value) -> Value) -> String {
-            let request = parse_lsp_content(&self.server.read_message().unwrap().unwrap()).unwrap();
-            let response =
-                json!({ "jsonrpc": "2.0", "id": request["id"], "result": answer(&request) });
-            assert!(self.pending.route(&response));
-            request["method"].as_str().unwrap().to_string()
-        }
-
-        fn editor_receives(&mut self) -> Value {
-            parse_lsp_content(&self.editor.read_message().unwrap().unwrap()).unwrap()
-        }
-    }
-
-    impl Drop for Session {
-        fn drop(&mut self) {
-            self.output.shutdown();
-        }
-    }
-
-    /// What the server answers to the proxy's three requests.
-    fn server_answer(request: &Value) -> Value {
-        match request["method"].as_str() {
-            Some("textDocument/definition") => {
-                assert_eq!(request["params"]["position"], position(7, 30));
-                json!([{ "targetUri": "file:///p/Customer.java" }])
-            }
-            Some("textDocument/documentSymbol") => {
-                assert_eq!(
-                    request["params"]["textDocument"]["uri"],
-                    "file:///p/Customer.java"
-                );
-                json!([{ "name": "Customer", "kind": 5, "children": [
-                    { "name": "email", "kind": 8, "detail": ": String" },
-                ] }])
-            }
-            Some("textDocument/completion") => {
-                json!({ "isIncomplete": false, "items": [{ "label": "equals" }] })
-            }
-            other => panic!("unexpected request {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_completion_is_answered_with_own_and_server_items() {
-        let text = REPOSITORY.replace("findByNa", "findByEm");
-        let mut session = Session::start();
-        assert!(!session.open(&text));
-        assert!(session.complete_after(&text, "List<Customer> findByEm"));
-
-        let mut methods: Vec<String> = (0..3)
-            .map(|_| session.server_answers(server_answer))
-            .collect();
-        methods.sort();
-        assert_eq!(
-            methods,
-            [
-                "textDocument/completion",
-                "textDocument/definition",
-                "textDocument/documentSymbol"
-            ]
-        );
-
-        let response = session.editor_receives();
-        assert_eq!(response["id"], json!(7));
-        assert_eq!(response["result"]["isIncomplete"], json!(true));
-        let labels: Vec<&Value> = response["result"]["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| &item["label"])
-            .collect();
-        assert_eq!(labels, ["findByEmail", "equals"]);
-    }
-
-    #[test]
-    fn the_server_failing_still_yields_the_starters() {
-        let text = REPOSITORY.replace("findByNa", "fin");
-        let mut session = Session::start();
-        session.open(&text);
-        assert!(session.complete_after(&text, "List<Customer> fin"));
-        // Null stands for an error or a timeout: there is no result.
-        for _ in 0..2 {
-            session.server_answers(|_| Value::Null);
-        }
-        let response = session.editor_receives();
-        assert_eq!(response["result"]["items"][0]["label"], json!("findBy"));
-    }
-
-    #[test]
-    fn other_completions_and_unknown_files_go_to_the_server() {
-        let session = Session::start();
-        assert!(!session.complete_after(REPOSITORY, "List<Customer> findByNa"));
-        session.open(REPOSITORY);
-        assert!(!session.complete_after(REPOSITORY, "    Optional<Cus"));
-        assert!(session.complete_after(REPOSITORY, "List<Customer> findByNa"));
-    }
-
-    #[test]
-    fn own_items_are_resolved_by_the_proxy() {
-        let mut session = Session::start();
-        let item = json!({ "label": "findByEmail", "data": { ITEM_MARKER: true } });
-        assert!(session.editor_sends(json!({
-            "jsonrpc": "2.0", "id": 9, "method": "completionItem/resolve", "params": item
-        })));
-        assert_eq!(
-            session.editor_receives(),
-            json!({ "jsonrpc": "2.0", "id": 9, "result": item })
-        );
-        // The server's items are its own, whatever they mention.
-        assert!(!session.editor_sends(json!({
-            "jsonrpc": "2.0", "id": 10, "method": "completionItem/resolve",
-            "params": { "label": ITEM_MARKER, "data": 3 }
-        })));
-    }
-
-    #[test]
-    fn a_file_that_mentions_the_marker_is_still_tracked() {
-        let text = REPOSITORY.replace("A repository", ITEM_MARKER);
-        let session = Session::start();
-        assert!(!session.open(&text));
-        assert!(session.complete_after(&text, "List<Customer> findByNa"));
     }
 }
