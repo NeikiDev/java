@@ -368,6 +368,15 @@ mod tests {
                 .as_bytes(),
             )
             .unwrap();
+        // The adapter stays until the request has reached it: closed
+        // earlier, it would fail the relay's write and with it the session.
+        adapter
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let forwarded = read_dap(&mut proxy_common::LspReader::new(&adapter))
+            .unwrap()
+            .unwrap();
+        assert_eq!(forwarded["command"], "disconnect");
         drop(editor);
         drop(adapter);
         handler.join().unwrap().unwrap();
