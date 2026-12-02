@@ -137,15 +137,11 @@ impl LanguageServer for IntellijServer {
             args.extend(["--ca-certificate".to_string(), path]);
         }
 
-        let shell_env = worktree.shell_env();
         let inherited_java_options =
-            shell_env_var(&shell_env, "IJ_JAVA_OPTIONS").map(str::to_string);
+            shell_env_var(&worktree.shell_env(), "IJ_JAVA_OPTIONS").map(str::to_string);
         let license_file = configured_path(&configuration, worktree, "/license_file");
 
         let mut env = launch_env(&configuration, inherited_java_options, license_file)?;
-        if let Some(path) = shell_env_var(&shell_env, "PATH") {
-            env.push(("PATH".to_string(), path.to_string()));
-        }
         // IntelliJ mode: `jar:` library-source materialization, no
         // JDTLS-specific rewriting.
         env.push((

@@ -86,7 +86,7 @@ The server does **not** bring its own Maven or Gradle. To import a project it ru
 - **Maven**: `mvnw` in the project if it exists, otherwise `mvn` from your `PATH`.
 - **Gradle**: the Gradle wrapper of the project (`gradlew`), as usual.
 
-Check with `mvn -v` in a terminal inside your project. The extension passes the `PATH` of your project's shell to the server, so tools from mise, direnv or SDKMAN are found too. Zed reads that shell environment once, so **quit Zed completely and open it again** after installing Maven.
+Check with `mvn -v` in a terminal inside your project. Zed starts the server with the environment of your project's shell, so tools from mise, direnv or SDKMAN are found too. Zed reads that environment once, so **quit Zed completely and open it again** after installing Maven.
 
 The server runs on its own bundled Java runtime, so you do not need a special JDK for the server. Your project still needs a JDK for its own Java version. If the server picks the wrong one, set `intellij.jdkForSymbolResolution`.
 
