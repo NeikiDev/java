@@ -135,6 +135,8 @@ const DEBUGGER_INSTALL_PATH: &str = "debugger";
 /// The zed-industries fork of java-debug the extension is built against.
 const DEBUGGER_VERSION: &str = "0.53.2";
 const DEBUGGER_ARTIFACT: &str = "com.microsoft.java.debug.plugin";
+/// SHA-256 of the `DEBUGGER_VERSION` jar. Update it together with the version.
+const DEBUGGER_SHA256: &str = "5275195905015ce786fc6318c8d039fef43a1fada1d03acdec24c69a3b9ba83c";
 
 /// Connection to a debug adapter listening on `port` on the local machine.
 pub fn localhost_port(port: u16) -> TcpArgumentsTemplate {
@@ -177,6 +179,7 @@ impl Debugger {
             &format!(
                 "https://github.com/zed-industries/java-debug/releases/download/{DEBUGGER_VERSION}/{jar_name}"
             ),
+            Some(DEBUGGER_SHA256),
         )?;
         if downloaded {
             self.record_update_check(DEBUGGER_VERSION);

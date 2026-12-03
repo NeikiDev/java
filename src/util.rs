@@ -17,6 +17,7 @@ use zed_extension_api::{
 
 use crate::{
     config::{CheckUpdates, get_check_updates, get_java_home, is_java_autodownload},
+    integrity::{partial_download_path, verify_file},
     jdk::Jdk,
 };
 
@@ -270,27 +271,35 @@ pub fn extension_release_version() -> String {
     format!("v{}", env!("CARGO_PKG_VERSION"))
 }
 
-/// Find a native development override or the binary matching the current extension release.
-pub fn find_native_binary(executable: &str) -> Option<PathBuf> {
-    find_native_binary_in(Path::new(NATIVE_BIN_DIR), executable)
+/// A binary built locally (`just proxy-install`, `just bridge-install`) and
+/// copied to the root of [`NATIVE_BIN_DIR`]. It replaces the release download.
+pub fn native_binary_override(executable: &str) -> Option<PathBuf> {
+    native_binary_override_in(Path::new(NATIVE_BIN_DIR), executable)
 }
 
-/// Resolve a native binary within an explicit install directory for filesystem tests.
-fn find_native_binary_in(install_dir: &Path, executable: &str) -> Option<PathBuf> {
-    let preferred_paths = [
-        install_dir.join(executable),
-        install_dir
-            .join(extension_release_version())
-            .join(executable),
-    ];
-    if let Some(path) = preferred_paths
-        .into_iter()
-        .find(|path| fs::metadata(path).is_ok_and(|metadata| metadata.is_file()))
-    {
-        return Some(path);
-    }
+fn native_binary_override_in(install_dir: &Path, executable: &str) -> Option<PathBuf> {
+    let path = install_dir.join(executable);
+    path.is_file().then_some(path)
+}
 
-    None
+/// Whether a version from a remote source is safe to use in a path or URL:
+/// dot-separated segments of letters, digits, `-` and `_` (`271.3588.0`,
+/// `1.50.0`, `25.0.1.8.1`).
+pub fn is_valid_version(version: &str) -> bool {
+    let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_';
+    version
+        .split('.')
+        .all(|segment| !segment.is_empty() && segment.bytes().all(is_plain))
+}
+
+/// Whether a file name from a remote source is a single plain file name:
+/// letters, digits, `.`, `-` and `_`, not starting with a dot.
+pub fn is_valid_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
 }
 
 /// The platform-specific executable file name for a binary
@@ -521,27 +530,41 @@ pub fn is_jar(path: &Path) -> bool {
 }
 
 /// Download the jar at `url` to `<prefix>/<jar_name>` unless it is there.
+///
+/// With `expected_sha256` the jar is downloaded under a temporary name and
+/// only moved into place once it matches.
 pub fn download_jar(
     language_server_id: &LanguageServerId,
     prefix: &Path,
     jar_name: &str,
     url: &str,
+    expected_sha256: Option<&str>,
 ) -> zed::Result<PathBuf> {
     let jar_path = prefix.join(jar_name);
     if jar_path.is_file() {
         return Ok(jar_path);
     }
-    with_download_status(language_server_id, || {
+    let partial = partial_download_path(&jar_path);
+    let downloaded = with_download_status(language_server_id, || {
         create_path_if_not_exists(prefix)
             .map_err(|err| format!("Failed to create directory '{prefix:?}': {err}"))?;
         zed::download_file(
             url,
-            &path_to_string(&jar_path)
-                .map_err(|err| format!("Invalid jar path {jar_path:?}: {err}"))?,
+            &path_to_string(&partial)
+                .map_err(|err| format!("Invalid jar path {partial:?}: {err}"))?,
             DownloadedFileType::Uncompressed,
         )
-        .map_err(|err| format!("Failed to download {url}: {err}"))
-    })?;
+        .map_err(|err| format!("Failed to download {url}: {err}"))?;
+        if let Some(expected) = expected_sha256 {
+            verify_file(&partial, expected, jar_name)?;
+        }
+        fs::rename(&partial, &jar_path)
+            .map_err(|err| format!("Failed to move {jar_name} into place: {err}"))
+    });
+    if let Err(err) = downloaded {
+        let _ = fs::remove_file(&partial);
+        return Err(err);
+    }
     Ok(jar_path)
 }
 
@@ -927,39 +950,68 @@ mod tests {
     }
 
     #[test]
-    fn native_binary_discovery_ignores_other_extension_versions() {
+    fn only_a_root_level_binary_overrides_the_release() {
         let root = temporary_update_check_path("native-binary")
             .parent()
             .unwrap()
             .to_path_buf();
-        let old_binary = root.join("v1.0.0").join("test-binary");
-        create_path_if_not_exists(old_binary.parent().unwrap()).unwrap();
-        fs::write(&old_binary, "").unwrap();
+        let release_binary = root.join(extension_release_version()).join("test-binary");
+        create_path_if_not_exists(release_binary.parent().unwrap()).unwrap();
+        fs::write(&release_binary, "").unwrap();
+        assert_eq!(native_binary_override_in(&root, "test-binary"), None);
 
-        assert_eq!(find_native_binary_in(&root, "test-binary"), None);
-
-        let current_binary = root.join(extension_release_version()).join("test-binary");
-        create_path_if_not_exists(&current_binary).unwrap();
+        let development_binary = root.join("test-binary");
+        create_path_if_not_exists(&development_binary).unwrap();
         assert_eq!(
-            find_native_binary_in(&root, "test-binary"),
+            native_binary_override_in(&root, "test-binary"),
             None,
             "a directory at the binary path must not be accepted"
         );
-        fs::remove_dir_all(&current_binary).unwrap();
-        create_path_if_not_exists(current_binary.parent().unwrap()).unwrap();
-        fs::write(&current_binary, "").unwrap();
-        assert_eq!(
-            find_native_binary_in(&root, "test-binary"),
-            Some(current_binary)
-        );
-
-        let development_binary = root.join("test-binary");
+        fs::remove_dir_all(&development_binary).unwrap();
         fs::write(&development_binary, "").unwrap();
         assert_eq!(
-            find_native_binary_in(&root, "test-binary"),
+            native_binary_override_in(&root, "test-binary"),
             Some(development_binary)
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remote_versions_cannot_leave_the_install_directory() {
+        for version in ["271.3588.0", "272.1-EAP", "1.50.0", "25.0.1.8.1", "v1_2"] {
+            assert!(is_valid_version(version), "{version}");
+        }
+        for version in [
+            "",
+            "..",
+            "../271.1",
+            "271/../..",
+            "271..1",
+            r"271\1",
+            ".hidden",
+            "1.0?x=1",
+            "1.0 ",
+        ] {
+            assert!(!is_valid_version(version), "{version}");
+        }
+    }
+
+    #[test]
+    fn remote_file_names_are_single_plain_names() {
+        assert!(is_valid_file_name(
+            "jdt-language-server-1.50.0-202509041425.tar.gz"
+        ));
+        for name in [
+            "",
+            ".hidden",
+            "../x.tar.gz",
+            "a/b.tar.gz",
+            r"a\b",
+            "x.tar.gz?y",
+            "x y",
+        ] {
+            assert!(!is_valid_file_name(name), "{name}");
+        }
     }
 
     #[test]

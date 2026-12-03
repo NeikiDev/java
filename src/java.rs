@@ -4,6 +4,7 @@ mod debugger;
 mod downloadable;
 mod gradle_ls;
 mod gradle_ls_server;
+mod integrity;
 mod intellij;
 mod intellij_config;
 mod intellij_debug;
