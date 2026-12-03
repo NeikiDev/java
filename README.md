@@ -306,6 +306,16 @@ Then point the extension to it:
 "lsp": { "intellij": { "settings": { "lsp_proxy_path": "/absolute/path/to/target/release/java-lsp-proxy" } } }
 ```
 
+## How downloads are checked
+
+| Download | Check |
+|---|---|
+| `java-lsp-proxy`, `gradle-lsp-bridge` | SHA-256 from [`release-checksums.json`](release-checksums.json), recorded by the release workflow |
+| java-debug, Java Test Runner, Gradle Language Server | Fixed version with its SHA-256 in the source code |
+| IntelliJ server, JDTLS, Lombok, JDK | Newest version, over HTTPS directly from JetBrains, Eclipse, projectlombok.org and Amazon. The version name is checked before it is used. |
+
+A download that does not match its checksum is deleted and not started. Restarting the language server downloads it again. A path you set yourself (`lsp_proxy_path`, `intellij_server_path` and others) is used as it is.
+
 ## Changes compared to upstream
 
 This fork is based on [zed-extensions/java](https://github.com/zed-extensions/java) `v6.8.31` and adds:
@@ -314,7 +324,8 @@ This fork is based on [zed-extensions/java](https://github.com/zed-extensions/ja
 - IntelliJ debug adapters (`intellij_jvm`, `intellij_gradle`, `intellij_bazel`) and gutter debugging of mains and tests
 - Proxy support for IntelliJ: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion, templates for new Java files, code actions that generate getters, setters, constructors, `equals()` and `hashCode()` (leaving out what Lombok writes), Javadoc completion after `/**`
 - Completion labels that show the package (`List (java.util)`), with rarely wanted types (`java.awt`, JDK internals) sorted last
-- Native binaries downloaded from this repository's releases
+- Native binaries downloaded from this repository's releases and checked against SHA-256 checksums
+- SHA-256 checks for the downloads with a fixed version
 
 ## Credits
 
