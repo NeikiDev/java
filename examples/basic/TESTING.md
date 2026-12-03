@@ -21,6 +21,8 @@ Logs: `zed: open log` and, for the server, the language server log view
 - [ ] In a class, type `psvm`: a `main` method is offered
 - [ ] Create `src/main/java/dev/example/demo/Invoice.java`, type `cl`: "class, New class" inserts the package and `public class Invoice { }`, with the cursor inside
 - [ ] Create another file, type `rec`, `en` or `int`: record, enum, interface and annotation are offered the same way
+- [ ] Above `Greeter.greet`, type `/**`: "/** */ Javadoc" is offered at once, `enter` inserts the comment with `@param` and `@return`, `tab` moves from the summary to each tag
+- [ ] Type `2 * 3` in a method: no completion menu opens after the `*`
 
 ## Navigation
 - [ ] Go to definition on `Person::isAdult` jumps to `Person.java`

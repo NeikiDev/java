@@ -1,11 +1,13 @@
 //! What the proxy adds in Java files: completion items
-//! ([`crate::spring_data`], [`crate::file_templates`]) and code actions
-//! ([`crate::code_generation`]).
+//! ([`crate::spring_data`], [`crate::file_templates`], [`crate::javadoc`])
+//! and code actions ([`crate::code_generation`]).
 //!
 //! Where one of them applies, the editor's request is not forwarded. The
 //! proxy sends the same request to the server itself, builds its own part
 //! at the same time and answers with both: its completion items before the
-//! server's, its code actions after them.
+//! server's, its code actions after them. A Javadoc comment is the
+//! exception: the server has nothing to add after `/**`, so the proxy
+//! answers alone, without waiting for it.
 //!
 //! These requests carry a position but not the text around it, so the text
 //! of open Java files is mirrored here.
@@ -34,6 +36,7 @@ use crate::{
     file_templates::{new_file_at, NewFile},
     http::LspChannel,
     incoming::Incoming,
+    javadoc::{javadoc_at, Javadoc},
     output::Output,
     spring_data::{method_name_at, MethodName},
 };
@@ -134,19 +137,22 @@ impl SymbolCache {
 enum Own {
     QueryMethod(MethodName),
     NewFile(NewFile),
+    Javadoc(Javadoc),
 }
 
 impl Own {
     fn at(text: &str, position: &Value) -> Option<Self> {
+        let javadoc = || javadoc_at(text, position).map(Self::Javadoc);
         let query_method = || method_name_at(text, position).map(Self::QueryMethod);
         let new_file = || new_file_at(text, position).map(Self::NewFile);
-        query_method().or_else(new_file)
+        javadoc().or_else(query_method).or_else(new_file)
     }
 
     fn items<W: Write>(&self, channel: &LspChannel<W>, uri: &str) -> Vec<Value> {
         match self {
             Self::QueryMethod(method_name) => method_name.items(channel, uri),
             Self::NewFile(new_file) => new_file.items(channel, uri),
+            Self::Javadoc(javadoc) => vec![javadoc.item()],
         }
     }
 }
@@ -219,6 +225,13 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
         let Some(own) = own else {
             return false;
         };
+        if let Own::Javadoc(javadoc) = &own {
+            return self.output.send_value(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "isIncomplete": false, "items": [javadoc.item()] }
+            }));
+        }
         let (channel, uri, params) = (self.channel.clone(), uri.to_string(), params.clone());
         self.output
             .respond_from_worker("java-completions", id.clone(), move || {
@@ -502,6 +515,27 @@ mod tests {
         );
         assert_eq!(items[0]["insertTextFormat"], json!(SNIPPET));
         assert_eq!(items[1], json!({ "label": "class" }));
+    }
+
+    #[test]
+    fn javadoc_is_answered_without_the_server() {
+        let uri = "file:///p/A.java";
+        let text = "class A {\n    /** */\n    int twice(int x) { return 2 * x; }\n}\n";
+        let mut session = Session::start();
+        session.open(uri, text);
+        assert!(session.complete_after(uri, text, "/**"));
+        // The proxy asked the server nothing: the answer is already there.
+        let response = session.editor_receives();
+        assert_eq!(response["id"], json!(7));
+        assert_eq!(response["result"]["isIncomplete"], json!(false));
+        let items = response["result"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0]["textEdit"]["newText"],
+            json!("/**\n * $1\n *\n * @param x $2\n * @return $3\n */")
+        );
+        // Elsewhere in a comment, the server is asked as before.
+        assert!(!session.complete_after(uri, text, "/*"));
     }
 
     fn code_action_request(uri: &str, only: Option<Value>) -> Value {

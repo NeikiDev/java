@@ -1,4 +1,5 @@
 mod code_generation;
+mod completion_triggers;
 mod completions;
 mod console_colors;
 mod dap_relay;
@@ -10,6 +11,7 @@ mod http;
 mod incoming;
 mod java_files;
 mod java_source;
+mod javadoc;
 mod json_walk;
 mod library_jobs;
 mod library_sources;
@@ -26,6 +28,7 @@ mod tcp;
 mod test_runner;
 mod user_temp;
 
+use completion_triggers::AddedTriggers;
 use completions::{process_completions, sanitize_resolved_completion};
 use decompile::{DecompileCoordinator, Priority, RewriteJob, RewriteMode, SharedWriter};
 use http::{handle_http, LspChannel};
@@ -142,6 +145,9 @@ struct StdinContext {
     maven: Option<MavenPom>,
     /// IntelliJ mode: the proxy's own completions in Java files.
     java: Option<JavaFiles<Box<dyn Write + Send>>>,
+    /// IntelliJ mode: the characters the proxy added to those that start
+    /// completion.
+    triggers: AddedTriggers,
 }
 
 struct StdoutContext {
@@ -156,6 +162,9 @@ struct StdoutContext {
     /// IntelliJ mode: workers rewriting responses that reference library
     /// sources.
     library: Option<LibraryJobs>,
+    /// IntelliJ mode: the characters the proxy adds to those that start
+    /// completion.
+    triggers: AddedTriggers,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,6 +291,7 @@ fn main() {
     let active_rewrites: ActiveRewrites = Arc::new(Mutex::new(HashMap::new()));
     let suppressed_responses = Arc::new(Mutex::new(SuppressedResponses::default()));
     let latest_workspace_job = Arc::new(Mutex::new(None::<u64>));
+    let triggers = AddedTriggers::default();
 
     // --- Thread 1: Zed stdin -> JDTLS stdin ---
     let stdin_context = StdinContext {
@@ -304,6 +314,7 @@ fn main() {
         maven: (server_mode() == ServerMode::Intellij).then(|| MavenPom::new(output.clone())),
         java: (server_mode() == ServerMode::Intellij)
             .then(|| JavaFiles::new(http_channel.clone(), output.clone())),
+        triggers: triggers.clone(),
     };
     // The stdio threads wake the main thread when they end, so it does not
     // have to poll the child to notice a closed transport.
@@ -325,6 +336,7 @@ fn main() {
         suppressed: Arc::clone(&suppressed_responses),
         latest_workspace: Arc::clone(&latest_workspace_job),
         library,
+        triggers,
     };
     let waker = main_thread;
     let stdout_thread = thread::spawn(move || {
@@ -483,16 +495,21 @@ fn run_zed_input(context: StdinContext) {
 }
 
 /// IntelliJ mode: whether one of the proxy's own completion providers
-/// answers this editor message, so the server must not see it.
+/// answers this editor message, so the server must not see it. Java files
+/// come first: their Javadoc completion starts at a trigger character only
+/// the proxy asked for, which is otherwise answered with nothing.
 fn answered_by_proxy(context: &StdinContext, raw: &[u8]) -> bool {
     // Parsed at most once, by the first feature that needs the JSON.
     let incoming = incoming::Incoming::new(raw);
     let spring = context.spring.as_ref();
     let maven = context.maven.as_ref();
     let java = context.java.as_ref();
-    spring.is_some_and(|spring| spring.handle(&incoming))
+    java.is_some_and(|java| java.handle(&incoming))
+        || context
+            .triggers
+            .answer_unrequested(&incoming, &context.output)
+        || spring.is_some_and(|spring| spring.handle(&incoming))
         || maven.is_some_and(|maven| maven.handle(&incoming))
-        || java.is_some_and(|java| java.handle(&incoming))
 }
 
 fn route_zed_message(context: &StdinContext, raw: &[u8]) -> InputRoute {
@@ -828,8 +845,9 @@ fn route_intellij_input(raw: Vec<u8>) -> IntellijInput {
     }
 }
 
-/// Server → editor: answer proxy-injected HTTP requests, and replace `jar:`
-/// library URIs with extracted `file://` copies Zed can open.
+/// Server → editor: answer proxy-injected HTTP requests, replace `jar:`
+/// library URIs with extracted `file://` copies Zed can open, and add the
+/// proxy's trigger characters to the server's.
 fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     // Only the proxy's own requests are tracked here; their ids all carry
     // the owned prefix (`<proxy id>-proxy-`).
@@ -837,7 +855,8 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     let has_jar_uri = contains_subslice(&raw, b"\"jar:") || contains_subslice(&raw, b"\"jrt:");
     let has_nav_link = navigation_links::may_contain_links(&raw);
     let has_completions = completions::may_be_completions(&raw);
-    if !has_id && !has_jar_uri && !has_nav_link && !has_completions {
+    let declares_triggers = completion_triggers::may_declare(&raw);
+    if !has_id && !has_jar_uri && !has_nav_link && !has_completions && !declares_triggers {
         return OutputRoute::Raw(raw);
     }
     let Some(message) = parse_lsp_content(&raw) else {
@@ -851,14 +870,17 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     } else {
         message
     };
-    let raw = if has_completions && completions::demote_unlikely_types(&mut message) {
+    let mut changed = declares_triggers && context.triggers.add_to(&mut message);
+    changed |= has_completions && completions::demote_unlikely_types(&mut message);
+    let raw = if changed {
         encode_lsp(&message).into_bytes()
     } else {
         raw
     };
     // Nothing left to rewrite (most completion lists): send it from here.
     // Queueing it for the library workers would make it wait behind archive
-    // extraction and class-stub requests, which can take seconds.
+    // extraction and class-stub requests, which can take seconds, and let
+    // later server messages overtake the `initialize` result.
     if !has_jar_uri && !has_nav_link {
         return OutputRoute::Raw(raw);
     }
@@ -1107,6 +1129,7 @@ mod tests {
                 spring: None,
                 maven: None,
                 java: None,
+                triggers: AddedTriggers::default(),
             }
         }
 
@@ -1121,6 +1144,7 @@ mod tests {
                 suppressed: Arc::clone(&self.suppressed),
                 latest_workspace: Arc::clone(&self.latest_workspace),
                 library: None,
+                triggers: AddedTriggers::default(),
             }
         }
     }
@@ -1172,6 +1196,24 @@ mod tests {
 
         stop_process_group(server.id());
         assert!(!group_exists());
+    }
+
+    #[test]
+    fn intellij_capabilities_get_the_proxys_trigger_characters() {
+        let fixture = RoutingFixture::new();
+        let context = fixture.stdout_context();
+        let initialize = json!({ "jsonrpc": "2.0", "id": 0, "result": { "capabilities": {
+            "completionProvider": { "triggerCharacters": ["."] }
+        } } });
+        // Passed on at once, not queued behind library jobs.
+        let OutputRoute::Raw(raw) = route_intellij_output(&context, frame(&initialize)) else {
+            panic!("the initialize result is passed on at once");
+        };
+        let routed = parse_lsp_content(&raw).unwrap();
+        assert_eq!(
+            routed["result"]["capabilities"]["completionProvider"]["triggerCharacters"],
+            json!([".", "*"])
+        );
     }
 
     #[test]
