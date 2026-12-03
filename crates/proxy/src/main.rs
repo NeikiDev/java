@@ -1,5 +1,6 @@
 mod code_generation;
 mod completions;
+mod console_colors;
 mod dap_relay;
 mod decompile;
 mod document_symbols;
