@@ -22,6 +22,7 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | ✅ | Completion with auto import (`List (java.util)`) |
 | ✅ | Snippets: `sout`, `fori`, `iter`, `psvm` and more, and `class`, `interface`, `record`, `enum` in a new file |
 | ✅ | Generate getters and setters, a constructor, `equals()` and `hashCode()`, `toString()` from the code actions menu |
+| ✅ | Javadoc: type `/**` above a method and get `@param`, `@return` and `@throws` |
 | ✅ | IntelliJ inspections, quick fixes, rename, find references, formatting |
 | ✅ | Go to definition into the JDK and your dependencies (classes without sources open as a signature stub) |
 | ✅ | Debugging `main` methods and single tests (also Spring Boot apps) |
@@ -305,7 +306,7 @@ This fork is based on [zed-extensions/java](https://github.com/zed-extensions/ja
 
 - The opt-in `intellij` language server: download, license and privacy settings, configuration
 - IntelliJ debug adapters (`intellij_jvm`, `intellij_gradle`, `intellij_bazel`) and gutter debugging of mains and tests
-- Proxy support for IntelliJ: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion, templates for new Java files, code actions that generate getters, setters, constructors, `equals()` and `hashCode()` (leaving out what Lombok writes)
+- Proxy support for IntelliJ: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion, templates for new Java files, code actions that generate getters, setters, constructors, `equals()` and `hashCode()` (leaving out what Lombok writes), Javadoc completion after `/**`
 - Completion labels that show the package (`List (java.util)`), with rarely wanted types (`java.awt`, JDK internals) sorted last
 - Native binaries downloaded from this repository's releases
 

@@ -11,6 +11,7 @@ This page explains everything about the IntelliJ mode in detail. For a quick set
 - [Snippets and new files](#snippets-and-new-files)
 - [Generating code](#generating-code)
 - [Lombok](#lombok)
+- [Javadoc](#javadoc)
 - [Spring Boot properties files](#spring-boot-properties-files)
 - [Spring Data query methods](#spring-data-query-methods)
 - [Maven pom.xml files](#maven-pomxml-files)
@@ -28,7 +29,8 @@ Zed  ──LSP──>  java-lsp-proxy  ──LSP──>  intellij-server
                   ├─ turns jar: library links into real files Zed can open
                   ├─ rewrites IntelliJ hover links into links Zed can follow
                   ├─ completes Spring Boot keys, Spring Data method names,
-                  │  Maven dependencies and new-file templates itself
+                  │  Maven dependencies, new-file templates and
+                  │  Javadoc comments itself
                   ├─ adds code actions that generate getters, setters,
                   │  constructors, equals() and hashCode()
                   └─ relays the debugger and fixes its source paths
@@ -177,6 +179,34 @@ An annotation counts as Lombok's when it is written as `@lombok.Data` or when th
 
 Everything else about the generated members comes from the server. The checklist in [`examples/lombok/TESTING.md`](../examples/lombok/TESTING.md) lists what to try, including rename; please report what does not work.
 
+## Javadoc
+
+Type `/**` on the line above a method, a constructor, a class or a field. The suggestion `/** */ Javadoc` appears at once; press `enter` to take it:
+
+```java
+/**
+ * 
+ *
+ * @param name
+ * @param limit
+ * @return
+ * @throws IOException
+ */
+public List<String> find(String name, int limit) throws IOException {
+```
+
+The cursor starts in the summary line. `tab` moves on to the description of each tag. You get:
+
+- `@param` for each parameter, and `@param <T>` for each type parameter
+- `@return` unless the method returns `void` or is a constructor
+- `@throws` for each exception in the `throws` clause
+- `@param` for each component of a record and each type parameter of a generic class
+- an empty comment for a field, an enum constant or a type without type parameters
+
+Annotations (`@Override`, `@Query(...)`, `@NonNull` on a parameter) are skipped. The suggestion only appears when the line holds nothing but `/**` (Zed's closing ` */` behind the cursor is fine), not in a comment that already has text. Press `escape` to keep a plain comment. In files indented with tabs the comment's lines may not line up yet; this is untested.
+
+The server offers this only as the "Add Javadoc" code action, so the proxy reads the declaration below the comment and builds the snippet itself, the way JDTLS does. For the suggestion to appear as you type, the proxy adds `*` to the characters that start completion. After any other `*`, such as a multiplication, the proxy answers that there is nothing to complete, without asking the server.
+
 ## Spring Boot properties files
 
 To use the server in `.properties` files too, list it for the `Properties` language:
@@ -295,6 +325,7 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 - Quick fixes and code actions
 - Snippets in code (`sout`, `fori`, `psvm`, ...) and templates for a new file (`class`, `record`, ...), see [Snippets and new files](#snippets-and-new-files)
 - Code actions that generate getters, setters, a constructor, `equals()` and `hashCode()`, see [Generating code](#generating-code)
+- Javadoc after `/**`, with `@param`, `@return` and `@throws`, see [Javadoc](#javadoc)
 - Hover documentation, go to definition, find references, rename, formatting, inlay hints
 - Go to definition into the JDK and into dependencies, with sources where they exist and a signature stub where they do not
 - Debugging of `main` methods and of single tests, including Spring Boot apps
