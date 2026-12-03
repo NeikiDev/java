@@ -306,6 +306,9 @@ Activate a license or trial (see [License](#license)) and restart the language s
 **Go to definition into libraries or debugging does not work**
 The proxy is too old. This happens if `lsp_proxy_path` points to an old build, or if a proxy was copied into the extension folder by hand (`just proxy-install`). Delete `…/extensions/work/java/bin/java-lsp-proxy` and restart Zed, or rebuild the proxy.
 
+**The debugged app keeps running after Zed is closed ("Port 8080 already in use")**
+Older proxies left a launched program running when Zed quit during a debug session. The proxy now ends running debug sessions when Zed goes away or the language server shuts down (a program you attached to is only detached, not stopped). As a last resort it stops every process the IntelliJ server started and left behind (this can include a Gradle daemon, which starts again on the next build): first with SIGTERM, so Spring Boot shuts down cleanly, and after 5 seconds with SIGKILL. This applies on macOS and Linux; on Windows the server's process tree is ended when the proxy stops it. If an old process still holds the port, find it with `lsof -i :8080` (Windows: `netstat -ano | findstr :8080`) and stop it.
+
 **No completion in `application.properties`**
 The server is only used for `.properties` files if you list it for the `Properties` language too (see [Spring Boot properties files](#spring-boot-properties-files)). Listing it for `Java` is not enough. Add the block, then run `editor: restart language server`.
 

@@ -198,6 +198,13 @@ fn main() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+    // Its own process group: the programs the IntelliJ server starts
+    // (debuggees, builds) join it, so they can be stopped with the server.
+    // JDTLS launches no debuggees; its build daemons are left alone.
+    #[cfg(unix)]
+    if server_mode() == ServerMode::Intellij {
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    }
 
     let mut child = cmd.spawn().unwrap_or_else(|e| {
         eprintln!("Failed to spawn {bin}: {e}");
@@ -330,13 +337,22 @@ fn main() {
                 thread::sleep(std::time::Duration::from_millis(50));
             }
             Ok(None) => {
-                let _ = child.kill();
+                // The editor is gone: end debug sessions while the server
+                // still runs, so the programs they launched stop with them.
+                dap_relay::end_all_sessions(DEBUG_SHUTDOWN_TIMEOUT);
+                kill_server(&mut child);
                 break child.wait();
             }
             Err(error) => break Err(error),
         }
     };
     alive.store(false, Ordering::Relaxed);
+    // Programs the server started and left behind, such as a debugged Spring
+    // Boot app still holding its port.
+    #[cfg(unix)]
+    if server_mode() == ServerMode::Intellij {
+        stop_process_group(child.id());
+    }
     let _ = stdout_thread.join();
     lsp_info!("{:?} process exited: {status:?}", server_mode());
     pending.clear();
@@ -344,6 +360,61 @@ fn main() {
     output.shutdown();
     decompile.cleanup_cache();
     let _ = fs::remove_file(&port_file);
+}
+
+/// How long the proxy waits for debug sessions to end once the editor is
+/// gone.
+const DEBUG_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The same wait before the editor's `shutdown` request is passed on. Zed
+/// kills the proxy 5 seconds after it sent that request, so this leaves the
+/// server time to answer and the proxy time to stop what the server left.
+const DEBUG_SHUTDOWN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long processes left in the server's group get to exit after SIGTERM.
+#[cfg(unix)]
+const GROUP_TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Stop the server, with the processes it started where the platform allows.
+fn kill_server(child: &mut process::Child) {
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .args(["/pid", &child.id().to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+}
+
+/// Stop what is left of the server's process group (its leader, the
+/// server, has exited): SIGTERM first, so a Spring Boot app shuts down
+/// cleanly, then SIGKILL for whatever is still there after the grace time.
+#[cfg(unix)]
+fn stop_process_group(group: u32) {
+    // Never 0 or 1: those would signal the proxy's own group or every process.
+    let Some(group) = libc::pid_t::try_from(group).ok().filter(|group| *group > 1) else {
+        return;
+    };
+    let signal = |signal| unsafe { libc::killpg(group, signal) } == 0;
+    if !signal(libc::SIGTERM) {
+        return;
+    }
+    lsp_info!("Stopping processes the server left behind");
+    let deadline = std::time::Instant::now() + GROUP_TERM_GRACE;
+    while std::time::Instant::now() < deadline {
+        thread::sleep(std::time::Duration::from_millis(100));
+        if !signal(0) {
+            return;
+        }
+    }
+    lsp_warn!("Processes the server left behind ignored SIGTERM; killing them");
+    signal(libc::SIGKILL);
+}
+
+/// Whether an editor message is the LSP `shutdown` request.
+fn is_shutdown_request(raw: &[u8]) -> bool {
+    contains_subslice(raw, b"\"shutdown\"")
+        && parse_lsp_content(raw).is_some_and(|message| message["method"] == "shutdown")
 }
 
 fn run_zed_input(context: StdinContext) {
@@ -355,6 +426,11 @@ fn run_zed_input(context: StdinContext) {
             Ok(None) | Err(_) => break,
         };
         if server_mode() == ServerMode::Intellij {
+            if is_shutdown_request(&raw) {
+                // The server's debugger stops with it; end its sessions
+                // first so the programs they launched stop too.
+                dap_relay::end_all_sessions(DEBUG_SHUTDOWN_REQUEST_TIMEOUT);
+            }
             if answered_by_proxy(&context, &raw) {
                 continue;
             }
@@ -1024,6 +1100,44 @@ mod tests {
 
     fn frame(value: &Value) -> Vec<u8> {
         encode_lsp(value).into_bytes()
+    }
+
+    #[test]
+    fn only_the_shutdown_request_is_one() {
+        let shutdown = json!({ "jsonrpc": "2.0", "id": 9, "method": "shutdown" });
+        assert!(is_shutdown_request(&frame(&shutdown)));
+        let command = json!({
+            "jsonrpc": "2.0", "id": 10, "method": "workspace/executeCommand",
+            "params": { "command": "shutdown" }
+        });
+        assert!(!is_shutdown_request(&frame(&command)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn processes_left_in_the_servers_group_are_stopped() {
+        use std::{io::BufRead, os::unix::process::CommandExt};
+
+        // A server that starts a helper and is then killed, as the proxy
+        // kills it when the editor is gone.
+        let mut server = Command::new("sh")
+            .args(["-c", "sleep 60 & echo started; wait"])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut started = String::new();
+        BufReader::new(server.stdout.take().unwrap())
+            .read_line(&mut started)
+            .unwrap();
+        server.kill().unwrap();
+        server.wait().unwrap();
+        let group = server.id() as libc::pid_t;
+        let group_exists = || unsafe { libc::killpg(group, 0) } == 0;
+        assert!(group_exists(), "the helper outlives the server");
+
+        stop_process_group(server.id());
+        assert!(!group_exists());
     }
 
     #[test]
