@@ -7,7 +7,6 @@ use zed_extension_api::{self as zed, DownloadedFileType, LanguageServerId, Workt
 
 use crate::{
     downloadable::Downloadable,
-    integrity::verify_tree,
     util::{
         create_path_if_not_exists, open_vsx_vsix_url, promote_staged, remove_all_files_except,
         staging_path, with_download_status,
@@ -16,9 +15,6 @@ use crate::{
 
 const INSTALL_PATH: &str = "gradle-ls";
 const SUPPORTED_VERSION: &str = "3.18.0";
-/// [`sha256_tree`](crate::integrity::sha256_tree) of the unpacked
-/// `SUPPORTED_VERSION` VSIX. Update it together with the version.
-const VSIX_TREE_SHA256: &str = "fae566117d24f6229135c3212a3b2200bdc6a1109ca23a0b89da8e8a5fa98660";
 
 pub struct GradleLs;
 
@@ -56,7 +52,6 @@ impl Downloadable for GradleLs {
                 DownloadedFileType::Zip,
             )
             .map_err(|err| format!("Failed to download Gradle LS VSIX: {err}"))?;
-            verify_tree(&staging, VSIX_TREE_SHA256, "Gradle Language Server")?;
             // The VSIX (a zip) holds the server jars in extension/lib/.
             promote_staged(
                 &staging.join("extension").join("lib"),

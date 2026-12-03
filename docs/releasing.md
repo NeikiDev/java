@@ -53,26 +53,6 @@ scripts/release-checksums.sh v6.8.31-intellij.1 /tmp/release-assets > release-ch
 
 The hashes are of the programs inside the archives, not of the archives.
 
-## Updating a pinned download
-
-Some downloads have a fixed version and a SHA-256 next to it in the code. Change both together:
-
-| Download | Version and hash |
-|---|---|
-| java-debug jar | `DEBUGGER_VERSION`, `DEBUGGER_SHA256` in `src/debugger.rs` |
-| Java Test Runner VSIX | `VERSION`, `VSIX_TREE_SHA256` in `src/test_support.rs` |
-| Gradle Language Server VSIX | `SUPPORTED_VERSION`, `VSIX_TREE_SHA256` in `src/gradle_ls.rs` |
-
-For the jar, the hash is the plain `sha256sum` of the file. Zed unpacks a VSIX itself, so its hash is taken over the unpacked files. Run this in an empty folder:
-
-```sh
-curl -sSLo x.vsix https://open-vsx.org/api/vscjava/vscode-gradle/3.18.0/file/vscjava.vscode-gradle-3.18.0.vsix
-mkdir x && cd x && unzip -q ../x.vsix
-find . -type f | cut -c3- | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$f"; done | shasum -a 256
-```
-
-This works the same on macOS and Linux.
-
 ## Keeping up with upstream
 
 ```sh
@@ -80,4 +60,4 @@ git fetch upstream
 git merge upstream/main
 ```
 
-Keep this fork's version suffix (`-intellij.N`), the `GITHUB_REPO` in `src/native_binary.rs` and this fork's `release-checksums.json` when you resolve conflicts. If upstream changes a pinned download, update its hash too (see above). Upstream bumps its version on every release. Take its number and add the suffix again, for example `6.8.32-intellij.1`.
+Keep this fork's version suffix (`-intellij.N`), the `GITHUB_REPO` in `src/native_binary.rs` and this fork's `release-checksums.json` when you resolve conflicts. Upstream bumps its version on every release. Take its number and add the suffix again, for example `6.8.32-intellij.1`.

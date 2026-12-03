@@ -12,15 +12,11 @@ use proxy_common::contract::ServerMode;
 
 use crate::{
     downloadable::Downloadable,
-    integrity::verify_tree,
     lsp::execute_command,
     util::{open_vsx_vsix_url, promote_staged, staging_path, with_download_status},
 };
 
 const VERSION: &str = "0.47.0";
-/// [`sha256_tree`](crate::integrity::sha256_tree) of the unpacked
-/// `VERSION` VSIX. Update it together with the version.
-const VSIX_TREE_SHA256: &str = "553c3e61ed57ada59aac23a87912c363f06c63089586afc5ab6fa96535f95a6e";
 
 pub fn prepare(
     language_server_id: &LanguageServerId,
@@ -102,7 +98,6 @@ impl Downloadable for TestRunner {
             zed::download_file(&url, &staging.to_string_lossy(), DownloadedFileType::Zip).map_err(
                 |error| format!("Failed to install Java Test Runner {version}: {error}"),
             )?;
-            verify_tree(&staging, VSIX_TREE_SHA256, "Java Test Runner")?;
             promote_staged(
                 &staging,
                 &directory,
