@@ -21,7 +21,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Condvar, Mutex, Weak,
+        mpsc, Arc, Condvar, Mutex, Weak,
     },
     thread,
     time::{Duration, Instant},
@@ -315,8 +315,8 @@ impl Drop for Registered {
     }
 }
 
-/// End every running debug session as a `disconnect` would, waiting up to
-/// `timeout` in all. Called before the IntelliJ server stops: its debugger
+/// End every running debug session as a `disconnect` would, waiting no
+/// longer than `timeout` in all. Called before the IntelliJ server stops: its debugger
 /// stops with it, while the programs it launched would keep running.
 pub fn end_all_sessions(timeout: Duration) {
     end_sessions(&ACTIVE, timeout);
@@ -334,16 +334,22 @@ fn end_sessions(registry: &Registry, timeout: Duration) {
     }
     lsp_info!("Ending {} IntelliJ debug session(s)", sessions.len());
     let deadline = Instant::now() + timeout;
-    let ending: Vec<_> = sessions
-        .into_iter()
-        .map(|session| {
-            thread::spawn(move || {
-                session.end_debuggee(deadline.saturating_duration_since(Instant::now()))
-            })
-        })
-        .collect();
-    for thread in ending {
-        let _ = thread.join();
+    let (done, ended) = mpsc::channel();
+    for session in &sessions {
+        let (session, done) = (Arc::clone(session), done.clone());
+        thread::spawn(move || {
+            session.end_debuggee(deadline.saturating_duration_since(Instant::now()));
+            let _ = done.send(());
+        });
+    }
+    // The threads are not joined: one can block past the deadline, in a
+    // write to an adapter that stopped reading.
+    for _ in &sessions {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if ended.recv_timeout(left).is_err() {
+            lsp_warn!("IntelliJ debug sessions did not end in time");
+            return;
+        }
     }
 }
 
@@ -812,6 +818,37 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!running(), "the ended session stayed registered");
+    }
+
+    #[test]
+    fn shutting_down_does_not_wait_for_an_adapter_that_stopped_reading() {
+        // An adapter that accepts the connection and then never reads.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let adapter_port = listener.local_addr().unwrap().port();
+        let (stalled_tx, stalled_rx) = mpsc::channel();
+        thread::spawn(move || stalled_tx.send(listener.accept().unwrap().0));
+        let registry = registry();
+        let editor = connect_editor(start_relay(adapter_port, registry));
+        let _stalled = stalled_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+
+        // Fill the connection until the relay's write to the adapter blocks
+        // (while it holds the adapter lock).
+        editor
+            .set_write_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let request = json!({
+            "seq": 1, "type": "request", "command": "evaluate",
+            "arguments": { "expression": "x".repeat(64 * 1024) }
+        });
+        let frame = encode_lsp(&request);
+        while (&editor).write_all(frame.as_bytes()).is_ok() {}
+
+        let started = Instant::now();
+        end_sessions(registry, Duration::from_millis(300));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "ending sessions waited for a stalled adapter"
+        );
     }
 
     #[test]

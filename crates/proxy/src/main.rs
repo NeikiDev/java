@@ -198,10 +198,13 @@ fn main() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-    // Its own process group: the programs the server starts (debuggees,
-    // builds) join it, so they can be stopped with the server.
+    // Its own process group: the programs the IntelliJ server starts
+    // (debuggees, builds) join it, so they can be stopped with the server.
+    // JDTLS launches no debuggees; its build daemons are left alone.
     #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    if server_mode() == ServerMode::Intellij {
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    }
 
     let mut child = cmd.spawn().unwrap_or_else(|e| {
         eprintln!("Failed to spawn {bin}: {e}");
@@ -347,7 +350,9 @@ fn main() {
     // Programs the server started and left behind, such as a debugged Spring
     // Boot app still holding its port.
     #[cfg(unix)]
-    stop_process_group(child.id());
+    if server_mode() == ServerMode::Intellij {
+        stop_process_group(child.id());
+    }
     let _ = stdout_thread.join();
     lsp_info!("{:?} process exited: {status:?}", server_mode());
     pending.clear();
@@ -380,7 +385,8 @@ fn kill_server(child: &mut process::Child) {
 /// cleanly, then SIGKILL for whatever is still there after the grace time.
 #[cfg(unix)]
 fn stop_process_group(group: u32) {
-    let Ok(group) = libc::pid_t::try_from(group) else {
+    // Never 0 or 1: those would signal the proxy's own group or every process.
+    let Some(group) = libc::pid_t::try_from(group).ok().filter(|group| *group > 1) else {
         return;
     };
     let signal = |signal| unsafe { libc::killpg(group, signal) } == 0;
