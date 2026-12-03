@@ -18,14 +18,16 @@ use crate::{
     jdk::Jdk,
     util::{
         download_jar, get_curr_dir, get_java_exec_name, get_java_executable,
-        get_java_major_version, get_latest_versions_from_tag, is_jar, newest_entry, path_to_string,
-        promote_staged, remove_all_directories_except, remove_all_files_except, shell_env_var,
-        staging_path, with_download_status,
+        get_java_major_version, get_latest_versions_from_tag, is_jar, is_valid_file_name,
+        newest_entry, path_to_string, promote_staged, remove_all_directories_except,
+        remove_all_files_except, shell_env_var, staging_path, with_download_status,
     },
 };
 
 const JDTLS_INSTALL_PATH: &str = "jdtls";
 const JDTLS_REPO: &str = "eclipse-jdtls/eclipse.jdt.ls";
+/// Downloaded straight from Eclipse rather than through the mirror picker.
+const JDTLS_MILESTONES_URL: &str = "https://download.eclipse.org/jdtls/milestones";
 const LOMBOK_INSTALL_PATH: &str = "lombok";
 const LOMBOK_REPO: &str = "projectlombok/lombok";
 
@@ -68,10 +70,13 @@ impl Downloadable for Jdtls {
 
         let build_path = prefix.join(version);
         let latest_version_build = download_jdtls_milestone(version)?.trim_end().to_string();
+        if !is_valid_file_name(&latest_version_build) {
+            return Err(format!(
+                "Unexpected JDTLS build name \"{latest_version_build}\""
+            ));
+        }
 
-        let download_url = format!(
-            "https://www.eclipse.org/downloads/download.php?file=/jdtls/milestones/{version}/{latest_version_build}"
-        );
+        let download_url = format!("{JDTLS_MILESTONES_URL}/{version}/{latest_version_build}");
         let staging_path = staging_path(&prefix, version)?;
         let staging_binary_path = jdtls_binary_path(&staging_path, binary_name);
         let staged = with_download_status(language_server_id, || {
@@ -143,6 +148,7 @@ impl Downloadable for Lombok {
             &prefix,
             &jar_name,
             &format!("https://projectlombok.org/downloads/{jar_name}"),
+            None,
         )?;
         let _ = remove_all_files_except(&prefix, &jar_name);
         Ok(jar_path)
@@ -273,9 +279,7 @@ fn download_jdtls_milestone(version: &str) -> zed::Result<String> {
         fetch(
             &HttpRequest::builder()
                 .method(HttpMethod::Get)
-                .url(format!(
-                    "https://download.eclipse.org/jdtls/milestones/{version}/latest.txt"
-                ))
+                .url(format!("{JDTLS_MILESTONES_URL}/{version}/latest.txt"))
                 .build()?,
         )
         .map_err(|err| format!("Failed to get latest version's build: {err}"))?

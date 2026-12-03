@@ -8,8 +8,8 @@ use zed_extension_api::{
 use crate::{
     config::{CheckUpdates, get_check_updates},
     util::{
-        fresh_cached_version, record_successful_update_check, should_use_local_or_download,
-        update_check_path,
+        fresh_cached_version, is_valid_version, record_successful_update_check,
+        should_use_local_or_download, update_check_path,
     },
 };
 
@@ -107,6 +107,13 @@ pub trait Downloadable {
         let downloaded = self
             .version_for_download(language_server_id, configuration, worktree)
             .and_then(|(version, update_marker)| {
+                // Remote versions become directory names and parts of URLs.
+                if !is_valid_version(&version) {
+                    return Err(format!(
+                        "Unexpected {} version \"{version}\"",
+                        Self::INSTALL_PATH
+                    ));
+                }
                 self.download(&version, language_server_id, worktree)
                     .map(|path| (path, version, update_marker))
             });
