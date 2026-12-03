@@ -134,6 +134,16 @@ pub fn materialize_uri(uri: &str, root: &Path) -> Option<String> {
     materialize(uri, root, true, None)
 }
 
+/// Like [`materialize_uri`]; a class file becomes the stub `classes` asks
+/// the server for.
+pub fn materialize_uri_with_classes(
+    uri: &str,
+    root: &Path,
+    classes: Option<FetchClass>,
+) -> Option<String> {
+    materialize(uri, root, true, classes)
+}
+
 /// Like [`materialize_uri`], for a `jar:` URI the proxy built itself (e.g. a
 /// normalized Javadoc link). Its spelling of the archive may differ from the
 /// server's, so it is never recorded for mapping files back.
@@ -155,7 +165,7 @@ fn materialize(
         return None;
     };
     if jar.entry.ends_with(".class") {
-        return materialize_class(uri, &jar, root, classes?);
+        return materialize_class(uri, &jar, root, classes);
     }
     if uri.starts_with("jrt:") {
         remember_miss(uri, None, Miss::Permanent);
@@ -196,12 +206,13 @@ fn is_library_uri(uri: &str) -> bool {
 }
 
 /// A class without sources: store the stub the server generates for it as
-/// `X.java` in the archive's classes directory.
+/// `X.java` in the archive's classes directory. Without `fetch` only a stub
+/// stored before is found.
 fn materialize_class(
     uri: &str,
     jar: &JarUri<'_>,
     root: &Path,
-    fetch: FetchClass,
+    fetch: Option<FetchClass>,
 ) -> Option<String> {
     let relative = safe_relative_path(&jar.entry)?.with_extension("java");
     let Some(archive) = ArchiveIdentity::of(&jar.archive) else {
@@ -211,6 +222,7 @@ fn materialize_class(
     if let Some(file_uri) = reuse_extracted(uri, archive, true) {
         return Some(file_uri);
     }
+    let fetch = fetch?;
     let Some(text) = fetch(uri).filter(|text| !text.is_empty()) else {
         lsp_info!("[library] the server has no source for {uri}");
         remember_miss(uri, Some(archive), Miss::Transient);
@@ -1023,6 +1035,10 @@ mod tests {
         assert_eq!(fetched.borrow().len(), 2);
         let mut offline = json!({ "uri": jar_uri(&archive, "a/C.class") });
         assert!(!materialize_in(&mut offline, &root, None));
+        // A stub stored before needs no server.
+        let mut stored = json!({ "uri": class_uri });
+        assert!(materialize_in(&mut stored, &root, None));
+        assert_eq!(fetched.borrow().len(), 2);
         remove_dir(&dir);
     }
 

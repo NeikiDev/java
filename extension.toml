@@ -39,14 +39,16 @@ language = "Java"
 # `"!intellij"` in `language_servers` keeps it from starting.)
 [language_servers.intellij]
 name = "IntelliJ Language Server"
-languages = ["Java", "Properties", "XML"]
-opt_in_languages = ["Java", "Properties", "XML"]
+languages = ["Java", "Properties", "XML", "YAML"]
+opt_in_languages = ["Java", "Properties", "XML", "YAML"]
 
 [language_servers.intellij.language_ids]
 "Java" = "java"
 "Properties" = "properties"
 # The XML language comes from Zed's XML extension; without it this entry does nothing.
 "XML" = "xml"
+# Spring Boot `application.yml`: key completion comes from the proxy.
+"YAML" = "yaml"
 
 [language_servers.gradle-language-server]
 name = "Gradle Language Server"

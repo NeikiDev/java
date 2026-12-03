@@ -1,5 +1,6 @@
-//! Code actions that generate members of a class: getters and setters, a
-//! constructor, and `equals()` with `hashCode()`.
+//! Code actions that generate members of a class: getters and setters,
+//! constructors (over all fields, over the final ones, without parameters),
+//! `equals()` with `hashCode()`, and a builder.
 //!
 //! intellij-server offers `Generate toString()` as a code action but none of
 //! these. It does describe the class (`textDocument/documentSymbol`: fields
@@ -7,7 +8,7 @@
 //! itself and offers them as code actions with a ready edit. They are added
 //! at the end of the class the cursor is in; what already exists is not
 //! generated again, and neither is what Lombok generates from an annotation
-//! (`@Data`, `@Getter`, `@AllArgsConstructor`, ...).
+//! (`@Data`, `@Getter`, `@AllArgsConstructor`, `@Builder`, ...).
 
 use serde_json::{json, Value};
 
@@ -21,7 +22,9 @@ use crate::{
 const ACCESSORS: &str = "source.generate.accessors";
 const CONSTRUCTORS: &str = "source.generate.constructors";
 const EQUALS_AND_HASH_CODE: &str = "source.generate.hashCodeEquals";
-const KINDS: [&str; 3] = [ACCESSORS, CONSTRUCTORS, EQUALS_AND_HASH_CODE];
+/// JDT LS has no builder action; named like the others.
+const BUILDER: &str = "source.generate.builder";
+const KINDS: [&str; 4] = [ACCESSORS, CONSTRUCTORS, EQUALS_AND_HASH_CODE, BUILDER];
 
 const OBJECTS: &str = "java.util.Objects";
 const ARRAYS: &str = "java.util.Arrays";
@@ -148,6 +151,12 @@ struct Lombok {
     getters: bool,
     setters: bool,
     constructor: bool,
+    required_args_constructor: bool,
+    no_args_constructor: bool,
+    /// A constructor annotation is on the class. Without one, `@Data` and
+    /// `@Value` write their constructor only for a class that has none.
+    explicit_constructor: bool,
+    builder: bool,
     equals_and_hash_code: bool,
     /// `@Value` makes every field final.
     final_fields: bool,
@@ -161,10 +170,13 @@ struct Class<'a> {
     type_parameters: usize,
     is_enum: bool,
     is_entity: bool,
+    is_abstract: bool,
     /// What Lombok generates for the whole class.
     lombok: Lombok,
     fields: Vec<Field<'a>>,
     methods: Vec<&'a str>,
+    /// The names of the types declared in the class.
+    types: Vec<&'a str>,
     /// The parameter lists of the constructors, as the server shows them
     /// (`(String, long)`).
     constructors: Vec<&'a str>,
@@ -209,11 +221,19 @@ impl<'a> Class<'a> {
             type_parameters: type_parameter_count(code.get(name_offset + name.len()..)?),
             is_enum: kind == symbols::ENUM,
             is_entity: is_entity(class_declaration),
+            is_abstract: class_declaration
+                .split_whitespace()
+                .any(|word| word == "abstract"),
             lombok: Lombok::of_class(class_declaration, &code),
             fields: of_kind(symbols::FIELD)
                 .filter_map(|field| Field::read(field, text, &code, cursor))
                 .collect(),
             methods: of_kind(symbols::METHOD).filter_map(symbols::name).collect(),
+            types: members
+                .iter()
+                .filter(|member| symbols::kind(member).is_some_and(is_type_kind))
+                .filter_map(symbols::name)
+                .collect(),
             constructors: of_kind(symbols::CONSTRUCTOR).map(symbols::detail).collect(),
             layout: Layout::of(text, class)?,
         })
@@ -305,6 +325,7 @@ impl Lombok {
                 "Data" => {
                     lombok.getters = true;
                     lombok.setters = true;
+                    lombok.required_args_constructor = true;
                     lombok.equals_and_hash_code = true;
                 }
                 "Value" => {
@@ -315,7 +336,19 @@ impl Lombok {
                 }
                 "Getter" => lombok.getters = true,
                 "Setter" => lombok.setters = true,
-                "AllArgsConstructor" => lombok.constructor = true,
+                "AllArgsConstructor" => {
+                    lombok.constructor = true;
+                    lombok.explicit_constructor = true;
+                }
+                "RequiredArgsConstructor" => {
+                    lombok.required_args_constructor = true;
+                    lombok.explicit_constructor = true;
+                }
+                "NoArgsConstructor" => {
+                    lombok.no_args_constructor = true;
+                    lombok.explicit_constructor = true;
+                }
+                "Builder" | "SuperBuilder" => lombok.builder = true,
                 "EqualsAndHashCode" => lombok.equals_and_hash_code = true,
                 _ => {}
             }
@@ -362,12 +395,16 @@ fn imports(code: &str) -> impl Iterator<Item = String> + '_ {
     })
 }
 
+fn is_type_kind(kind: u64) -> bool {
+    matches!(
+        kind,
+        symbols::CLASS | symbols::ENUM | symbols::INTERFACE | symbols::RECORD
+    )
+}
+
 fn innermost_type(symbols: &[Value], cursor: Position) -> Option<&Value> {
     let is_type = |symbol: &&Value| {
-        let is_type = matches!(
-            symbols::kind(symbol),
-            Some(symbols::CLASS | symbols::ENUM | symbols::INTERFACE | symbols::RECORD)
-        );
+        let is_type = symbols::kind(symbol).is_some_and(is_type_kind);
         is_type && symbols::contains(symbol, cursor)
     };
     let outer = symbols.iter().find(is_type)?;
@@ -453,6 +490,12 @@ impl<'a> Field<'a> {
 
     fn is_array(&self) -> bool {
         self.type_name.ends_with("[]")
+    }
+
+    /// The builder's field that says whether it was given this field. Only
+    /// a field with an initializer has one: its value stays unless given.
+    fn builder_flag(&self) -> Option<String> {
+        self.has_initializer.then(|| format!("{}Set", self.name))
     }
 
     /// The expression comparing the field with that of `other`.
@@ -611,7 +654,10 @@ impl Class<'_> {
         ];
         actions.extend(self.accessor_actions(&fields, titles));
         actions.extend(self.constructor_action());
+        actions.extend(self.required_args_constructor_action());
+        actions.extend(self.no_args_constructor_action());
         actions.extend(self.equals_and_hash_code_action());
+        actions.extend(self.builder_action());
         actions
     }
 
@@ -701,12 +747,60 @@ impl Class<'_> {
         if self.lombok.constructor {
             return None;
         }
+        let fields = self.settable_fields();
+        if fields.is_empty() {
+            return None;
+        }
+        self.constructor_over(&fields, "Generate constructor")
+    }
+
+    /// A constructor for the final fields without an initializer, which an
+    /// object must be given (Spring's constructor injection). Not offered
+    /// when these are all the settable fields: the constructor above covers
+    /// them.
+    fn required_args_constructor_action(&self) -> Option<Value> {
+        if self.lombok.required_args_constructor {
+            return None;
+        }
+        let fields = self.required_fields();
+        if fields.is_empty() || fields.len() == self.settable_fields().len() {
+            return None;
+        }
+        self.constructor_over(&fields, "Generate constructor for final fields")
+    }
+
+    /// A constructor without parameters, which JPA and many frameworks need
+    /// next to the others. Only offered when the class has a constructor
+    /// (otherwise Java adds this one) and no final field that needs a value.
+    fn no_args_constructor_action(&self) -> Option<Value> {
+        let has_constructor = !self.constructors.is_empty() || self.lombok.constructor;
+        let is_needless = self.lombok.no_args_constructor || !has_constructor;
+        if is_needless || self.is_enum || !self.required_fields().is_empty() {
+            return None;
+        }
+        self.constructor_over(&[], "Generate constructor without parameters")
+    }
+
+    /// The instance fields an object can be given: static fields and final
+    /// ones with an initializer are left out.
+    fn settable_fields(&self) -> Vec<&Field<'_>> {
         let is_fixed = |field: &Field| field.is_static || (field.is_final && field.has_initializer);
-        let fields: Vec<&Field> = self
-            .fields
+        self.fields
             .iter()
             .filter(|field| !is_fixed(field))
-            .collect();
+            .collect()
+    }
+
+    /// The instance fields that must be set in every constructor.
+    fn required_fields(&self) -> Vec<&Field<'_>> {
+        self.settable_fields()
+            .into_iter()
+            .filter(|field| self.is_final(field))
+            .collect()
+    }
+
+    /// A constructor setting `fields`, unless one with their types exists.
+    fn constructor_over(&self, fields: &[&Field], title: &str) -> Option<Value> {
         let types: Vec<String> = fields.iter().map(|field| erased(field.type_name)).collect();
         let exists = |parameters: &&str| {
             let erased = erased(parameters);
@@ -715,14 +809,14 @@ impl Class<'_> {
                 .filter(|parameter| !parameter.is_empty())
                 .eq(types.iter().map(String::as_str))
         };
-        if fields.is_empty() || self.constructors.iter().any(exists) {
+        if self.constructors.iter().any(exists) {
             return None;
         }
         let parameters: Vec<String> = fields
             .iter()
             .map(|field| format!("{} {}", field.type_name, field.name))
             .collect();
-        let visibility = if self.is_enum { "" } else { "public " };
+        let visibility = self.constructor_visibility(fields.is_empty());
         let mut member = vec![(
             0,
             format!("{visibility}{}({}) {{", self.name, parameters.join(", ")),
@@ -733,7 +827,118 @@ impl Class<'_> {
                 .map(|field| (1, format!("this.{0} = {0};", field.name))),
         );
         member.push((0, "}".to_string()));
-        Some(self.action("Generate constructor".into(), CONSTRUCTORS, &[member], &[]))
+        Some(self.action(title.into(), CONSTRUCTORS, &[member], &[]))
+    }
+
+    /// Enum constructors take no modifier; an entity's constructor without
+    /// parameters is for JPA only, so it stays `protected`.
+    fn constructor_visibility(&self, is_no_args: bool) -> &'static str {
+        if self.is_enum {
+            ""
+        } else if is_no_args && self.is_entity {
+            "protected "
+        } else {
+            "public "
+        }
+    }
+
+    /// A static nested `Builder` with a method per settable field, a
+    /// `builder()` method and a private constructor that takes the builder.
+    /// Not offered for enums, abstract or generic classes, when a `Builder`
+    /// or `builder()` exists, when Lombok writes one, or when the builder's
+    /// constructor would take away one Lombok writes.
+    fn builder_action(&self) -> Option<Value> {
+        let exists = self.types.contains(&"Builder") || self.has_method("builder");
+        let is_unfit = self.is_enum || self.is_abstract || self.type_parameters > 0;
+        let fields = self.settable_fields();
+        let clashes = fields.iter().any(|field| field.name == "build") || flags_clash(&fields);
+        let is_lomboks = self.lombok.builder || self.loses_lombok_constructor();
+        if exists || is_unfit || clashes || is_lomboks || fields.is_empty() {
+            return None;
+        }
+        let mut members = vec![
+            builder_method(),
+            self.builder_constructor(&fields),
+            self.builder_class(&fields),
+        ];
+        if let Some(default) = self.kept_default_constructor() {
+            members.insert(1, default);
+        }
+        Some(self.action("Generate builder".into(), BUILDER, &members, &[]))
+    }
+
+    /// Whether the class has a constructor: its own, or one Lombok writes
+    /// whatever else the class declares.
+    fn has_constructor(&self) -> bool {
+        !self.constructors.is_empty() || self.lombok.explicit_constructor
+    }
+
+    /// `@Data` and `@Value` write a constructor with parameters only for a
+    /// class without constructors. One more constructor and it is gone,
+    /// with the code that calls it.
+    fn loses_lombok_constructor(&self) -> bool {
+        let writes_one = self.lombok.constructor || self.lombok.required_args_constructor;
+        writes_one && !self.has_constructor() && !self.required_fields().is_empty()
+    }
+
+    /// The builder's constructor would take away the one Java adds to a
+    /// class without constructors, which `new X()` and JPA use. Written out,
+    /// it stays, `public` as before also in an entity.
+    fn kept_default_constructor(&self) -> Option<Member> {
+        if self.has_constructor() || !self.required_fields().is_empty() {
+            return None;
+        }
+        Some(vec![
+            (0, format!("public {}() {{", self.name)),
+            (0, "}".to_string()),
+        ])
+    }
+
+    /// The constructor that takes the builder. A field with an initializer
+    /// is only set when the builder was given a value for it; otherwise it
+    /// would lose the initializer's.
+    fn builder_constructor(&self, fields: &[&Field]) -> Member {
+        let mut member = vec![(0, format!("private {}(Builder builder) {{", self.name))];
+        for field in fields {
+            let assignment = format!("this.{0} = builder.{0};", field.name);
+            let Some(flag) = field.builder_flag() else {
+                member.push((1, assignment));
+                continue;
+            };
+            member.extend([
+                (1, format!("if (builder.{flag}) {{")),
+                (2, assignment),
+                (1, "}".to_string()),
+            ]);
+        }
+        member.push((0, "}".to_string()));
+        member
+    }
+
+    fn builder_class(&self, fields: &[&Field]) -> Member {
+        let mut member = vec![(0, "public static final class Builder {".to_string())];
+        for field in fields {
+            member.push((1, format!("private {} {};", field.type_name, field.name)));
+            let flag = field.builder_flag();
+            member.extend(flag.map(|flag| (1, format!("private boolean {flag};"))));
+        }
+        member.extend([
+            (0, String::new()),
+            (1, "private Builder() {".to_string()),
+            (1, "}".to_string()),
+        ]);
+        for field in fields {
+            member.push((0, String::new()));
+            member.extend(builder_setter(field));
+        }
+        member.extend([
+            (0, String::new()),
+            (1, format!("public {} build() {{", self.name)),
+            (2, format!("return new {}(this);", self.name)),
+            (1, "}".to_string()),
+            (0, "}".to_string()),
+        ]);
+        member
     }
 
     /// `equals()` and `hashCode()` over the instance fields; not offered
@@ -822,6 +1027,9 @@ impl Class<'_> {
     fn rendered(&self, members: &[Member]) -> String {
         let layout = &self.layout;
         let line = |(depth, code): &(usize, String)| {
+            if code.is_empty() {
+                return "\n".to_string();
+            }
             format!(
                 "{}{}{code}\n",
                 layout.member_indent,
@@ -834,6 +1042,39 @@ impl Class<'_> {
             .collect();
         format!("{}{}{}", layout.before, members.join("\n"), layout.after)
     }
+}
+
+/// Whether a field is named like the builder's flag of another one.
+fn flags_clash(fields: &[&Field]) -> bool {
+    let flags: Vec<String> = fields
+        .iter()
+        .filter_map(|field| field.builder_flag())
+        .collect();
+    fields
+        .iter()
+        .any(|field| flags.iter().any(|flag| flag == field.name))
+}
+
+/// The builder's method that takes the value of `field`, one level inside
+/// the builder.
+fn builder_setter(field: &Field) -> Member {
+    let (type_name, name) = (field.type_name, field.name);
+    let mut member = vec![
+        (1, format!("public Builder {name}({type_name} {name}) {{")),
+        (2, format!("this.{name} = {name};")),
+    ];
+    let flag = field.builder_flag();
+    member.extend(flag.map(|flag| (2, format!("this.{flag} = true;"))));
+    member.extend([(2, "return this;".to_string()), (1, "}".to_string())]);
+    member
+}
+
+fn builder_method() -> Member {
+    vec![
+        (0, "public static Builder builder() {".to_string()),
+        (1, "return new Builder();".to_string()),
+        (0, "}".to_string()),
+    ]
 }
 
 fn hash_code(fields: &[&Field]) -> Member {
@@ -997,7 +1238,9 @@ public class Customer {
                 "Generate getters",
                 "Generate setters",
                 "Generate constructor",
-                "Generate equals() and hashCode()"
+                "Generate constructor without parameters",
+                "Generate equals() and hashCode()",
+                "Generate builder"
             ]
         );
         // Outside the class there is nothing to add to.
@@ -1353,9 +1596,15 @@ public class Customer {
         assert!(!offered && on_save.is_empty());
         let (offered, source) = with_only(json!(["source"]));
         assert!(offered);
-        assert_eq!(source.len(), 5);
+        assert_eq!(source.len(), 7);
         let (_, constructors) = with_only(json!(["source.generate.constructors"]));
-        assert_eq!(titles(&constructors), ["Generate constructor"]);
+        assert_eq!(
+            titles(&constructors),
+            [
+                "Generate constructor",
+                "Generate constructor without parameters"
+            ]
+        );
         // A kind is a prefix by its parts, not by its letters.
         let (offered, _) = with_only(json!(["source.gen"]));
         assert!(!offered);
@@ -1413,7 +1662,8 @@ public class Customer {
             [
                 "Generate getters",
                 "Generate constructor",
-                "Generate equals() and hashCode()"
+                "Generate equals() and hashCode()",
+                "Generate builder"
             ]
         );
         assert!(applied(text, &found, "Generate getters").contains("getCode"));
@@ -1651,5 +1901,274 @@ public class Customer {
         )
         .is_empty());
         assert!(actions(CUSTOMER, URI, &Value::Null, &params_after(CUSTOMER, "MAX")).is_empty());
+    }
+
+    /// A class `Service` written in `text`, whose fields are `fields` as
+    /// (name, type, declaration), with the cursor after `marker`.
+    fn service_actions(text: &str, fields: &[(&str, &str, &str)], marker: &str) -> Vec<Value> {
+        let mut members: Vec<Value> = fields
+            .iter()
+            .map(|(name, detail, declaration)| field(text, name, detail, declaration))
+            .collect();
+        if let Some(start) = text.find("Service(") {
+            let end = start + text[start..].find('}').unwrap() + 1;
+            members.push(symbol(
+                text,
+                symbols::CONSTRUCTOR,
+                "Service",
+                "(String)",
+                &text[start..end],
+            ));
+        }
+        let start = if text.contains('@') { "@" } else { "class" };
+        let class = type_symbol(text, symbols::CLASS, "Service", start, members);
+        actions(text, URI, &json!([class]), &params_after(text, marker))
+    }
+
+    #[test]
+    fn final_fields_get_a_constructor_of_their_own() {
+        let text = "class Service {\n    private final Repository repository;\n    private final Mailer mailer;\n    private String note;\n}\n";
+        let fields = [
+            (
+                "repository",
+                ": Repository",
+                "private final Repository repository",
+            ),
+            ("mailer", ": Mailer", "private final Mailer mailer"),
+            ("note", ": String", "private String note"),
+        ];
+        let found = service_actions(text, &fields, "class");
+        let all = titles(&found);
+        assert!(all.contains(&"Generate constructor"));
+        // Final fields need a value: no constructor without parameters.
+        assert!(!all.contains(&"Generate constructor without parameters"));
+        assert!(
+            applied(text, &found, "Generate constructor for final fields").ends_with(
+                "    private String note;
+
+    public Service(Repository repository, Mailer mailer) {
+        this.repository = repository;
+        this.mailer = mailer;
+    }
+}
+"
+            )
+        );
+
+        // When every field is final the constructor over all of them is it.
+        let only_final = "class Service {\n    private final Repository repository;\n}\n";
+        let fields = [(
+            "repository",
+            ": Repository",
+            "private final Repository repository",
+        )];
+        let all = service_actions(only_final, &fields, "class");
+        assert!(!titles(&all).contains(&"Generate constructor for final fields"));
+
+        let lombok =
+            format!("import lombok.RequiredArgsConstructor;\n\n@RequiredArgsConstructor\n{text}");
+        let fields = [
+            (
+                "repository",
+                ": Repository",
+                "private final Repository repository",
+            ),
+            ("note", ": String", "private String note"),
+        ];
+        let found = service_actions(&lombok, &fields, "class");
+        assert!(!titles(&found).contains(&"Generate constructor for final fields"));
+    }
+
+    #[test]
+    fn a_constructor_without_parameters_joins_the_others() {
+        let text = "@Entity\nclass Service {\n    private String note;\n\n    Service(String note) {\n    }\n}\n";
+        let fields = [("note", ": String", "private String note")];
+        let found = service_actions(text, &fields, "String no");
+        // An entity's is for JPA only.
+        assert!(
+            applied(text, &found, "Generate constructor without parameters")
+                .ends_with("    }\n\n    protected Service() {\n    }\n}\n")
+        );
+        // Without a constructor Java adds this one.
+        let bare = "class Service {\n    private String note;\n}\n";
+        let found = service_actions(bare, &fields, "String no");
+        assert!(!titles(&found).contains(&"Generate constructor without parameters"));
+        let lombok = format!("import lombok.*;\n\n@NoArgsConstructor\n{}", &text[8..]);
+        let found = service_actions(&lombok, &fields, "String no");
+        assert!(!titles(&found).contains(&"Generate constructor without parameters"));
+    }
+
+    #[test]
+    fn a_builder_sets_every_field_and_keeps_the_default_constructor() {
+        let text = "class Service {\n    private static int count;\n    private String name;\n    private int size;\n}\n";
+        let fields = [
+            ("count", ": int", "private static int count"),
+            ("name", ": String", "private String name"),
+            ("size", ": int", "private int size"),
+        ];
+        let found = service_actions(text, &fields, "String na");
+        let result = applied(text, &found, "Generate builder");
+        assert_eq!(
+            result,
+            "class Service {
+    private static int count;
+    private String name;
+    private int size;
+
+    public static Builder builder() {
+        return new Builder();
+    }
+
+    public Service() {
+    }
+
+    private Service(Builder builder) {
+        this.name = builder.name;
+        this.size = builder.size;
+    }
+
+    public static final class Builder {
+        private String name;
+        private int size;
+
+        private Builder() {
+        }
+
+        public Builder name(String name) {
+            this.name = name;
+            return this;
+        }
+
+        public Builder size(int size) {
+            this.size = size;
+            return this;
+        }
+
+        public Service build() {
+            return new Service(this);
+        }
+    }
+}
+"
+        );
+    }
+
+    #[test]
+    fn a_builder_keeps_the_value_of_an_initializer_unless_given_one() {
+        let text = "class Service {\n    private String name;\n    private List<String> tags = new ArrayList<>();\n    private final int size = 3;\n}\n";
+        let fields = [
+            ("name", ": String", "private String name"),
+            (
+                "tags",
+                ": List<String> = new ArrayList<>()",
+                "private List<String> tags = new ArrayList<>()",
+            ),
+            ("size", ": int = 3", "private final int size = 3"),
+        ];
+        let found = service_actions(text, &fields, "String na");
+        let result = applied(text, &found, "Generate builder");
+        assert!(
+            result.contains(
+                "    private Service(Builder builder) {
+        this.name = builder.name;
+        if (builder.tagsSet) {
+            this.tags = builder.tags;
+        }
+    }
+"
+            ),
+            "{result}"
+        );
+        assert!(
+            result.contains(
+                "        private String name;
+        private List<String> tags;
+        private boolean tagsSet;
+
+        private Builder() {
+        }
+"
+            ),
+            "{result}"
+        );
+        assert!(
+            result.contains(
+                "        public Builder tags(List<String> tags) {
+            this.tags = tags;
+            this.tagsSet = true;
+            return this;
+        }
+"
+            ),
+            "{result}"
+        );
+        // A final field with a value is not the builder's to set.
+        assert!(!result.contains("Builder size("), "{result}");
+
+        // No builder where its flag would be a field of the class.
+        let text = "class Service {\n    private int name = 1;\n    private boolean nameSet;\n}\n";
+        let fields = [
+            ("name", ": int = 1", "private int name = 1"),
+            ("nameSet", ": boolean", "private boolean nameSet"),
+        ];
+        let found = service_actions(text, &fields, "int na");
+        assert!(!titles(&found).contains(&"Generate builder"));
+    }
+
+    #[test]
+    fn a_builder_adds_no_constructor_that_exists_or_never_did() {
+        let fields = [("name", ": String", "private String name")];
+        let built = |text: &str| {
+            let found = service_actions(text, &fields, "String na");
+            applied(text, &found, "Generate builder")
+        };
+        // Java's default constructor stays public, also in an entity.
+        let entity = "@Entity\nclass Service {\n    private String name;\n}\n";
+        assert!(built(entity).contains("\n    public Service() {\n    }\n"));
+        // Lombok writes this one itself.
+        let lombok = "import lombok.RequiredArgsConstructor;\n\n@RequiredArgsConstructor\nclass Service {\n    private String name;\n}\n";
+        assert!(!built(lombok).contains("Service() {"));
+        // `@Data` writes none once the builder's constructor is there.
+        let data = "import lombok.Data;\n\n@Data\nclass Service {\n    private String name;\n}\n";
+        assert!(built(data).contains("\n    public Service() {\n    }\n"));
+    }
+
+    #[test]
+    fn a_builder_is_offered_only_where_it_fits() {
+        let fields = [("name", ": String", "private String name")];
+        let offers = |text: &str| {
+            let found = service_actions(text, &fields, "String na");
+            titles(&found).contains(&"Generate builder")
+        };
+        assert!(offers("class Service {\n    private String name;\n}\n"));
+        assert!(!offers(
+            "abstract class Service {\n    private String name;\n}\n"
+        ));
+        assert!(!offers("class Service<T> {\n    private String name;\n}\n"));
+        assert!(!offers(
+            "import lombok.Builder;\n\n@Builder\nclass Service {\n    private String name;\n}\n"
+        ));
+        // Lombok's constructor would be gone with the builder's.
+        let data =
+            "import lombok.Data;\n\n@Data\nclass Service {\n    private final String name;\n}\n";
+        let final_name = [("name", ": String", "private final String name")];
+        let found = service_actions(data, &final_name, "String na");
+        assert!(!titles(&found).contains(&"Generate builder"));
+        assert!(!offers(
+            "import lombok.Value;\n\n@Value\nclass Service {\n    private String name;\n}\n"
+        ));
+        // A class that has one already.
+        let text = "class Service {\n    private String name;\n    static Builder builder() { return null; }\n}\n";
+        let mut members = vec![field(text, "name", ": String", "private String name")];
+        members.push(symbol(
+            text,
+            symbols::METHOD,
+            "builder",
+            "(): Builder",
+            "static Builder builder() { return null; }",
+        ));
+        let class = type_symbol(text, symbols::CLASS, "Service", "class", members);
+        let found = actions(text, URI, &json!([class]), &params_after(text, "String na"));
+        assert!(!titles(&found).contains(&"Generate builder"));
     }
 }

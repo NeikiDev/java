@@ -10,9 +10,12 @@
 //! Zed cannot run VS Code commands and hands the URL to the OS, which fails.
 //! Zed *does* open `file://<path>#L<line>` links in the editor and jumps to
 //! the (1-based) line, so each command link is rewritten to that form. `jar:`
-//! targets go through [`library_sources`] extraction first. Links whose target
-//! cannot be resolved are unwrapped to their plain label rather than left as
-//! a link that fails to open.
+//! targets go through [`library_sources`] extraction first. Links to a
+//! class without sources open the signature stub the server generates for
+//! it, each one a request: at most [`MAX_STUBS`] per message, and none once
+//! [`STUB_TIME_BUDGET`] has passed. Links whose target cannot be resolved
+//! are unwrapped to their plain label rather than left as a link that fails
+//! to open.
 //!
 //! Javadoc `{@docRoot}` links arrive as raw `jar:` links instead (with the
 //! placeholder left in place); those are normalized and extracted the same way.
@@ -20,12 +23,17 @@
 use percent_encoding::percent_decode_str;
 use serde_json::Value;
 use std::{
+    cell::Cell,
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
-use crate::{json_walk, library_sources};
+use crate::{
+    json_walk,
+    library_sources::{self, FetchClass},
+};
 
 const NAVIGATE_COMMAND: &str = "command:jetbrains.navigateToLocation?";
 /// Raw Javadoc links into an archive, e.g. `{@docRoot}` references resolved
@@ -43,14 +51,59 @@ pub fn may_contain_links(raw: &[u8]) -> bool {
 /// text that happens to contain a link — is touched.
 const DOC_KEYS: &[&str] = &["value", "contents", "documentation"];
 
-/// Rewrite unopenable links in the documentation fields of `message`.
+/// Class stubs fetched for the links of one message. A hover over a type
+/// from a library without sources can link many of its classes, and the
+/// editor waits for every stub.
+const MAX_STUBS: usize = 4;
+/// No stub is asked for once the links of a message took this long.
+const STUB_TIME_BUDGET: Duration = Duration::from_secs(2);
+
+/// Where links lead: the cache root, and the server for class stubs.
+struct Targets<'a> {
+    root: &'a Path,
+    classes: Option<FetchClass<'a>>,
+    stubs_left: Cell<usize>,
+    started: Instant,
+}
+
+impl<'a> Targets<'a> {
+    fn new(root: &'a Path, classes: Option<FetchClass<'a>>) -> Self {
+        Self {
+            root,
+            classes,
+            stubs_left: Cell::new(MAX_STUBS),
+            started: Instant::now(),
+        }
+    }
+
+    /// The `file://` URI of a library file: extracted, or for a class file
+    /// its stub. Only a stub the server has to be asked for counts against
+    /// the budget.
+    fn materialize(&self, uri: &str) -> Option<String> {
+        let stored = library_sources::materialize_uri(uri, self.root);
+        if stored.is_some() || !uri.ends_with(".class") {
+            return stored;
+        }
+        let classes = self.classes.filter(|_| self.may_fetch())?;
+        self.stubs_left.set(self.stubs_left.get() - 1);
+        library_sources::materialize_uri_with_classes(uri, self.root, Some(classes))
+    }
+
+    fn may_fetch(&self) -> bool {
+        self.stubs_left.get() > 0 && self.started.elapsed() < STUB_TIME_BUDGET
+    }
+}
+
+/// Rewrite unopenable links in the documentation fields of `message`;
+/// `classes` asks the server for the stub of a class without sources.
 /// Returns whether anything changed.
-pub fn rewrite_in(message: &mut Value, root: &Path) -> bool {
+pub fn rewrite_in(message: &mut Value, root: &Path, classes: Option<FetchClass>) -> bool {
+    let targets = Targets::new(root, classes);
     json_walk::rewrite_fields(message, DOC_KEYS, &mut |text| {
         if !(text.contains(NAVIGATE_COMMAND) || text.contains(JAR_LINK)) {
             return None;
         }
-        let rewritten = rewrite_markdown(text, root);
+        let rewritten = rewrite_markdown(text, &targets);
         (rewritten != text).then_some(rewritten)
     })
 }
@@ -63,7 +116,7 @@ struct Link<'a> {
     end: usize,
 }
 
-fn rewrite_markdown(markdown: &str, root: &Path) -> String {
+fn rewrite_markdown(markdown: &str, targets: &Targets) -> String {
     let bytes = markdown.as_bytes();
     let mut out = String::with_capacity(markdown.len());
     let mut copied = 0;
@@ -80,7 +133,7 @@ fn rewrite_markdown(markdown: &str, root: &Path) -> String {
                     index += 1;
                     continue;
                 };
-                if let Some(replacement) = replace_link(&link, root) {
+                if let Some(replacement) = replace_link(&link, targets) {
                     out.push_str(&markdown[copied..start]);
                     out.push_str(&replacement);
                     copied = link.end;
@@ -96,11 +149,11 @@ fn rewrite_markdown(markdown: &str, root: &Path) -> String {
 
 /// What a link becomes: a rewritten link, its bare label when the target
 /// cannot be opened, or `None` to leave links we do not handle untouched.
-fn replace_link(link: &Link<'_>, root: &Path) -> Option<String> {
+fn replace_link(link: &Link<'_>, targets: &Targets) -> Option<String> {
     let target = if let Some(query) = link.destination.strip_prefix(NAVIGATE_COMMAND) {
-        resolve_navigation(query, root)
+        resolve_navigation(query, targets)
     } else if link.destination.starts_with("jar:") {
-        resolve_jar_link(link.destination, root)
+        resolve_jar_link(link.destination, targets.root)
     } else {
         return None;
     };
@@ -205,7 +258,7 @@ fn closing_paren(bytes: &[u8], start: usize) -> Option<usize> {
 
 /// Turn the encoded `[uri, line, column]` query into an openable
 /// `file://…#L<line>` URL.
-fn resolve_navigation(query: &str, root: &Path) -> Option<String> {
+fn resolve_navigation(query: &str, targets: &Targets) -> Option<String> {
     let decoded = percent_decode_str(query).decode_utf8().ok()?;
     let args: Value = serde_json::from_str(&decoded).ok()?;
     let uri = args.get(0)?.as_str()?;
@@ -214,7 +267,7 @@ fn resolve_navigation(query: &str, root: &Path) -> Option<String> {
     let file_uri = if uri.starts_with("file://") {
         uri.to_string()
     } else {
-        library_sources::materialize_uri(uri, root)?
+        targets.materialize(uri)?
     };
     Some(format!("{file_uri}#L{}", line + 1))
 }
@@ -306,6 +359,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn rewrite(markdown: &str, root: &Path) -> String {
+        rewrite_markdown(markdown, &Targets::new(root, None))
+    }
+
     fn command_link(label: &str, uri: &str, line: u64) -> String {
         let args = json!([uri, line, 0]).to_string();
         let encoded: String =
@@ -322,7 +379,7 @@ mod tests {
             command_link("`example.App`", "file:///p/src/App.java", 2)
         );
         let mut value = json!({ "contents": { "value": markdown } });
-        assert!(rewrite_in(&mut value, root));
+        assert!(rewrite_in(&mut value, root, None));
         assert_eq!(
             value["contents"]["value"],
             json!("From class: [`example.App`](file:///p/src/App.java#L3)\n```java\nint x\n```")
@@ -338,9 +395,59 @@ mod tests {
             command_link("`C`", "file:///p/C.java", 0),
         );
         assert_eq!(
-            rewrite_markdown(&markdown, root),
+            rewrite(&markdown, root),
             "See `A.b()` and [`C`](file:///p/C.java#L1)."
         );
+    }
+
+    #[test]
+    fn links_to_classes_without_sources_open_their_stubs() {
+        let dir = proxy_common::test_util::unique_temp_dir("stub-link-test");
+        let root = dir.join("cache");
+        std::fs::create_dir_all(&root).unwrap();
+        let archive = dir.join("lib.jar");
+        std::fs::write(&archive, "not read: classes come from the server").unwrap();
+        let archive_uri = proxy_common::path_to_file_uri(&archive);
+        let class_uri = |name: &str| {
+            format!(
+                "jar:{}!/a/{name}.class",
+                archive_uri.strip_prefix("file:").unwrap()
+            )
+        };
+        let fetched = Cell::new(0);
+        let fetch = |uri: &str| {
+            fetched.set(fetched.get() + 1);
+            Some(format!("// stub of {uri}"))
+        };
+        let links: Vec<String> = (0..=MAX_STUBS)
+            .map(|index| command_link(&format!("`C{index}`"), &class_uri(&format!("C{index}")), 2))
+            .collect();
+        let mut message = json!({ "contents": { "value": links.join(" ") } });
+        assert!(rewrite_in(&mut message, &root, Some(&fetch)));
+
+        let rewritten = message["contents"]["value"].as_str().unwrap();
+        let first = proxy_common::path_to_file_uri(&root);
+        assert!(
+            rewritten.starts_with(&format!("[`C0`]({first}")),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains("/a/C0.java#L3)"), "{rewritten}");
+        // Past the budget the label stays, without a link.
+        assert_eq!(fetched.get(), MAX_STUBS);
+        assert!(
+            rewritten.ends_with(&format!(" `C{MAX_STUBS}`")),
+            "{rewritten}"
+        );
+        // Stubs stored before do not count: the next hover links them all.
+        let mut again = json!({ "contents": { "value": links.join(" ") } });
+        assert!(rewrite_in(&mut again, &root, Some(&fetch)));
+        assert_eq!(fetched.get(), MAX_STUBS + 1);
+        let rewritten = again["contents"]["value"].as_str().unwrap();
+        assert!(
+            rewritten.contains(&format!("/a/C{MAX_STUBS}.java#L3)")),
+            "{rewritten}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -401,7 +508,7 @@ mod tests {
         let markdown =
             "This is a [value-based](jar:file%3A////missing.zip!/x/{@docRoot}/V.html) class";
         assert_eq!(
-            rewrite_markdown(markdown, Path::new("/nonexistent-cache")),
+            rewrite(markdown, Path::new("/nonexistent-cache")),
             "This is a value-based class"
         );
     }
@@ -415,7 +522,7 @@ mod tests {
             command_link("`int[][]`", "jar:///m.jar!/X.class", 1),
         );
         assert_eq!(
-            rewrite_markdown(&markdown, root),
+            rewrite(&markdown, root),
             "See `Arrays.sort(int[])` and `int[][]` now"
         );
     }
@@ -429,7 +536,7 @@ mod tests {
             command_link("`List`", "file:///p/B.java", 9),
         );
         assert_eq!(
-            rewrite_markdown(&markdown, root),
+            rewrite(&markdown, root),
             "Half-open `[0, n)` per [`Range`](file:///p/A.java#L5) and \
              [`List`](file:///p/B.java#L10)."
         );
@@ -441,7 +548,7 @@ mod tests {
             command_link("`B`", "jar:///missing.jar!/B.class", 0),
         );
         assert_eq!(
-            rewrite_markdown(&markdown, root),
+            rewrite(&markdown, root),
             "Starts with `[`.\n\nSee [`A`](file:///p/A.java#L1) and `B`."
         );
         // An unmatched backtick does not hide the links of later paragraphs.
@@ -450,11 +557,11 @@ mod tests {
             command_link("`A`", "file:///p/A.java", 0)
         );
         assert_eq!(
-            rewrite_markdown(&markdown, root),
+            rewrite(&markdown, root),
             "A lone ` tick.\n\nSee [`A`](file:///p/A.java#L1)."
         );
         let escaped = r"\[x](command:jetbrains.navigateToLocation?y)";
-        assert_eq!(rewrite_markdown(escaped, root), escaped);
+        assert_eq!(rewrite(escaped, root), escaped);
     }
 
     #[test]
@@ -465,7 +572,7 @@ mod tests {
         let markdown =
             "This is a [value-based](jar:file:////jdk(21)/lib/src.zip!/x/{@docRoot}/V.html) class";
         assert_eq!(
-            rewrite_markdown(markdown, Path::new("/nonexistent-cache")),
+            rewrite(markdown, Path::new("/nonexistent-cache")),
             "This is a value-based class"
         );
     }
@@ -480,7 +587,7 @@ mod tests {
                 "documentation": { "kind": "markdown", "value": link }
             }
         });
-        assert!(rewrite_in(&mut message, root));
+        assert!(rewrite_in(&mut message, root, None));
         assert_eq!(message["result"]["edits"][0]["newText"], json!(link));
         assert_eq!(
             message["result"]["documentation"]["value"],
@@ -491,8 +598,8 @@ mod tests {
     #[test]
     fn leaves_other_markdown_untouched() {
         let mut value = json!({ "value": "[docs](https://example.com) plain" });
-        assert!(!rewrite_in(&mut value, Path::new("/x")));
+        assert!(!rewrite_in(&mut value, Path::new("/x"), None));
         let markdown = "[a](https://e.com) and [b](file:///p/B.java#L2)";
-        assert_eq!(rewrite_markdown(markdown, Path::new("/x")), markdown);
+        assert_eq!(rewrite(markdown, Path::new("/x")), markdown);
     }
 }

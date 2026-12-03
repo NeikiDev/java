@@ -147,7 +147,10 @@ Open the code actions menu (`cmd-.` on macOS, `ctrl-.` on Linux and Windows) any
 | Generate getters and setters | A getter and a setter for every field that lacks one. Also offered as "Generate getters" and "Generate setters" alone |
 | Generate getter and setter for 'name' | The same for one field, when the cursor is on its declaration |
 | Generate constructor | A constructor that sets the fields |
+| Generate constructor for final fields | A constructor for the `final` fields only, as Spring's constructor injection wants. Offered when the class also has other fields |
+| Generate constructor without parameters | An empty constructor next to the others, as JPA needs. `protected` in an entity. Offered when the class has a constructor and no `final` field that needs a value |
 | Generate equals() and hashCode() | Both methods over the fields, with `java.util.Objects` |
+| Generate builder | `builder()`, a static nested `Builder` with one method per field and `build()`, and a private constructor that takes the builder: `Customer.builder().name("Ada").build()` |
 | Generate toString() | From the server itself |
 
 The new members are added at the end of the class the cursor is in, indented like the rest of the file. An action is only offered when it has something to add:
@@ -157,6 +160,7 @@ The new members are added at the end of the class the cursor is in, indented lik
 - A `boolean` field gets `isActive()`. A field named `isDone` of type `boolean` or `Boolean` becomes the property `done` (`setDone`).
 - `equals()` compares primitives with `==`, `float` and `double` with `compare`, arrays with `Arrays.equals`, everything else with `Objects.equals`. Missing imports are added.
 - Enums get getters and a constructor, interfaces and records get nothing.
+- No builder for enums, abstract or generic classes, or a class that has a `Builder` or `builder()` already. In a class without constructors the builder action also writes out the empty constructor Java would have added, so `new Customer()` keeps working. A field with an initializer (`private List<String> tags = new ArrayList<>();`) keeps that value unless the builder is given one: the builder notes in a `tagsSet` field whether `tags(...)` was called. No builder either where it would take away the constructor `@Data` or `@Value` writes for the final fields; use Lombok's `@Builder` there.
 - JPA entities (`@Entity`, `@MappedSuperclass`) get no "Generate equals() and hashCode()". Comparing all fields is wrong for them: the id changes when the object is saved, reading a lazy collection loads it, and Hibernate may hand out a proxy of another class. Write these two by hand, for example comparing only the id.
 - What Lombok writes is not generated again, see [Lombok](#lombok).
 
@@ -170,11 +174,14 @@ The proxy's own code actions (see [Generating code](#generating-code)) know the 
 
 | Annotation | Not offered |
 |---|---|
-| `@Data` | getters, setters, `equals()` and `hashCode()` |
+| `@Data` | getters, setters, constructor for final fields, `equals()` and `hashCode()` |
 | `@Value` | getters, setters (all fields are final), constructor, `equals()` and `hashCode()` |
 | `@Getter`, `@Setter` on the class | getters or setters for all fields |
 | `@Getter`, `@Setter` on a field | getter or setter for that field, also with `AccessLevel.NONE` |
 | `@AllArgsConstructor` | constructor |
+| `@RequiredArgsConstructor` | constructor for final fields |
+| `@NoArgsConstructor` | constructor without parameters |
+| `@Builder`, `@SuperBuilder` | builder |
 | `@EqualsAndHashCode` | `equals()` and `hashCode()` |
 
 An annotation counts as Lombok's when it is written as `@lombok.Data` or when the file imports `lombok.Data` or `lombok.*`. "Generate constructor" is still offered with `@Data`, because `@Data` only writes a constructor for the final fields. Keep in mind that `@Data` writes none at all once the class has a constructor of its own. Other accessor names (`@Accessors(fluent = true)` or `lombok.accessors.*` in `lombok.config`) are not taken into account.
@@ -246,20 +253,31 @@ Then run `editor: restart language server`.
 
 ## Spring Boot properties files
 
-To use the server in `.properties` files too, list it for the `Properties` language:
+To use the server in `.properties` and `.yml` files too, list it for the `Properties` and `YAML` languages:
 
 ```jsonc
 "languages": {
-  "Properties": { "language_servers": ["intellij", "..."] }
+  "Properties": { "language_servers": ["intellij", "..."] },
+  "YAML": { "language_servers": ["intellij", "..."] }
 }
 ```
 
-In `application.properties`, `application-<profile>.properties` and the `bootstrap` equivalents you then get:
+The `"..."` keeps Zed's own YAML language server. In `application.properties`, `application.yml` (or `.yaml`), their `-<profile>` variants and the `bootstrap` equivalents you then get:
 
 - **Completion of keys**: type `spring.data` and pick `spring.datasource.url`. Each entry shows the type and, where there is one, the default value. The list comes from the keys the server finds in your project's dependencies, so it matches your Spring Boot version and starters.
-- **Go to definition on a key**: jumps to the configuration class that reads it.
+- **Go to definition on a key** (properties files): jumps to the configuration class that reads it.
 
-The server itself answers completion in these files with an empty list. The proxy fills the gap from the server's `intellij.spring.boot.configKeys` command. Values are not completed, and `application.yml` is not supported.
+In YAML the keys above the cursor count. Under
+
+```yaml
+spring:
+  datasource:
+    ur
+```
+
+`url` is offered, and `hikari.maximum-pool-size` is inserted as one dotted key, which Spring Boot reads like the nested form. Text from the middle of a key works too: `pool` under `datasource:` finds `hikari.maximum-pool-size`. A key at the end of a line gets its `: ` added. Inside a list (`- item`) and in multi-line values (`key: |`) nothing is offered.
+
+The server itself answers completion in these files with an empty list. The proxy fills the gap from the server's `intellij.spring.boot.configKeys` command. Values are not completed.
 
 That command is not documented by JetBrains, and the server updates itself, so key completion can stop working after a server update. If the list stays empty, look for a `[spring]` warning in the language server logs and [open an issue](https://github.com/NeikiDev/java/issues). Go to definition and the class stubs use standard LSP features and are not affected.
 
@@ -362,7 +380,7 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 - `TODO`, `FIXME` and `XXX` comments as diagnostics, like with JDTLS (see [TODO comments](#todo-comments))
 - Quick fixes and code actions
 - Snippets in code (`sout`, `fori`, `psvm`, ...) and templates for a new file (`class`, `record`, ...), see [Snippets and new files](#snippets-and-new-files)
-- Code actions that generate getters, setters, a constructor, `equals()` and `hashCode()`, see [Generating code](#generating-code)
+- Code actions that generate getters, setters, constructors, `equals()` and `hashCode()` and a builder, see [Generating code](#generating-code)
 - Javadoc after `/**`, with `@param`, `@return` and `@throws`, see [Javadoc](#javadoc)
 - Hover documentation, go to definition, find references, rename, formatting, inlay hints
 - Go to definition into the JDK and into dependencies, with sources where they exist and a signature stub where they do not
@@ -371,7 +389,9 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 - Spring Data: wrong property names in derived queries (`findByMail` → "Cannot resolve property 'mail'")
 - Spring Data: completion of query method names from the entity's fields (see [Spring Data query methods](#spring-data-query-methods))
 - JPQL: completion of entity fields inside `@Query`
-- `application.properties`: completion of Spring Boot keys and go to definition on a key (see [Spring Boot properties files](#spring-boot-properties-files))
+- `application.properties` and `application.yml`: completion of Spring Boot keys, and go to definition on a key in properties files (see [Spring Boot properties files](#spring-boot-properties-files))
+- Progress of the Maven or Gradle import in the status bar, with the build output in the language server log
+- Links in hover documentation to classes without sources open their signature stub
 - `pom.xml`: completion of dependency coordinates from the local Maven repository and of `${...}` properties (see [Maven pom.xml files](#maven-pomxml-files))
 - Lombok: completion, diagnostics and go to definition on generated members, and debugging (see [Lombok](#lombok))
 
@@ -381,7 +401,6 @@ These are limits of the JetBrains server, not of Zed or this extension:
 
 - Spring: no warning for unknown properties in `@Value("${...}")`
 - Completion of values in `application.properties` (the server knows a key's type and default, not its allowed values)
-- Completion in `application.yml`
 - Anything else in `pom.xml`: hover, go to definition, diagnostics (use the XML extension's language server for element names and validation)
 - Method bodies of classes without sources (the server only produces signature stubs, it does not run a full decompiler)
 
@@ -431,8 +450,11 @@ The proxy is too old. This happens if `lsp_proxy_path` points to an old build, o
 **The debugged app keeps running after Zed is closed ("Port 8080 already in use")**
 Older proxies left a launched program running when Zed quit during a debug session. The proxy now ends running debug sessions when Zed goes away or the language server shuts down (a program you attached to is only detached, not stopped). As a last resort it stops every process the IntelliJ server started and left behind (this can include a Gradle daemon, which starts again on the next build): first with SIGTERM, so Spring Boot shuts down cleanly, and after 5 seconds with SIGKILL. This applies on macOS and Linux; on Windows the server's process tree is ended when the proxy stops it. If an old process still holds the port, find it with `lsof -i :8080` (Windows: `netstat -ano | findstr :8080`) and stop it.
 
-**No completion in `application.properties`**
-The server is only used for `.properties` files if you list it for the `Properties` language too (see [Spring Boot properties files](#spring-boot-properties-files)). Listing it for `Java` is not enough. Add the block, then run `editor: restart language server`.
+**No completion in `application.properties` or `application.yml`**
+The server is only used for `.properties` and `.yml` files if you list it for the `Properties` and `YAML` languages too (see [Spring Boot properties files](#spring-boot-properties-files)). Listing it for `Java` is not enough. Add the block, then run `editor: restart language server`.
+
+**The status bar shows nothing while the project imports**
+The proxy turns the server's import notifications into progress ("Importing project"). Older proxies did not. The build tool's output is in the language server log, each line starting with `[import]`. A failed import also shows a message. With several folders the progress stays until the last one is done, also when one of them fails.
 
 **No completion in `pom.xml`**
 The XML extension must be installed, and the server must be listed for the `XML` language (see [Maven pom.xml files](#maven-pomxml-files)). Only artifacts that are already in your local Maven repository are offered.

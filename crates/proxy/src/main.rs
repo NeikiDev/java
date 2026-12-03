@@ -8,6 +8,7 @@ mod document_symbols;
 mod documents;
 mod file_templates;
 mod http;
+mod import_progress;
 mod incoming;
 mod java_files;
 mod java_source;
@@ -33,6 +34,7 @@ use completion_triggers::AddedTriggers;
 use completions::{process_completions, sanitize_resolved_completion};
 use decompile::{DecompileCoordinator, Priority, RewriteJob, RewriteMode, SharedWriter};
 use http::{handle_http, LspChannel};
+use import_progress::ImportProgress;
 use java_files::JavaFiles;
 use library_jobs::{Finished, Job, LibraryJobs};
 use maven_pom::MavenPom;
@@ -170,6 +172,8 @@ struct StdoutContext {
     triggers: AddedTriggers,
     /// IntelliJ mode: adds `TODO` comments to the server's diagnostics.
     todo: Option<TodoDiagnostics>,
+    /// IntelliJ mode: shows the project import as progress.
+    import: Option<ImportProgress>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -350,6 +354,8 @@ fn main() {
         library,
         triggers,
         todo,
+        import: (server_mode() == ServerMode::Intellij)
+            .then(|| ImportProgress::new(output.clone(), &owned_id_prefix)),
     };
     let waker = main_thread;
     let stdout_thread = thread::spawn(move || {
@@ -477,7 +483,7 @@ fn run_zed_input(context: StdinContext) {
                 // first so the programs they launched stop too.
                 dap_relay::end_all_sessions(DEBUG_SHUTDOWN_REQUEST_TIMEOUT);
             }
-            if answered_by_proxy(&context, &raw) {
+            if import_progress::is_create_response(&raw) || answered_by_proxy(&context, &raw) {
                 continue;
             }
             match route_intellij_input(raw) {
@@ -862,6 +868,9 @@ fn route_intellij_input(raw: Vec<u8>) -> IntellijInput {
 /// library URIs with extracted `file://` copies Zed can open, and add the
 /// proxy's trigger characters to the server's.
 fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
+    if let Some(route) = route_import_progress(context, &raw) {
+        return route;
+    }
     // Only the proxy's own requests are tracked here; their ids all carry
     // the owned prefix (`<proxy id>-proxy-`).
     let has_id = raw_has_id(&raw) && contains_subslice(&raw, OWNED_ID_MARKER.as_bytes());
@@ -922,6 +931,17 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
         Finished::Raw(raw) => OutputRoute::Raw(raw),
         Finished::Value(message) => OutputRoute::Value(message),
     }
+}
+
+/// The server's notifications about the project import, which the editor
+/// gets as progress and log lines instead.
+fn route_import_progress(context: &StdoutContext, raw: &[u8]) -> Option<OutputRoute> {
+    let progress = context.import.as_ref()?;
+    if !ImportProgress::may_concern(raw) {
+        return None;
+    }
+    let message = parse_lsp_content(raw)?;
+    progress.handle(&message).then_some(OutputRoute::Consumed)
 }
 
 /// The stub source the IntelliJ server generates for a class file
@@ -1162,6 +1182,7 @@ mod tests {
                 library: None,
                 triggers: AddedTriggers::default(),
                 todo: None,
+                import: None,
             }
         }
     }

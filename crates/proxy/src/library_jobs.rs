@@ -42,7 +42,7 @@ impl Job {
             changed |= library_sources::materialize_in(&mut self.message, root, classes);
         }
         if self.has_nav_link {
-            changed |= navigation_links::rewrite_in(&mut self.message, root);
+            changed |= navigation_links::rewrite_in(&mut self.message, root, classes);
         }
         if changed {
             Finished::Value(self.message)
