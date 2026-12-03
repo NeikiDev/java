@@ -305,6 +305,10 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 - `application.properties`: completion of Spring Boot keys and go to definition on a key (see [Spring Boot properties files](#spring-boot-properties-files))
 - `pom.xml`: completion of dependency coordinates from the local Maven repository and of `${...}` properties (see [Maven pom.xml files](#maven-pomxml-files))
 
+**Not tested yet**
+
+- Lombok: whether the server understands the generated members (completion, diagnostics, navigation, rename). The proxy's own code actions already leave out what Lombok writes, see [Lombok](#lombok) and the checklist in [`examples/lombok`](../examples/lombok/TESTING.md)
+
 **Does not work (yet)**
 
 These are limits of the JetBrains server, not of Zed or this extension:

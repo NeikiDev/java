@@ -1294,6 +1294,25 @@ public class Customer {
     }
 
     #[test]
+    fn a_field_annotation_covers_every_name_of_its_declaration() {
+        let text = "import lombok.Getter;\n\nclass Point {\n    @Getter private int x, y;\n}\n";
+        let members = vec![
+            field(text, "x", ": int", "@Getter private int x"),
+            field(text, "y", ": int", "y"),
+        ];
+        let class = json!([type_symbol(
+            text,
+            symbols::CLASS,
+            "Point",
+            "class Point",
+            members
+        )]);
+        let found = actions(text, URI, &class, &params_after(text, "x, y"));
+        assert!(!titles(&found).iter().any(|title| title.contains("getter")));
+        assert_eq!(titles(&found)[0], "Generate setter for 'y'");
+    }
+
+    #[test]
     fn spring_value_on_a_field_is_not_lombok() {
         let text = "import lombok.*;\nimport org.springframework.beans.factory.annotation.Value;\n\nclass Order {\n    private final long id;\n    @Value(\"${note}\") private String note;\n}\n";
         let members = vec![
