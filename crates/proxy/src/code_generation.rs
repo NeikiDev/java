@@ -6,7 +6,8 @@
 //! with their types, methods, constructors), so the proxy writes the members
 //! itself and offers them as code actions with a ready edit. They are added
 //! at the end of the class the cursor is in; what already exists is not
-//! generated again.
+//! generated again, and neither is what Lombok generates from an annotation
+//! (`@Data`, `@Getter`, `@AllArgsConstructor`, ...).
 
 use serde_json::{json, Value};
 
@@ -29,6 +30,8 @@ const ARRAYS: &str = "java.util.Arrays";
 /// reading a lazy collection loads it, and the provider may hand out a
 /// proxy of another class. `equals()` is not generated for them.
 const ENTITY_ANNOTATIONS: [&str; 2] = ["Entity", "MappedSuperclass"];
+/// The package of Lombok's annotations.
+const LOMBOK: &str = "lombok";
 /// The indent of a file that shows none.
 const DEFAULT_INDENT: &str = "    ";
 /// Names a parameter cannot have.
@@ -133,6 +136,21 @@ struct Field<'a> {
     is_final: bool,
     has_initializer: bool,
     under_cursor: bool,
+    /// What Lombok generates for this field alone (`@Getter` on it).
+    lombok: Lombok,
+}
+
+/// What Lombok generates from the annotations of a class or a field.
+/// Accessors are left to Lombok also where it is told not to write them
+/// (`@Getter(AccessLevel.NONE)`): the field is meant to have none.
+#[derive(Clone, Copy, Default)]
+struct Lombok {
+    getters: bool,
+    setters: bool,
+    constructor: bool,
+    equals_and_hash_code: bool,
+    /// `@Value` makes every field final.
+    final_fields: bool,
 }
 
 struct Class<'a> {
@@ -143,6 +161,8 @@ struct Class<'a> {
     type_parameters: usize,
     is_enum: bool,
     is_entity: bool,
+    /// What Lombok generates for the whole class.
+    lombok: Lombok,
     fields: Vec<Field<'a>>,
     methods: Vec<&'a str>,
     /// The parameter lists of the constructors, as the server shows them
@@ -181,13 +201,15 @@ impl<'a> Class<'a> {
                 .iter()
                 .filter(move |member| symbols::kind(member) == Some(wanted))
         };
+        let class_declaration = declaration(code.get(..name_offset)?, start);
         Some(Self {
             text,
             uri,
             name,
             type_parameters: type_parameter_count(code.get(name_offset + name.len()..)?),
             is_enum: kind == symbols::ENUM,
-            is_entity: is_entity(declaration(code.get(..name_offset)?, start)),
+            is_entity: is_entity(class_declaration),
+            lombok: Lombok::of_class(class_declaration, &code),
             fields: of_kind(symbols::FIELD)
                 .filter_map(|field| Field::read(field, text, &code, cursor))
                 .collect(),
@@ -211,13 +233,133 @@ fn declaration(before_name: &str, symbol_start: usize) -> &str {
 /// Whether one of [`ENTITY_ANNOTATIONS`] is among the annotations of a
 /// class `declaration`.
 fn is_entity(declaration: &str) -> bool {
-    let annotations = declaration
-        .split_whitespace()
-        .filter_map(|word| word.strip_prefix('@'));
-    annotations
-        .map(|annotation| annotation.split('(').next().unwrap_or(annotation))
+    annotations(declaration)
+        .iter()
         .filter_map(|name| name.rsplit('.').next())
         .any(|name| ENTITY_ANNOTATIONS.contains(&name))
+}
+
+/// The names of the annotations in a `declaration` without comments and
+/// literals, as written (`Data`, `lombok.Data`). Annotations inside the
+/// arguments of another one are not listed.
+fn annotations(declaration: &str) -> Vec<&str> {
+    let is_name = |character: char| character.is_alphanumeric() || "_$.".contains(character);
+    let mut found = Vec::new();
+    let mut rest = declaration;
+    while let Some(at) = rest.find('@') {
+        let after = &rest[at + 1..];
+        let name_end = after
+            .find(|character| !is_name(character))
+            .unwrap_or(after.len());
+        let name = after[..name_end].trim_end_matches('.');
+        rest = &after[name_end..];
+        if let Some(arguments) = rest.trim_start().strip_prefix('(') {
+            let close = closing_parenthesis(arguments).unwrap_or(arguments.len());
+            rest = arguments.get(close + 1..).unwrap_or("");
+        }
+        if !name.is_empty() && name != "interface" {
+            found.push(name);
+        }
+    }
+    found
+}
+
+/// Where the parenthesis that `text` is inside of closes.
+fn closing_parenthesis(text: &str) -> Option<usize> {
+    let mut depth = 0;
+    for (index, character) in text.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' if depth == 0 => return Some(index),
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+impl Lombok {
+    /// What the Lombok annotations of a class `declaration` make Lombok
+    /// generate. `code` is the whole file, whose imports tell whether
+    /// `@Data` is Lombok's or another one.
+    fn of_class(declaration: &str, code: &str) -> Self {
+        Self::of(declaration, code, false)
+    }
+
+    /// The same for a field, where only `@Getter` and `@Setter` count
+    /// (`@Value` on a field is Spring's).
+    fn of_field(declaration: &str, code: &str) -> Self {
+        Self::of(declaration, code, true)
+    }
+
+    fn of(declaration: &str, code: &str, is_field: bool) -> Self {
+        let mut lombok = Self::default();
+        for name in annotations(declaration) {
+            let Some(name) = lombok_annotation(name, code) else {
+                continue;
+            };
+            if is_field && !matches!(name, "Getter" | "Setter") {
+                continue;
+            }
+            match name {
+                "Data" => {
+                    lombok.getters = true;
+                    lombok.setters = true;
+                    lombok.equals_and_hash_code = true;
+                }
+                "Value" => {
+                    lombok.getters = true;
+                    lombok.constructor = true;
+                    lombok.equals_and_hash_code = true;
+                    lombok.final_fields = true;
+                }
+                "Getter" => lombok.getters = true,
+                "Setter" => lombok.setters = true,
+                "AllArgsConstructor" => lombok.constructor = true,
+                "EqualsAndHashCode" => lombok.equals_and_hash_code = true,
+                _ => {}
+            }
+        }
+        lombok
+    }
+}
+
+/// The simple name of an annotation `name` if it is one of Lombok's:
+/// written as `lombok.Data`, or as `Data` in a file that imports
+/// `lombok.Data`, or `lombok.*` and no other `Data`.
+fn lombok_annotation<'a>(name: &'a str, code: &str) -> Option<&'a str> {
+    if let Some(simple) = name
+        .strip_prefix(LOMBOK)
+        .and_then(|rest| rest.strip_prefix('.'))
+    {
+        return Some(simple);
+    }
+    if name.contains('.') {
+        return None;
+    }
+    let mut on_demand = false;
+    for import in imports(code) {
+        let (package, member) = import.rsplit_once('.').unwrap_or(("", &import));
+        if member == name {
+            // A single-type import decides, Lombok's or not.
+            return (package == LOMBOK).then_some(name);
+        }
+        on_demand |= package == LOMBOK && member == "*";
+    }
+    on_demand.then_some(name)
+}
+
+/// The names the `import` statements of `code` import (`lombok.Data`,
+/// `lombok.*`), without static imports.
+fn imports(code: &str) -> impl Iterator<Item = String> + '_ {
+    code.split(';').filter_map(|statement| {
+        let statement = statement.trim_start().strip_prefix("import")?;
+        if !statement.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let name: String = statement.split_whitespace().collect();
+        (!name.starts_with("static")).then_some(name)
+    })
 }
 
 fn innermost_type(symbols: &[Value], cursor: Position) -> Option<&Value> {
@@ -271,6 +413,7 @@ impl<'a> Field<'a> {
             is_final: has_modifier("final"),
             has_initializer: symbols::has_initializer(symbol),
             under_cursor: symbols::contains(symbol, cursor),
+            lombok: Lombok::of_field(declaration, code),
         })
     }
 
@@ -507,9 +650,24 @@ impl Class<'_> {
         self.methods.contains(&name)
     }
 
+    /// Whether a field is final, also when `@Value` makes it so.
+    fn is_final(&self, field: &Field) -> bool {
+        field.is_final || self.lombok.final_fields
+    }
+
+    /// Whether the getter of `field` is up to Lombok, from an annotation on
+    /// the field or on the class.
+    fn lombok_getter(&self, field: &Field) -> bool {
+        field.lombok.getters || self.lombok.getters
+    }
+
+    fn lombok_setter(&self, field: &Field) -> bool {
+        field.lombok.setters || self.lombok.setters
+    }
+
     fn getter(&self, field: &Field) -> Option<Member> {
         let name = field.getter_name();
-        if field.is_static || self.has_method(&name) {
+        if field.is_static || self.has_method(&name) || self.lombok_getter(field) {
             return None;
         }
         Some(vec![
@@ -522,7 +680,8 @@ impl Class<'_> {
     /// A final field has no setter.
     fn setter(&self, field: &Field) -> Option<Member> {
         let name = field.setter_name();
-        if field.is_static || field.is_final || self.has_method(&name) {
+        let is_skipped = field.is_static || self.is_final(field) || self.lombok_setter(field);
+        if is_skipped || self.has_method(&name) {
             return None;
         }
         let parameter = field.parameter();
@@ -536,8 +695,12 @@ impl Class<'_> {
 
     /// A constructor that sets every field an object can be given: static
     /// fields and final ones with an initializer are left out. Not offered
-    /// when a constructor with these parameter types exists.
+    /// when a constructor with these parameter types exists, or when Lombok
+    /// writes it (`@AllArgsConstructor`, `@Value`).
     fn constructor_action(&self) -> Option<Value> {
+        if self.lombok.constructor {
+            return None;
+        }
         let is_fixed = |field: &Field| field.is_static || (field.is_final && field.has_initializer);
         let fields: Vec<&Field> = self
             .fields
@@ -574,7 +737,8 @@ impl Class<'_> {
     }
 
     /// `equals()` and `hashCode()` over the instance fields; not offered
-    /// for enums, for JPA entities or when one of the two exists.
+    /// for enums, for JPA entities, when one of the two exists or when
+    /// Lombok writes them (`@Data`, `@Value`, `@EqualsAndHashCode`).
     fn equals_and_hash_code_action(&self) -> Option<Value> {
         let fields: Vec<&Field> = self
             .fields
@@ -582,7 +746,8 @@ impl Class<'_> {
             .filter(|field| !field.is_static)
             .collect();
         let exists = self.has_method("equals") || self.has_method("hashCode");
-        if self.is_enum || self.is_entity || exists || fields.is_empty() {
+        let is_written = exists || self.lombok.equals_and_hash_code;
+        if self.is_enum || self.is_entity || is_written || fields.is_empty() {
             return None;
         }
         let members = [self.equals(&fields), hash_code(&fields)];
@@ -1012,6 +1177,148 @@ public class Customer {
         assert!(offered(&other, "@EntityListeners").contains(&equals));
     }
 
+    /// The titles offered in a class `Order` with the fields `id` (final)
+    /// and `note`, written in `text`, with the cursor after `marker`. The
+    /// class's range starts at its first annotation, like the server's.
+    fn order_titles(text: &str, marker: &str) -> Vec<String> {
+        let members = vec![
+            field(text, "id", ": long", "private final long id"),
+            field(text, "note", ": String", "private String note"),
+        ];
+        let start = if text.contains('@') {
+            "@"
+        } else {
+            "public class"
+        };
+        let class = type_symbol(text, symbols::CLASS, "Order", start, members);
+        let found = actions(text, URI, &json!([class]), &params_after(text, marker));
+        titles(&found).into_iter().map(str::to_string).collect()
+    }
+
+    /// An `Order` with `annotations` on the class, in a file with `imports`.
+    fn lombok_order(imports: &str, annotations: &str) -> String {
+        format!(
+            "package shop;\n\n{imports}\n{annotations}\npublic class Order {{\n    private final long id;\n    private String note;\n}}\n"
+        )
+    }
+
+    #[test]
+    fn what_lombok_generates_is_not_offered() {
+        let all = [
+            "Generate getters and setters",
+            "Generate getters",
+            "Generate setters",
+            "Generate constructor",
+            "Generate equals() and hashCode()",
+        ];
+        let offered = |imports: &str, annotations: &str| {
+            order_titles(&lombok_order(imports, annotations), "String no")
+                .into_iter()
+                .filter(|title| all.contains(&title.as_str()))
+                .collect::<Vec<_>>()
+        };
+        let lombok = "import lombok.*;";
+        assert_eq!(offered("", "@Deprecated"), all);
+        assert_eq!(offered(lombok, "@Data"), ["Generate constructor"]);
+        assert!(offered(lombok, "@Value").is_empty());
+        assert!(offered(
+            lombok,
+            "@Getter\n@Setter\n@EqualsAndHashCode\n@AllArgsConstructor"
+        )
+        .is_empty());
+        assert_eq!(
+            offered(lombok, "@Getter @NoArgsConstructor"),
+            [
+                "Generate setters",
+                "Generate constructor",
+                "Generate equals() and hashCode()"
+            ]
+        );
+        assert_eq!(
+            offered("import lombok.Setter;", "@Setter"),
+            [
+                "Generate getters",
+                "Generate constructor",
+                "Generate equals() and hashCode()"
+            ]
+        );
+        // Written out, the annotation needs no import.
+        assert_eq!(offered("", "@lombok.Data"), ["Generate constructor"]);
+        // An annotation of the same name from elsewhere is not Lombok's.
+        assert_eq!(offered("import my.Data;", "@Data"), all);
+        assert_eq!(offered("import my.Data;\nimport lombok.*;", "@Data"), all);
+        assert_eq!(offered("", "@Data"), all);
+        assert_eq!(
+            offered("import static lombok.AccessLevel.NONE;", "@Data"),
+            all
+        );
+    }
+
+    #[test]
+    fn lombok_annotations_on_a_field_count_for_that_field() {
+        let text = "import lombok.Getter;\n\nclass Order {\n    @Getter private final long id;\n    private String note;\n}\n";
+        let members = vec![
+            field(text, "id", ": long", "@Getter private final long id"),
+            field(text, "note", ": String", "private String note"),
+        ];
+        let class = json!([type_symbol(
+            text,
+            symbols::CLASS,
+            "Order",
+            "class Order",
+            members
+        )]);
+        // `id` has its getter from Lombok and, being final, no setter.
+        let on_id = actions(text, URI, &class, &params_after(text, "long i"));
+        assert!(!titles(&on_id).iter().any(|title| title.contains("'id'")));
+        let result = applied(text, &on_id, "Generate getters");
+        assert!(
+            result.contains("getNote") && !result.contains("getId"),
+            "{result}"
+        );
+
+        // `AccessLevel.NONE` means no accessor at all, so none is offered.
+        let text = "import lombok.*;\n\n@Data\nclass Order {\n    private final long id;\n    @Getter(AccessLevel.NONE) @Setter(value = AccessLevel.NONE) private String note;\n}\n";
+        let members = vec![
+            field(text, "id", ": long", "private final long id"),
+            field(
+                text,
+                "note",
+                ": String",
+                "@Getter(AccessLevel.NONE) @Setter(value = AccessLevel.NONE) private String note",
+            ),
+        ];
+        let class = json!([type_symbol(text, symbols::CLASS, "Order", "@Data", members)]);
+        let found = actions(text, URI, &class, &params_after(text, "String no"));
+        assert_eq!(titles(&found), ["Generate constructor"]);
+    }
+
+    #[test]
+    fn spring_value_on_a_field_is_not_lombok() {
+        let text = "import lombok.*;\nimport org.springframework.beans.factory.annotation.Value;\n\nclass Order {\n    private final long id;\n    @Value(\"${note}\") private String note;\n}\n";
+        let members = vec![
+            field(text, "id", ": long", "private final long id"),
+            field(
+                text,
+                "note",
+                ": String",
+                "@Value(\"${note}\") private String note",
+            ),
+        ];
+        let class = type_symbol(text, symbols::CLASS, "Order", "class Order", members);
+        let found = actions(text, URI, &json!([class]), &params_after(text, "String no"));
+        assert_eq!(titles(&found)[0], "Generate getter and setter for 'note'");
+    }
+
+    #[test]
+    fn annotations_are_read_without_their_arguments() {
+        assert_eq!(
+            annotations("@Data @Table(name = (x), i = {@Index(a)}) @lombok.Value () public"),
+            ["Data", "Table", "lombok.Value"]
+        );
+        assert!(annotations("public @interface Marker").is_empty());
+    }
+
     #[test]
     fn only_requested_kinds_are_offered() {
         let symbols = customer_symbols();
@@ -1146,6 +1453,7 @@ public class Customer {
             is_final: false,
             has_initializer: false,
             under_cursor: false,
+            lombok: Lombok::default(),
         };
         let names = |field: Field| (field.getter_name(), field.setter_name(), field.parameter());
         let expect = |field: Field, getter: &str, setter: &str, parameter: &str| {

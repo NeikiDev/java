@@ -10,6 +10,7 @@ This page explains everything about the IntelliJ mode in detail. For a quick set
 - [Library sources](#library-sources)
 - [Snippets and new files](#snippets-and-new-files)
 - [Generating code](#generating-code)
+- [Lombok](#lombok)
 - [Spring Boot properties files](#spring-boot-properties-files)
 - [Spring Data query methods](#spring-data-query-methods)
 - [Maven pom.xml files](#maven-pomxml-files)
@@ -153,8 +154,28 @@ The new members are added at the end of the class the cursor is in, indented lik
 - `equals()` compares primitives with `==`, `float` and `double` with `compare`, arrays with `Arrays.equals`, everything else with `Objects.equals`. Missing imports are added.
 - Enums get getters and a constructor, interfaces and records get nothing.
 - JPA entities (`@Entity`, `@MappedSuperclass`) get no "Generate equals() and hashCode()". Comparing all fields is wrong for them: the id changes when the object is saved, reading a lazy collection loads it, and Hibernate may hand out a proxy of another class. Write these two by hand, for example comparing only the id.
+- What Lombok writes is not generated again, see [Lombok](#lombok).
 
 The server offers only "Generate toString()". For the rest the proxy asks the server for the class's fields, methods and constructors and writes the members itself. They always cover all fields; there is no dialog to pick some of them. When the editor asks for one kind of action only (for example `source.organizeImports` on save), the generated ones are not added.
+
+## Lombok
+
+Lombok is understood by the IntelliJ server, not by this extension: IntelliJ IDEA reads Lombok's annotations with its bundled Lombok plugin, so there is no `-javaagent` and no `lombok_support` setting as with JDTLS. How complete this is in the server has not been tested from Zed yet. Your project needs Lombok as a normal dependency (`provided` scope in Maven, `compileOnly` and `annotationProcessor` in Gradle). Since JDK 23, `javac` runs only the annotation processors that are listed, so also add Lombok to `annotationProcessorPaths` of the `maven-compiler-plugin`, as in [`examples/lombok`](../examples/lombok/pom.xml).
+
+The proxy's own code actions (see [Generating code](#generating-code)) know the common Lombok annotations and do not offer what Lombok already writes:
+
+| Annotation | Not offered |
+|---|---|
+| `@Data` | getters, setters, `equals()` and `hashCode()` |
+| `@Value` | getters, setters (all fields are final), constructor, `equals()` and `hashCode()` |
+| `@Getter`, `@Setter` on the class | getters or setters for all fields |
+| `@Getter`, `@Setter` on a field | getter or setter for that field, also with `AccessLevel.NONE` |
+| `@AllArgsConstructor` | constructor |
+| `@EqualsAndHashCode` | `equals()` and `hashCode()` |
+
+An annotation counts as Lombok's when it is written as `@lombok.Data` or when the file imports `lombok.Data` or `lombok.*`. "Generate constructor" is still offered with `@Data`, because `@Data` only writes a constructor for the final fields. Keep in mind that `@Data` writes none at all once the class has a constructor of its own. Other accessor names (`@Accessors(fluent = true)` or `lombok.accessors.*` in `lombok.config`) are not taken into account.
+
+Completion, diagnostics, navigation and rename on generated members depend on the server. The checklist in [`examples/lombok/TESTING.md`](../examples/lombok/TESTING.md) covers them; please report what does not work.
 
 ## Spring Boot properties files
 

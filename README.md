@@ -237,12 +237,13 @@ The server itself is turned on per language, not here: see [step 4](#4-turn-inte
 
 ## Try it
 
-The [`examples/`](examples) folder has two small projects with a checklist each:
+The [`examples/`](examples) folder has three small projects with a checklist each:
 
 - [`examples/basic`](examples/basic): plain Java with Maven, Gson and JUnit
 - [`examples/spring-boot`](examples/spring-boot): Spring Boot 4.2 with JPA, H2 and a REST controller
+- [`examples/lombok`](examples/lombok): Lombok's `@Data`, `@Value`, `@Builder`, `@Slf4j` and more, see [Lombok](docs/intellij.md#lombok)
 
-Both already switch to IntelliJ in their `.zed/settings.json`. Open one in Zed and follow its `TESTING.md`.
+All of them already switch to IntelliJ in their `.zed/settings.json`. Open one in Zed and follow its `TESTING.md`.
 
 ## Roadmap
 
