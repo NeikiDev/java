@@ -1,0 +1,9 @@
+[
+  {
+    "label": "Debug Lombok App (IntelliJ)",
+    "adapter": "intellij_jvm",
+    "request": "launch",
+    "mainClass": "dev.example.lombok.App",
+    "cwd": "$ZED_WORKTREE_ROOT"
+  }
+]

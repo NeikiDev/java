@@ -25,6 +25,7 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | ✅ | IntelliJ inspections, quick fixes, rename, find references, formatting |
 | ✅ | Go to definition into the JDK and your dependencies (classes without sources open as a signature stub) |
 | ✅ | Debugging `main` methods and single tests (also Spring Boot apps) |
+| ✅ | Lombok: completion, diagnostics and navigation for generated members, without extra setup |
 | ✅ | Spring: "Could not autowire" warnings, wrong Spring Data query methods |
 | ✅ | JPQL completion inside `@Query` |
 | ✅ | Spring Data method name completion (`findByEmailAnd…`) |
@@ -237,12 +238,13 @@ The server itself is turned on per language, not here: see [step 4](#4-turn-inte
 
 ## Try it
 
-The [`examples/`](examples) folder has two small projects with a checklist each:
+The [`examples/`](examples) folder has three small projects with a checklist each:
 
 - [`examples/basic`](examples/basic): plain Java with Maven, Gson and JUnit
 - [`examples/spring-boot`](examples/spring-boot): Spring Boot 4.2 with JPA, H2 and a REST controller
+- [`examples/lombok`](examples/lombok): Lombok's `@Data`, `@Value`, `@Builder`, `@Slf4j` and more, see [Lombok](docs/intellij.md#lombok)
 
-Both already switch to IntelliJ in their `.zed/settings.json`. Open one in Zed and follow its `TESTING.md`.
+All of them already switch to IntelliJ in their `.zed/settings.json`. Open one in Zed and follow its `TESTING.md`.
 
 ## Roadmap
 
@@ -303,7 +305,7 @@ This fork is based on [zed-extensions/java](https://github.com/zed-extensions/ja
 
 - The opt-in `intellij` language server: download, license and privacy settings, configuration
 - IntelliJ debug adapters (`intellij_jvm`, `intellij_gradle`, `intellij_bazel`) and gutter debugging of mains and tests
-- Proxy support for IntelliJ: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion, templates for new Java files, code actions that generate getters, setters, constructors, `equals()` and `hashCode()`
+- Proxy support for IntelliJ: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion, templates for new Java files, code actions that generate getters, setters, constructors, `equals()` and `hashCode()` (leaving out what Lombok writes)
 - Completion labels that show the package (`List (java.util)`), with rarely wanted types (`java.awt`, JDK internals) sorted last
 - Native binaries downloaded from this repository's releases
 
