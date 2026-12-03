@@ -15,6 +15,7 @@ This page explains everything about the IntelliJ mode in detail. For a quick set
 - [Maven pom.xml files](#maven-pomxml-files)
 - [Debugging and tests](#debugging-and-tests)
 - [What works and what does not](#what-works-and-what-does-not)
+- [Resource use](#resource-use)
 - [Troubleshooting](#troubleshooting)
 - [Files on disk](#files-on-disk)
 
@@ -295,6 +296,28 @@ These are limits of the JetBrains server, not of Zed or this extension:
 
 If you miss one of these, ask JetBrains for it, since they want feedback on the extension.
 
+## Resource use
+
+Almost all memory and CPU goes to the server itself, a Java program. The proxy between Zed and the server is small: a few MB of memory and no CPU while you do not type.
+
+**The server**
+
+- On the **first start** it indexes the JDK and all dependencies of the project. That keeps a few CPU cores busy for some minutes. Zed shows the progress in the status bar. Later starts reuse the indexes (see [Files on disk](#files-on-disk)) and are much faster.
+- It may use up to **2 GB of memory** by default. Change the limit with `jvm_args`, for example `"jvm_args": ["-Xmx1g"]` for a small project or `["-Xmx4g"]` for a large one. With too little memory the server gets slow and can stop with an `OutOfMemoryError` in its log.
+- **Every project folder runs its own server.** Two Zed windows with two projects start two servers. Close projects you do not need.
+
+**The proxy**
+
+The proxy is built to add as little as possible on top of the server:
+
+- Messages pass through as they are. The proxy reads a message only when one of its features needs it, and then only once.
+- Zed asks for code actions every time the cursor stops, to decide whether to show the light bulb. The proxy's own actions need the class's fields and methods from the server. It remembers them until the file changes, so moving the cursor around costs the server no extra work.
+- Completion checks for the proxy's own suggestions (new-file templates, Spring Data method names) look at the text around the cursor first and stop early where they have nothing to offer.
+- In `pom.xml`, what the proxy found in the local Maven repository is kept for 30 seconds, so typing a group id does not read the repository again on every key.
+- Archives with library sources are opened once and kept open (up to 16). Extracted files are reused as long as the archive does not change.
+- Answers from the server that need no change (most completion lists, diagnostics) are sent on right away. They never wait behind the extraction of a library source.
+- While nothing happens, the proxy sleeps. It wakes up about twice a second to check the server process. The debug relay checks for a reconnect at most four times a second while a debug session runs.
+
 ## Troubleshooting
 
 First look at the logs: run `dev: open language server logs` in Zed and choose `intellij`. The first lines also show the path of the server's own log file.
@@ -325,6 +348,9 @@ The XML extension must be installed, and the server must be listed for the `XML`
 
 **The first start takes long**
 The first start downloads about 390 MB and indexes the JDK and your dependencies. Later starts are much faster.
+
+**High CPU or memory use**
+Right after opening a project the server indexes, which uses a lot of CPU for some minutes (see [Resource use](#resource-use)). If memory is the problem, lower the limit with `jvm_args`, for example `"jvm_args": ["-Xmx1g"]`, and restart the language server. Look for old server processes too (`ps aux | grep intellij-server`): each one keeps its memory until it ends.
 
 ## Files on disk
 

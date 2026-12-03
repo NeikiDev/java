@@ -16,12 +16,12 @@ use std::{
     time::Duration,
 };
 
-use proxy_common::{contains_subslice, parse_lsp_content};
 use serde_json::{json, Value};
 
 use crate::{
     documents::{document_uri, is_lifecycle_notification, offset_at, track, Documents, TypedRange},
     http::LspChannel,
+    incoming::Incoming,
     lsp_warn,
     output::Output,
 };
@@ -52,22 +52,22 @@ impl<W: Write + Send + 'static> SpringProperties<W> {
 
     /// Look at an editor message; returns whether the proxy answers it
     /// itself, so the server must not see it.
-    pub fn handle(&self, raw: &[u8]) -> bool {
-        if !contains_subslice(raw, b".properties") {
+    pub fn handle(&self, incoming: &Incoming) -> bool {
+        if !incoming.mentions(b".properties") {
             return false;
         }
-        let Some(message) = parse_lsp_content(raw) else {
+        let Some(message) = incoming.message() else {
             return false;
         };
-        let Some(uri) = document_uri(&message).filter(|uri| is_spring_config(uri)) else {
+        let Some(uri) = document_uri(message).filter(|uri| is_spring_config(uri)) else {
             return false;
         };
         let method = message.get("method").and_then(Value::as_str);
         if is_lifecycle_notification(method) {
-            track(&mut self.documents.lock().unwrap(), uri, &message);
+            track(&mut self.documents.lock().unwrap(), uri, message);
             return false;
         }
-        method == Some("textDocument/completion") && self.complete(uri, &message)
+        method == Some("textDocument/completion") && self.complete(uri, message)
     }
 
     fn complete(&self, uri: &str, message: &Value) -> bool {

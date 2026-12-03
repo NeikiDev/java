@@ -16,7 +16,7 @@ use crate::{
     documents::{offset_at, TypedRange},
     http::LspChannel,
     java_files::{own_item, SNIPPET},
-    java_source::{code_only, hidden_regions, is_hidden_at, trailing_identifier},
+    java_source::{code_only, has_code, hidden_regions, is_hidden_at, trailing_identifier},
     lsp_warn,
 };
 
@@ -115,6 +115,13 @@ pub struct NewFile {
 /// `package` statement and imports.
 pub fn new_file_at(text: &str, position: &Value) -> Option<NewFile> {
     let cursor = offset_at(text, position)?;
+    // Runs for every completion in a Java file, on the thread that passes
+    // all editor messages on. A template is only offered where nothing but
+    // comments follows, which this checks without reading the whole file:
+    // in a file that already has a type, it stops at the next token.
+    if has_code(text.get(cursor..)?) {
+        return None;
+    }
     let hidden = hidden_regions(text);
     if is_hidden_at(&hidden, cursor) {
         return None;

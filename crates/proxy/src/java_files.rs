@@ -9,14 +9,22 @@
 //!
 //! These requests carry a position but not the text around it, so the text
 //! of open Java files is mirrored here.
+//!
+//! Zed asks for code actions whenever the cursor rests, to decide whether to
+//! show the light bulb. The generated actions need the file's symbols from
+//! the server, so those are cached per file revision: moving the cursor
+//! through an unchanged file costs the server one `documentSymbol` request,
+//! not one per cursor move.
 
-use std::{io::Write, thread, time::Duration};
-
-use proxy_common::{
-    contains_subslice,
-    contract::{DECOMPILED_DIR, LIBRARY_SOURCES_DIR},
-    parse_lsp_content,
+use std::{
+    collections::HashMap,
+    io::Write,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
 };
+
+use proxy_common::contract::{DECOMPILED_DIR, LIBRARY_SOURCES_DIR};
 use serde_json::{json, Map, Value};
 
 use crate::{
@@ -25,6 +33,7 @@ use crate::{
     documents::{document_uri, is_lifecycle_notification, track, Documents},
     file_templates::{new_file_at, NewFile},
     http::LspChannel,
+    incoming::Incoming,
     output::Output,
     spring_data::{method_name_at, MethodName},
 };
@@ -44,6 +53,81 @@ pub struct JavaFiles<W> {
     channel: LspChannel<W>,
     output: Output,
     documents: Documents,
+    symbols: SymbolCache,
+}
+
+/// The server's `documentSymbol` result of each open Java file, kept until
+/// the file changes.
+#[derive(Clone, Default)]
+struct SymbolCache {
+    state: Arc<Mutex<SymbolState>>,
+}
+
+#[derive(Default)]
+struct SymbolState {
+    /// Bumped by every lifecycle notification of a file.
+    revisions: HashMap<String, u64>,
+    next_revision: u64,
+    /// Symbols and the revision they were fetched at.
+    cached: HashMap<String, (u64, Arc<Value>)>,
+}
+
+impl SymbolCache {
+    /// The file changed (or was opened or closed): its symbols are stale.
+    fn changed(&self, uri: &str, closed: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.cached.remove(uri);
+        if closed {
+            state.revisions.remove(uri);
+        } else {
+            state.next_revision += 1;
+            let revision = state.next_revision;
+            state.revisions.insert(uri.to_string(), revision);
+        }
+    }
+
+    fn revision(&self, uri: &str) -> u64 {
+        let state = self.state.lock().unwrap();
+        state.revisions.get(uri).copied().unwrap_or_default()
+    }
+
+    fn get(&self, uri: &str, revision: u64) -> Option<Arc<Value>> {
+        let state = self.state.lock().unwrap();
+        let (cached_at, symbols) = state.cached.get(uri)?;
+        (*cached_at == revision).then(|| Arc::clone(symbols))
+    }
+
+    /// Keep `symbols`, fetched at `revision`, unless the file changed (or
+    /// closed) while they were on their way.
+    fn store(&self, uri: &str, revision: u64, symbols: Arc<Value>) {
+        let mut state = self.state.lock().unwrap();
+        if state.revisions.get(uri) == Some(&revision) {
+            state.cached.insert(uri.to_string(), (revision, symbols));
+        }
+    }
+
+    /// The symbols of `uri` at `revision`, from the cache or the server.
+    fn fetch<W: Write>(&self, channel: &LspChannel<W>, uri: &str, revision: u64) -> Arc<Value> {
+        if let Some(symbols) = self.get(uri, revision) {
+            return symbols;
+        }
+        let mut response = channel.send_request(
+            "textDocument/documentSymbol".into(),
+            json!({ "textDocument": { "uri": uri } }),
+            LOOKUP_TIMEOUT,
+        );
+        let symbols = Arc::new(response["result"].take());
+        // Errors, timeouts and empty answers (a server still importing the
+        // project may have none yet) are not remembered: the next request
+        // asks again.
+        if symbols
+            .as_array()
+            .is_some_and(|symbols| !symbols.is_empty())
+        {
+            self.store(uri, revision, Arc::clone(&symbols));
+        }
+        symbols
+    }
 }
 
 /// The proxy's completion at a position.
@@ -73,39 +157,42 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
             channel,
             output,
             documents: Documents::default(),
+            symbols: SymbolCache::default(),
         }
     }
 
     /// Look at an editor message; returns whether the proxy answers it
     /// itself, so the server must not see it.
-    pub fn handle(&self, raw: &[u8]) -> bool {
-        if contains_subslice(raw, ITEM_MARKER.as_bytes()) && self.resolve_own_item(raw) {
+    pub fn handle(&self, incoming: &Incoming) -> bool {
+        if incoming.mentions(ITEM_MARKER.as_bytes()) && self.resolve_own_item(incoming) {
             return true;
         }
-        if !may_concern_java_text(raw) {
+        if !may_concern_java_text(incoming) {
             return false;
         }
-        let Some(message) = parse_lsp_content(raw) else {
+        let Some(message) = incoming.message() else {
             return false;
         };
-        let Some(uri) = document_uri(&message).filter(|uri| uri.ends_with(".java")) else {
+        let Some(uri) = document_uri(message).filter(|uri| uri.ends_with(".java")) else {
             return false;
         };
         let method = message.get("method").and_then(Value::as_str);
         if is_lifecycle_notification(method) {
-            track(&mut self.documents.lock().unwrap(), uri, &message);
+            track(&mut self.documents.lock().unwrap(), uri, message);
+            let closed = method == Some("textDocument/didClose");
+            self.symbols.changed(uri, closed);
             return false;
         }
         match method {
-            Some("textDocument/completion") => self.complete(uri, &message),
-            Some("textDocument/codeAction") => self.code_actions(uri, &message),
+            Some("textDocument/completion") => self.complete(uri, message),
+            Some("textDocument/codeAction") => self.code_actions(uri, message),
             _ => false,
         }
     }
 
     /// Resolving one of the proxy's items adds nothing: answer with the item.
-    fn resolve_own_item(&self, raw: &[u8]) -> bool {
-        let Some(message) = parse_lsp_content(raw) else {
+    fn resolve_own_item(&self, incoming: &Incoming) -> bool {
+        let Some(message) = incoming.message() else {
             return false;
         };
         let is_own = message["method"] == "completionItem/resolve"
@@ -163,12 +250,18 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
         let Some(text) = self.documents.lock().unwrap().get(uri).cloned() else {
             return false;
         };
+        // Changes are applied on this (the editor's) thread too, so the
+        // revision belongs to exactly this text.
+        let revision = self.symbols.revision(uri);
         let (channel, uri, params) = (self.channel.clone(), uri.to_string(), params.clone());
+        let symbols = self.symbols.clone();
         self.output
             .respond_from_worker("java-code-actions", id.clone(), move || {
                 let (generated, mut response) = thread::scope(|scope| {
-                    let generated =
-                        scope.spawn(|| generated_actions(&channel, &uri, &text, &params));
+                    let generated = scope.spawn(|| {
+                        let symbols = symbols.fetch(&channel, &uri, revision);
+                        code_generation::actions(&text, &uri, &symbols, &params)
+                    });
                     let response = channel.send_request(
                         "textDocument/codeAction".into(),
                         params.clone(),
@@ -179,22 +272,6 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
                 with_actions(response["result"].take(), generated)
             })
     }
-}
-
-/// The proxy's code actions for a request with `params` in the file `uri`
-/// with the text `text`. The members of its classes come from the server.
-fn generated_actions<W: Write>(
-    channel: &LspChannel<W>,
-    uri: &str,
-    text: &str,
-    params: &Value,
-) -> Vec<Value> {
-    let symbols = channel.send_request(
-        "textDocument/documentSymbol".into(),
-        json!({ "textDocument": { "uri": uri } }),
-        LOOKUP_TIMEOUT,
-    );
-    code_generation::actions(text, uri, &symbols["result"], params)
 }
 
 /// The server's code actions (a list, or nothing) followed by `actions`.
@@ -211,8 +288,8 @@ fn with_actions(server_result: Value, actions: Vec<Value>) -> Value {
 /// ask for completion or code actions in one. Checked before parsing,
 /// since most messages do neither. Library sources and decompiled classes
 /// are not the project's files: the server knows them under other names.
-fn may_concern_java_text(raw: &[u8]) -> bool {
-    let mentions = |text: &str| contains_subslice(raw, text.as_bytes());
+fn may_concern_java_text(incoming: &Incoming) -> bool {
+    let mentions = |text: &str| incoming.mentions(text.as_bytes());
     let is_handled = mentions("\"textDocument/did")
         || mentions("\"textDocument/completion\"")
         || mentions("\"textDocument/codeAction\"");
@@ -259,7 +336,7 @@ mod tests {
         pending::PendingResponses,
         tcp::connected_streams,
     };
-    use proxy_common::{encode_lsp, LspReader};
+    use proxy_common::{encode_lsp, parse_lsp_content, LspReader};
     use std::{
         net::TcpStream,
         sync::{atomic::AtomicU64, Arc, Mutex},
@@ -304,7 +381,8 @@ mod tests {
 
         /// Whether the proxy answers the editor's `message` itself.
         fn editor_sends(&self, message: Value) -> bool {
-            self.completions.handle(encode_lsp(&message).as_bytes())
+            self.completions
+                .handle(&Incoming::new(encode_lsp(&message).as_bytes()))
         }
 
         fn open(&self, uri: &str, text: &str) -> bool {
@@ -334,7 +412,7 @@ mod tests {
             let request = parse_lsp_content(&frame).unwrap();
             let result = answer(&request);
             let response = json!({ "jsonrpc": "2.0", "id": request["id"], "result": result });
-            assert!(self.pending.route(&response));
+            assert!(self.pending.route(response).is_none());
             request["method"].as_str().unwrap().to_string()
         }
 
@@ -485,6 +563,94 @@ mod tests {
             .contains("public int getX() {"));
     }
 
+    fn class_a_symbols() -> Value {
+        json!([{
+            "name": "A",
+            "kind": 5,
+            "range": { "start": position(0, 0), "end": position(2, 1) },
+            "selectionRange": { "start": position(0, 6), "end": position(0, 7) },
+            "children": [{
+                "name": "x",
+                "kind": 8,
+                "detail": ": int",
+                "range": { "start": position(1, 4), "end": position(1, 9) },
+                "selectionRange": { "start": position(1, 8), "end": position(1, 9) }
+            }]
+        }])
+    }
+
+    /// Answer the requests one code action request causes; returns their
+    /// methods, sorted.
+    fn answer_code_action(session: &mut Session, requests: usize) -> Vec<String> {
+        let mut methods: Vec<String> = (0..requests)
+            .map(|_| {
+                session.server_answers(|request| match request["method"].as_str() {
+                    Some("textDocument/documentSymbol") => class_a_symbols(),
+                    Some("textDocument/codeAction") => json!([]),
+                    other => panic!("unexpected request {other:?}"),
+                })
+            })
+            .collect();
+        methods.sort();
+        let response = session.editor_receives();
+        assert_eq!(
+            response["result"][0]["title"],
+            json!("Generate getter and setter for 'x'")
+        );
+        methods
+    }
+
+    #[test]
+    fn symbols_are_fetched_once_per_revision_of_a_file() {
+        let uri = "file:///p/A.java";
+        let mut session = Session::start();
+        session.open(uri, "class A {\n    int x;\n}\n");
+        assert!(session.editor_sends(code_action_request(uri, None)));
+        assert_eq!(
+            answer_code_action(&mut session, 2),
+            ["textDocument/codeAction", "textDocument/documentSymbol"]
+        );
+        // The cursor moved, the file did not change: only the server's own
+        // code actions are asked for.
+        assert!(session.editor_sends(code_action_request(uri, None)));
+        assert_eq!(
+            answer_code_action(&mut session, 1),
+            ["textDocument/codeAction"]
+        );
+        // A change makes the symbols stale.
+        session.editor_sends(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": uri },
+                "contentChanges": [{ "text": "class A {\n    int x;\n}\n" }]
+            }
+        }));
+        assert!(session.editor_sends(code_action_request(uri, None)));
+        assert_eq!(
+            answer_code_action(&mut session, 2),
+            ["textDocument/codeAction", "textDocument/documentSymbol"]
+        );
+    }
+
+    #[test]
+    fn symbols_of_a_changed_or_closed_file_are_not_kept() {
+        let cache = SymbolCache::default();
+        let uri = "file:///p/A.java";
+        cache.changed(uri, false);
+        let revision = cache.revision(uri);
+        cache.store(uri, revision, Arc::new(json!([])));
+        assert!(cache.get(uri, revision).is_some());
+        // Symbols that arrive after a change belong to the old text.
+        cache.changed(uri, false);
+        cache.store(uri, revision, Arc::new(json!([])));
+        assert!(cache.get(uri, cache.revision(uri)).is_none());
+        cache.changed(uri, true);
+        cache.store(uri, cache.revision(uri), Arc::new(json!([])));
+        assert!(cache.state.lock().unwrap().cached.is_empty());
+        assert!(cache.state.lock().unwrap().revisions.is_empty());
+    }
+
     #[test]
     fn code_actions_the_proxy_has_no_part_in_go_to_the_server() {
         let uri = "file:///p/A.java";
@@ -584,15 +750,16 @@ mod tests {
         let hover = br#"{"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///R.java"}}}"#;
         let xml = br#"{"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///pom.xml"}}}"#;
         let action = br#"{"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///R.java"}}}"#;
-        assert!(may_concern_java_text(completion));
-        assert!(may_concern_java_text(action));
-        assert!(!may_concern_java_text(hover));
-        assert!(!may_concern_java_text(xml));
+        let concerns = |raw: &[u8]| may_concern_java_text(&Incoming::new(raw));
+        assert!(concerns(completion));
+        assert!(concerns(action));
+        assert!(!concerns(hover));
+        assert!(!concerns(xml));
         // Files extracted from libraries belong to the server under
         // another name.
         let library = format!(
             r#"{{"method":"textDocument/completion","params":{{"textDocument":{{"uri":"file:///tmp/{LIBRARY_SOURCES_DIR}/x/R.java"}}}}}}"#
         );
-        assert!(!may_concern_java_text(library.as_bytes()));
+        assert!(!concerns(library.as_bytes()));
     }
 }

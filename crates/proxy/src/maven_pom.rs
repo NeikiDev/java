@@ -13,16 +13,18 @@
 //! Element names and validation are left to an XML language server.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     env, fs,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
-use proxy_common::{contains_subslice, parse_lsp_content};
 use serde_json::{json, Value};
 
 use crate::{
     documents::{document_uri, is_lifecycle_notification, offset_at, track, Documents, TypedRange},
+    incoming::Incoming,
     output::Output,
 };
 
@@ -31,6 +33,14 @@ const POM_FILE: &str = "pom.xml";
 const MAX_ITEMS: usize = 200;
 /// The most repository directories read while looking for group ids.
 const MAX_VISITED_DIRECTORIES: usize = 5000;
+/// How long a look into the local repository is remembered. Completion asks
+/// again on every keystroke, and finding the groups below a prefix reads up
+/// to [`MAX_VISITED_DIRECTORIES`] directories; within this time the next
+/// keystroke reads none. Artifacts Maven downloads meanwhile show up after it.
+const LISTING_TTL: Duration = Duration::from_secs(30);
+/// The most remembered directory listings and POM checks (each a path and
+/// a few names, so a few MB at most).
+const MAX_REMEMBERED: usize = 20_000;
 /// The group Maven assumes for a plugin without a `groupId`.
 const DEFAULT_PLUGIN_GROUP: &str = "org.apache.maven.plugins";
 const BUILT_IN_PROPERTIES: &[&str] = &[
@@ -60,22 +70,22 @@ impl MavenPom {
 
     /// Look at an editor message; returns whether the proxy answers it
     /// itself, so the server must not see it.
-    pub fn handle(&self, raw: &[u8]) -> bool {
-        if !contains_subslice(raw, POM_FILE.as_bytes()) {
+    pub fn handle(&self, incoming: &Incoming) -> bool {
+        if !incoming.mentions(POM_FILE.as_bytes()) {
             return false;
         }
-        let Some(message) = parse_lsp_content(raw) else {
+        let Some(message) = incoming.message() else {
             return false;
         };
-        let Some(uri) = document_uri(&message).filter(|uri| is_pom(uri)) else {
+        let Some(uri) = document_uri(message).filter(|uri| is_pom(uri)) else {
             return false;
         };
         let method = message.get("method").and_then(Value::as_str);
         if is_lifecycle_notification(method) {
-            track(&mut self.documents.lock().unwrap(), uri, &message);
+            track(&mut self.documents.lock().unwrap(), uri, message);
             return false;
         }
-        method == Some("textDocument/completion") && self.complete(uri, &message)
+        method == Some("textDocument/completion") && self.complete(uri, message)
     }
 
     fn complete(&self, uri: &str, message: &Value) -> bool {
@@ -498,8 +508,48 @@ fn artifact_directory(repository: &Path, group: &str, artifact: &str) -> Option<
     is_path_segment(artifact).then_some(group_directory(repository, group)?.join(artifact))
 }
 
+/// Answers about the file system, each remembered for [`LISTING_TTL`].
+struct Remembered<T> {
+    entries: OnceLock<Mutex<HashMap<PathBuf, (Instant, T)>>>,
+}
+
+impl<T: Clone> Remembered<T> {
+    const fn new() -> Self {
+        Self {
+            entries: OnceLock::new(),
+        }
+    }
+
+    fn get_or(&self, path: &Path, compute: impl FnOnce(&Path) -> T) -> T {
+        let entries = self.entries.get_or_init(Default::default);
+        let now = Instant::now();
+        if let Some((at, value)) = entries.lock().unwrap().get(path) {
+            if now.duration_since(*at) < LISTING_TTL {
+                return value.clone();
+            }
+        }
+        // Computed without the lock: other requests read other directories
+        // meanwhile.
+        let value = compute(path);
+        let mut entries = entries.lock().unwrap();
+        if entries.len() >= MAX_REMEMBERED {
+            entries.retain(|_, (at, _)| now.duration_since(*at) < LISTING_TTL);
+            if entries.len() >= MAX_REMEMBERED {
+                entries.clear();
+            }
+        }
+        entries.insert(path.to_path_buf(), (now, value.clone()));
+        value
+    }
+}
+
 /// Names of the directories in `directory`, sorted.
 fn subdirectories(directory: &Path) -> Vec<String> {
+    static LISTINGS: Remembered<Vec<String>> = Remembered::new();
+    LISTINGS.get_or(directory, read_subdirectories)
+}
+
+fn read_subdirectories(directory: &Path) -> Vec<String> {
     let Ok(entries) = fs::read_dir(directory) else {
         return Vec::new();
     };
@@ -515,12 +565,13 @@ fn subdirectories(directory: &Path) -> Vec<String> {
 /// Whether `directory`, taken as an artifact, has a POM for `version`
 /// (`<artifact>/<version>/<artifact>-<version>.pom`).
 fn holds_pom(directory: &Path, version: &str) -> bool {
+    static POMS: Remembered<bool> = Remembered::new();
     let artifact = directory.file_name().and_then(|name| name.to_str());
     artifact.is_some_and(|artifact| {
-        directory
+        let pom = directory
             .join(version)
-            .join(format!("{artifact}-{version}.pom"))
-            .is_file()
+            .join(format!("{artifact}-{version}.pom"));
+        POMS.get_or(&pom, Path::is_file)
     })
 }
 
@@ -674,6 +725,22 @@ mod tests {
             .iter()
             .map(|item| item["label"].as_str().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn repository_answers_are_remembered_between_keystrokes() {
+        let remembered = Remembered::<usize>::new();
+        let reads = std::cell::Cell::new(0);
+        let read = |_: &Path| {
+            reads.set(reads.get() + 1);
+            7
+        };
+        for _ in 0..3 {
+            assert_eq!(remembered.get_or(Path::new("/r/org"), read), 7);
+        }
+        assert_eq!(reads.get(), 1);
+        remembered.get_or(Path::new("/r/com"), read);
+        assert_eq!(reads.get(), 2);
     }
 
     #[test]
@@ -903,13 +970,14 @@ mod tests {
     #[test]
     fn a_completion_in_an_open_pom_is_answered_by_the_proxy() {
         use crate::tcp::connected_streams;
-        use proxy_common::{encode_lsp, LspReader};
+        use proxy_common::{encode_lsp, parse_lsp_content, LspReader};
 
         let uri = "file:///p/pom.xml";
         let (to_editor, editor) = connected_streams();
         let output = Output::start_with_writer(to_editor);
         let maven = MavenPom::new(output.clone());
-        let editor_sends = |message: Value| maven.handle(encode_lsp(&message).as_bytes());
+        let editor_sends =
+            |message: Value| maven.handle(&Incoming::new(encode_lsp(&message).as_bytes()));
         let completion_after = |marker: &str| {
             let offset = POM.find(marker).unwrap() + marker.len();
             let position = crate::documents::position_at(POM, offset);

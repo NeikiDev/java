@@ -13,6 +13,10 @@ use std::{
 };
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+/// Buffer in front of stdout. Frames queued together (a burst of
+/// diagnostics, log messages) go out in one write instead of one or two
+/// each; a frame is never held back once the queue is empty.
+const STDOUT_BUFFER: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub struct Output {
@@ -33,7 +37,7 @@ enum Message {
 
 impl Output {
     pub fn start() -> Self {
-        Self::start_with_writer(io::stdout())
+        Self::start_with_writer(io::BufWriter::with_capacity(STDOUT_BUFFER, io::stdout()))
     }
 
     pub(crate) fn start_with_writer(writer: impl Write + Send + 'static) -> Self {
@@ -117,16 +121,36 @@ impl Output {
     }
 }
 
+/// Write frames in submission order. Everything already queued is written
+/// before the one flush, so the editor gets a burst in one go; a frame
+/// alone is flushed right away.
 fn write_loop(mut writer: impl Write, receiver: mpsc::Receiver<Message>, failed: Arc<AtomicBool>) {
-    while let Ok(message) = receiver.recv() {
-        match message {
+    let mut next = receiver.recv().ok();
+    while let Some(message) = next {
+        let shutdown = match message {
             Message::Frame(frame) => {
-                if writer.write_all(&frame).is_err() || writer.flush().is_err() {
+                if writer.write_all(&frame).is_err() {
                     failed.store(true, Ordering::Relaxed);
-                    break;
+                    return;
                 }
+                false
             }
-            Message::Shutdown => break,
+            Message::Shutdown => true,
+        };
+        next = if shutdown {
+            None
+        } else {
+            receiver.try_recv().ok()
+        };
+        if next.is_none() {
+            if writer.flush().is_err() {
+                failed.store(true, Ordering::Relaxed);
+                return;
+            }
+            if shutdown {
+                return;
+            }
+            next = receiver.recv().ok();
         }
     }
 }
@@ -191,6 +215,49 @@ mod tests {
 
         assert_eq!(*bytes.lock().unwrap(), b"firstsecond");
         assert!(!output.send_raw(b"third".to_vec()));
+    }
+
+    /// Holds its first write until released; counts flushes.
+    struct BatchWriter {
+        bytes: Arc<Mutex<Vec<u8>>>,
+        flushes: Arc<Mutex<usize>>,
+        release: Option<mpsc::Receiver<()>>,
+    }
+
+    impl Write for BatchWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if let Some(release) = self.release.take() {
+                let _ = release.recv();
+            }
+            self.bytes.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            *self.flushes.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn queued_frames_are_flushed_together() {
+        let (release_sender, release) = mpsc::channel();
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let flushes = Arc::new(Mutex::new(0));
+        let output = Output::start_with_writer(BatchWriter {
+            bytes: Arc::clone(&bytes),
+            flushes: Arc::clone(&flushes),
+            release: Some(release),
+        });
+        // The first frame blocks the writer while the others queue up.
+        for frame in ["a", "b", "c"] {
+            assert!(output.send_raw(frame.as_bytes().to_vec()));
+        }
+        release_sender.send(()).unwrap();
+        output.shutdown();
+
+        assert_eq!(*bytes.lock().unwrap(), b"abc");
+        assert_eq!(*flushes.lock().unwrap(), 1);
     }
 
     #[test]

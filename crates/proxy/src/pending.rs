@@ -34,14 +34,20 @@ impl PendingResponses {
         state.pending.remove(id);
     }
 
-    /// Returns true when the response belongs to the proxy and must not be
-    /// forwarded to the editor, including responses that arrive after timeout.
-    pub fn route(&self, message: &Value) -> bool {
+    /// Hand a server message to the proxy request waiting for it. Returns
+    /// the message back when it is not the proxy's, so the caller can
+    /// forward it; `None` when the proxy took it, including responses that
+    /// arrive after their request timed out.
+    ///
+    /// Takes the message by value: responses can be large (completion
+    /// lists, document symbols), and the waiting request gets the message
+    /// itself instead of a deep copy.
+    pub fn route(&self, message: Value) -> Option<Value> {
         if message.get("method").is_some() {
-            return false;
+            return Some(message);
         }
         let Some(id) = message.get("id") else {
-            return false;
+            return Some(message);
         };
 
         let (sender, owned) = {
@@ -51,11 +57,11 @@ impl PendingResponses {
             (sender, owned)
         };
         if let Some(sender) = sender {
-            let _ = sender.send(message.clone());
-            return true;
+            let _ = sender.send(message);
+            return None;
         }
 
-        owned
+        (!owned).then_some(message)
     }
 
     pub fn clear(&self) {
@@ -77,9 +83,9 @@ mod tests {
         let receiver = pending.register(id.clone());
         let response = json!({ "jsonrpc": "2.0", "id": id, "result": "ok" });
 
-        assert!(pending.route(&response));
+        assert!(pending.route(response.clone()).is_none());
         assert_eq!(receiver.recv().unwrap(), response);
-        assert!(!pending.route(&response));
+        assert!(pending.route(response).is_some());
     }
 
     #[test]
@@ -94,30 +100,36 @@ mod tests {
             "id": "proxy-owned-late",
             "result": null
         });
-        assert!(pending.route(&response));
-        assert!(!pending.route(&response));
-        assert!(!pending.route(&json!({
-            "jsonrpc": "2.0",
-            "id": 7,
-            "result": null
-        })));
-        assert!(!pending.route(&json!({
-            "jsonrpc": "2.0",
-            "id": "proxy-owned-server-request",
-            "method": "workspace/applyEdit",
-            "params": {}
-        })));
+        assert!(pending.route(response.clone()).is_none());
+        assert!(pending.route(response).is_some());
+        assert!(pending
+            .route(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "result": null
+            }))
+            .is_some());
+        assert!(pending
+            .route(json!({
+                "jsonrpc": "2.0",
+                "id": "proxy-owned-server-request",
+                "method": "workspace/applyEdit",
+                "params": {}
+            }))
+            .is_some());
     }
 
     #[test]
     fn does_not_claim_unregistered_prefixed_ids() {
         let pending = PendingResponses::new();
 
-        assert!(!pending.route(&json!({
-            "jsonrpc": "2.0",
-            "id": "proxy-owned-editor-request",
-            "result": null
-        })));
+        assert!(pending
+            .route(json!({
+                "jsonrpc": "2.0",
+                "id": "proxy-owned-editor-request",
+                "result": null
+            }))
+            .is_some());
     }
 
     #[test]
@@ -129,10 +141,12 @@ mod tests {
             pending.remove(&id);
         }
 
-        assert!(pending.route(&json!({
-            "jsonrpc": "2.0",
-            "id": "proxy-owned-0",
-            "result": null
-        })));
+        assert!(pending
+            .route(json!({
+                "jsonrpc": "2.0",
+                "id": "proxy-owned-0",
+                "result": null
+            }))
+            .is_none());
     }
 }
