@@ -254,6 +254,14 @@ You can also write configurations in `.zed/debug.json`:
 
 Run buttons (without debugging) and tasks use your build tool and work the same with both servers.
 
+### The debug panel
+
+The IntelliJ debugger sends the build output and the program output to the **Console** tab. Zed draws the console in the theme's muted gray, so the extension colors that output: normal text color for output, red for `stderr`. Colors the program writes itself (for example Spring Boot's log colors) are kept.
+
+Zed arranges the debug panel by itself, and remembers the arrangement **per debug adapter**. For `intellij_jvm` it starts with three panes side by side (Frames and Breakpoints, Console and Variables, Terminal), even if you arranged the JDTLS debugger (`Java`) differently. To get one large pane with tabs, drag the tabs (Console, Variables, Terminal) onto one pane once; Zed keeps that layout for the next `intellij_jvm` sessions. The same works for `intellij_gradle` and `intellij_bazel`.
+
+The **Terminal** tab shows the `build` task of `.zed/debug.json`. Frames and Variables stay empty until the program stops at a breakpoint.
+
 ## What works and what does not
 
 Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](../examples)).

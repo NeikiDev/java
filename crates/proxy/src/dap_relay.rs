@@ -13,7 +13,9 @@
 //! - editor → adapter: paths inside the library cache become their `jar:` URI
 //!   again (e.g. breakpoints set in an extracted library source).
 //!
-//! Messages without a `source` are forwarded byte for byte.
+//! It also colors the text of `output` events (see [`console_colors`]), which
+//! Zed would otherwise draw in the muted text color. Other messages without a
+//! `source` are forwarded byte for byte.
 
 use std::{
     io::{self, Write},
@@ -30,7 +32,7 @@ use std::{
 use proxy_common::{contains_subslice, encode_lsp, file_uri_to_path, parse_lsp_content, LspReader};
 use serde_json::Value;
 
-use crate::{json_walk, library_sources, lsp_info, lsp_warn, tcp};
+use crate::{console_colors, json_walk, library_sources, lsp_info, lsp_warn, tcp};
 
 /// How long the relay waits for the editor to connect, first and again after
 /// the last session ended (Zed restarts a session by reconnecting).
@@ -424,7 +426,6 @@ fn is_dap_frame(raw: &[u8]) -> bool {
 type PathRewrite = fn(&str, Option<&Path>) -> Option<String>;
 
 fn rewrite_message(raw: Vec<u8>, direction: Direction) -> Vec<u8> {
-    let root = library_sources::cache_root();
     let (marker, rewrite): (&[u8], PathRewrite) = match direction {
         Direction::ToEditor => (b"\"source", editor_path),
         Direction::ToAdapter => (
@@ -432,16 +433,43 @@ fn rewrite_message(raw: Vec<u8>, direction: Direction) -> Vec<u8> {
             adapter_path,
         ),
     };
-    if !contains_subslice(&raw, marker) {
+    let has_sources = contains_subslice(&raw, marker);
+    let may_be_output =
+        matches!(direction, Direction::ToEditor) && contains_subslice(&raw, b"\"output\"");
+    if !has_sources && !may_be_output {
         return raw;
     }
     let Some(mut message) = parse_lsp_content(&raw) else {
         return raw;
     };
-    if rewrite_sources(&mut message, &mut |path| rewrite(path, root)) {
+    let mut changed = may_be_output && colorize_output(&mut message);
+    if has_sources {
+        let root = library_sources::cache_root();
+        changed |= rewrite_sources(&mut message, &mut |path| rewrite(path, root));
+    }
+    if changed {
         encode_lsp(&message).into_bytes()
     } else {
         raw
+    }
+}
+
+/// Give the text of an `output` event a readable color (see [`console_colors`]).
+fn colorize_output(message: &mut Value) -> bool {
+    if message["type"] != "event" || message["event"] != "output" {
+        return false;
+    }
+    let body = &mut message["body"];
+    let category = body["category"].as_str().map(str::to_owned);
+    let Some(Value::String(output)) = body.get_mut("output") else {
+        return false;
+    };
+    match console_colors::colorize(output, category.as_deref()) {
+        Some(colored) => {
+            *output = colored;
+            true
+        }
+        None => false,
     }
 }
 
@@ -555,6 +583,24 @@ mod tests {
             b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}"
         ));
         assert!(!is_dap_frame(b""));
+    }
+
+    #[test]
+    fn output_events_are_colored() {
+        let raw = encode_lsp(&json!({
+            "type": "event", "event": "output",
+            "body": { "category": "stderr", "output": "boom\n" }
+        }))
+        .into_bytes();
+        let message = parse_lsp_content(&rewrite_message(raw, Direction::ToEditor)).unwrap();
+        assert_eq!(message["body"]["output"], json!("\u{1b}[31mboom\n"));
+
+        // Requests to the adapter that mention `"output"` stay as they are.
+        let raw = encode_lsp(&json!({
+            "type": "request", "command": "evaluate", "arguments": { "expression": "\"output\"" }
+        }))
+        .into_bytes();
+        assert_eq!(rewrite_message(raw.clone(), Direction::ToAdapter), raw);
     }
 
     #[test]
