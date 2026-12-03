@@ -12,6 +12,7 @@ This page explains everything about the IntelliJ mode in detail. For a quick set
 - [Generating code](#generating-code)
 - [Lombok](#lombok)
 - [Javadoc](#javadoc)
+- [TODO comments](#todo-comments)
 - [Spring Boot properties files](#spring-boot-properties-files)
 - [Spring Data query methods](#spring-data-query-methods)
 - [Maven pom.xml files](#maven-pomxml-files)
@@ -33,6 +34,7 @@ Zed  ──LSP──>  java-lsp-proxy  ──LSP──>  intellij-server
                   │  Javadoc comments itself
                   ├─ adds code actions that generate getters, setters,
                   │  constructors, equals() and hashCode()
+                  ├─ adds TODO comments to the diagnostics
                   └─ relays the debugger and fixes its source paths
 ```
 
@@ -207,6 +209,41 @@ Annotations (`@Override`, `@Query(...)`, `@NonNull` on a parameter) are skipped.
 
 The server offers this only as the "Add Javadoc" code action, so the proxy reads the declaration below the comment and builds the snippet itself, the way JDTLS does. For the suggestion to appear as you type, the proxy adds `*` to the characters that start completion. After any other `*`, such as a multiplication, the proxy answers that there is nothing to complete, without asking the server.
 
+## TODO comments
+
+JDTLS shows `TODO`, `FIXME` and `XXX` comments as diagnostics. The IntelliJ server does not, so the proxy adds them to the server's diagnostics:
+
+```java
+// TODO: handle the empty list     ← blue underline, listed in the diagnostics panel
+/* FIXME later */                  ← also in block and Javadoc comments
+String s = "// TODO";              ← not in strings or text blocks
+```
+
+- Each tag is an information diagnostic from the source `todo`. Its message is the text from the tag to the end of the line, or to the next tag on the same line.
+- Open the list with `diagnostics: deploy` (`cmd-shift-m` on macOS, `ctrl-shift-m` on Linux and Windows).
+- Tags are whole words and case-sensitive: `TODO:` and `(TODO)` count, `TODOS`, `MY_TODO` and `todo` do not.
+- Only open files get them, since the proxy only knows the text of open files.
+- At most 1000 per file.
+- If JDTLS runs for the same files too, every tag shows up twice, since JDTLS reports them itself.
+
+Choose the tags with `todo_tags`. `[]` turns the feature off:
+
+```jsonc
+"lsp": {
+  "intellij": {
+    "settings": {
+      "todo_tags": ["TODO", "FIXME", "HACK", "@todo"]
+    }
+  }
+}
+```
+
+Then run `editor: restart language server`.
+
+**Colors in the editor.** Diagnostics only underline the text. For colored `TODO` words in comments, install the **Comment** extension from Zed's extension store. This extension already passes Java comments to it, so that works with both servers.
+
+**Cost.** Nothing happens while you type. A file is scanned only when Zed asks for its diagnostics, at most once per version, in one pass over its text (an 800 KB file takes about 1 ms).
+
 ## Spring Boot properties files
 
 To use the server in `.properties` files too, list it for the `Properties` language:
@@ -322,6 +359,7 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 
 - Completion, including auto import with the package shown (`List (java.util)`). Types from `java.awt`, `com.sun`, `sun`, `jdk`, `org.graalvm` and `io.micrometer.shaded` are sorted to the end of the list, so `java.util.List` comes before `java.awt.List`. They can still be picked.
 - Diagnostics and IntelliJ inspections, for example raw types and unused variables
+- `TODO`, `FIXME` and `XXX` comments as diagnostics, like with JDTLS (see [TODO comments](#todo-comments))
 - Quick fixes and code actions
 - Snippets in code (`sout`, `fori`, `psvm`, ...) and templates for a new file (`class`, `record`, ...), see [Snippets and new files](#snippets-and-new-files)
 - Code actions that generate getters, setters, a constructor, `equals()` and `hashCode()`, see [Generating code](#generating-code)

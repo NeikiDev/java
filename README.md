@@ -24,6 +24,7 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | ✅ | Generate getters and setters, a constructor, `equals()` and `hashCode()`, `toString()` from the code actions menu |
 | ✅ | Javadoc: type `/**` above a method and get `@param`, `@return` and `@throws` |
 | ✅ | IntelliJ inspections, quick fixes, rename, find references, formatting |
+| ✅ | `TODO`, `FIXME` and `XXX` comments in the diagnostics panel, like with JDTLS |
 | ✅ | Go to definition into the JDK and your dependencies (classes without sources open as a signature stub) |
 | ✅ | Debugging `main` methods and single tests (also Spring Boot apps) |
 | ✅ | Lombok: completion, diagnostics and navigation for generated members, without extra setup |
@@ -146,6 +147,7 @@ Everything goes under `lsp.intellij.settings` in your Zed settings. Only `accept
 | `jvm_args` | `["-Xmx1g"]` | JVM options for the server, for example a lower or higher memory limit (default 2 GB). |
 | `check_updates` | `"always"` | When to look for a new server version: `"always"` (default, at most once a day), `"once"` or `"never"`. |
 | `system_path` | `"/path/to/dir"` | Absolute path where the per-project server folders go. Default: your OS cache folder. |
+| `todo_tags` | `["TODO", "FIXME"]` | Comment tags shown as diagnostics (see [TODO comments](docs/intellij.md#todo-comments)). Default: `["TODO", "FIXME", "XXX"]`. `[]` turns them off. |
 
 **License** (details in [docs/intellij.md](docs/intellij.md#license))
 
@@ -211,6 +213,10 @@ All of them in one block:
       // Update checks for the server download: "always" (default, at most
       // once a day) | "once" | "never".
       "check_updates": "always",
+
+      // Comment tags shown as diagnostics. Default: ["TODO", "FIXME", "XXX"].
+      // [] turns them off.
+      "todo_tags": ["TODO", "FIXME", "XXX"],
 
       // Use a locally built java-lsp-proxy instead of the downloaded one.
       "lsp_proxy_path": "/path/to/java-lsp-proxy",

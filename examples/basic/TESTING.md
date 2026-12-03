@@ -16,6 +16,15 @@ Logs: `zed: open log` and, for the server, the language server log view
 - [ ] Rename `Greeter.greet` (F2) updates `App.java` and `GreeterTest.java`
 - [ ] Format document works
 
+## TODO comments
+- [ ] `Greeter.java`: `TODO: greet in the person's language` and `FIXME toUpperCase() depends on the default locale` are underlined (information, source `todo`)
+- [ ] Both are listed in the diagnostics panel (cmd-shift-m), next to the server's own diagnostics
+- [ ] The `// TODO` inside the string `NOT_A_TAG` is not reported
+- [ ] Add `// XXX check` on a new line: it shows up after the next diagnostics refresh, and goes away when the line is deleted
+- [ ] Edit the line above a tag: the tag's underline stays on the tag
+- [ ] Set `"todo_tags": []` in `lsp.intellij.settings`, restart the server: no tags are reported. Set `"todo_tags": ["HACK"]`: only `HACK` comments are reported
+- [ ] The proxy log (`dev: open language server logs`, `intellij`) shows `TODO comments reported as diagnostics: [...]` at startup
+
 ## Snippets and new files
 - [ ] In a method, type `sout`: `System.out.println()` is offered
 - [ ] In a class, type `psvm`: a `main` method is offered
