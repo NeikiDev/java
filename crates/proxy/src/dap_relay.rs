@@ -21,7 +21,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex, Weak,
     },
     thread,
     time::{Duration, Instant},
@@ -30,7 +30,7 @@ use std::{
 use proxy_common::{contains_subslice, encode_lsp, file_uri_to_path, parse_lsp_content, LspReader};
 use serde_json::Value;
 
-use crate::{json_walk, library_sources, lsp_warn, tcp};
+use crate::{json_walk, library_sources, lsp_info, lsp_warn, tcp};
 
 /// How long the relay waits for the editor to connect, first and again after
 /// the last session ended (Zed restarts a session by reconnecting).
@@ -52,7 +52,7 @@ pub fn start(
     thread::Builder::new()
         .name("intellij-dap-relay".into())
         .spawn(move || {
-            if let Err(error) = serve(listener, adapter_port, reopen, ACCEPT_TIMEOUT) {
+            if let Err(error) = serve(listener, adapter_port, reopen, ACCEPT_TIMEOUT, &ACTIVE) {
                 lsp_warn!("IntelliJ debug relay ended: {error}");
             }
         })?;
@@ -64,16 +64,17 @@ fn serve(
     adapter_port: u16,
     mut reopen: impl FnMut() -> io::Result<u16>,
     idle_timeout: Duration,
+    registry: &'static Registry,
 ) -> io::Result<()> {
     let sessions = Arc::new(Sessions::new());
     let keep_listening = || sessions.keep_listening(idle_timeout);
     let Some(first) = tcp::accept_while(&listener, keep_listening)? else {
         return Ok(());
     };
-    spawn_session(first, adapter_port, &sessions)?;
+    spawn_session(first, adapter_port, &sessions, registry)?;
     while let Some(editor) = tcp::accept_while(&listener, keep_listening)? {
         match reopen() {
-            Ok(port) => spawn_session(editor, port, &sessions)?,
+            Ok(port) => spawn_session(editor, port, &sessions, registry)?,
             Err(error) => {
                 lsp_warn!("IntelliJ debug relay cannot restart the session: {error}");
                 let _ = editor.shutdown(Shutdown::Both);
@@ -113,7 +114,12 @@ impl Sessions {
     }
 }
 
-fn spawn_session(editor: TcpStream, adapter_port: u16, sessions: &Arc<Sessions>) -> io::Result<()> {
+fn spawn_session(
+    editor: TcpStream,
+    adapter_port: u16,
+    sessions: &Arc<Sessions>,
+    registry: &'static Registry,
+) -> io::Result<()> {
     let sessions = Arc::clone(sessions);
     sessions.begin();
     let spawned = thread::Builder::new()
@@ -121,7 +127,7 @@ fn spawn_session(editor: TcpStream, adapter_port: u16, sessions: &Arc<Sessions>)
         .spawn({
             let sessions = Arc::clone(&sessions);
             move || {
-                if let Err(error) = relay_session(editor, adapter_port) {
+                if let Err(error) = relay_session(editor, adapter_port, registry) {
                     lsp_warn!("IntelliJ debug session relay ended: {error}");
                 }
                 sessions.end();
@@ -133,15 +139,212 @@ fn spawn_session(editor: TcpStream, adapter_port: u16, sessions: &Arc<Sessions>)
     spawned.map(|_| ())
 }
 
-fn relay_session(editor: TcpStream, adapter_port: u16) -> io::Result<()> {
+fn relay_session(
+    editor: TcpStream,
+    adapter_port: u16,
+    registry: &'static Registry,
+) -> io::Result<()> {
     editor.set_nonblocking(false)?;
     let adapter = TcpStream::connect(("localhost", adapter_port))?;
+    let session = Arc::new(Session::new(adapter.try_clone()?));
+    let _registered = Registered::new(registry, &session);
     tcp::relay(
         &editor,
         &adapter,
-        || pump(&editor, &adapter, Direction::ToAdapter),
-        || pump(&adapter, &editor, Direction::ToEditor),
+        || {
+            let result = pump_to_adapter(&editor, &session);
+            // The editor went away without ending the session (Zed quit or
+            // crashed): end the debuggee as a disconnect would, or it keeps
+            // running (and holding its ports) after the editor is gone.
+            session.end_debuggee(DISCONNECT_TIMEOUT);
+            result
+        },
+        || pump_to_editor(&adapter, &editor, &session),
     )
+}
+
+/// How long ending a session waits for the adapter to answer `disconnect`.
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `seq` of the `disconnect` the relay sends on its own; its response is not
+/// forwarded to the editor. Below `i32::MAX`, since JVM adapters may read
+/// `seq` as an `int`.
+const RELAY_DISCONNECT_SEQ: i64 = 2_000_000_000;
+
+/// One relayed debug session, as far as ending it is concerned.
+struct Session {
+    /// The adapter connection; every write to it goes through this lock so
+    /// the relay's own `disconnect` never interleaves with a forwarded frame.
+    adapter: Mutex<TcpStream>,
+    state: Mutex<SessionState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct SessionState {
+    /// The editor attached to a running JVM, which must survive the session.
+    attached: bool,
+    /// A `disconnect` went to the adapter (from the editor or the relay).
+    disconnect_sent: bool,
+    /// The adapter answered a `disconnect`, or closed the connection.
+    ended: bool,
+}
+
+impl Session {
+    fn new(adapter: TcpStream) -> Self {
+        Self {
+            adapter: Mutex::new(adapter),
+            state: Mutex::new(SessionState::default()),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn write_to_adapter(&self, raw: &[u8]) -> io::Result<()> {
+        let mut adapter = self.adapter.lock().unwrap();
+        adapter.write_all(raw)?;
+        adapter.flush()
+    }
+
+    /// Note a request the editor sends to the adapter.
+    fn editor_request(&self, raw: &[u8]) {
+        let command = request_command(raw);
+        let mut state = self.state.lock().unwrap();
+        match command.as_deref() {
+            Some("attach") => state.attached = true,
+            Some("disconnect") => state.disconnect_sent = true,
+            _ => {}
+        }
+    }
+
+    fn mark_ended(&self) {
+        self.state.lock().unwrap().ended = true;
+        self.changed.notify_all();
+    }
+
+    /// Unless a `disconnect` already went out, send one that terminates a
+    /// launched debuggee (and only detaches from an attached JVM). Then wait
+    /// up to `timeout` for the adapter to answer.
+    fn end_debuggee(&self, timeout: Duration) {
+        let send = {
+            let mut state = self.state.lock().unwrap();
+            if state.ended {
+                return;
+            }
+            let already_sent = std::mem::replace(&mut state.disconnect_sent, true);
+            (!already_sent).then_some(!state.attached)
+        };
+        if let Some(terminate_debuggee) = send {
+            let disconnect = disconnect_request(terminate_debuggee);
+            if let Err(error) = self.write_to_adapter(disconnect.as_bytes()) {
+                lsp_warn!("IntelliJ debug relay cannot end the debuggee: {error}");
+                self.mark_ended();
+                return;
+            }
+        }
+        let state = self.state.lock().unwrap();
+        let (state, wait) = self
+            .changed
+            .wait_timeout_while(state, timeout, |state| !state.ended)
+            .unwrap();
+        drop(state);
+        if wait.timed_out() {
+            lsp_warn!("IntelliJ debugger did not answer `disconnect` in time");
+        }
+    }
+}
+
+fn disconnect_request(terminate_debuggee: bool) -> String {
+    encode_lsp(&serde_json::json!({
+        "seq": RELAY_DISCONNECT_SEQ,
+        "type": "request",
+        "command": "disconnect",
+        "arguments": { "restart": false, "terminateDebuggee": terminate_debuggee },
+    }))
+}
+
+/// The `command` of a DAP request; only frames that can hold one of the
+/// commands the relay watches are parsed.
+fn request_command(raw: &[u8]) -> Option<String> {
+    if !contains_subslice(raw, b"\"disconnect\"") && !contains_subslice(raw, b"\"attach\"") {
+        return None;
+    }
+    let message = parse_lsp_content(raw)?;
+    if message["type"] != "request" {
+        return None;
+    }
+    message["command"].as_str().map(str::to_string)
+}
+
+/// Whether a frame from the adapter answers a `disconnect`: `Some(true)` if
+/// it answers the relay's own one.
+fn disconnect_response(raw: &[u8]) -> Option<bool> {
+    if !contains_subslice(raw, b"\"disconnect\"") {
+        return None;
+    }
+    let message = parse_lsp_content(raw)?;
+    (message["type"] == "response" && message["command"] == "disconnect")
+        .then(|| message["request_seq"] == RELAY_DISCONNECT_SEQ)
+}
+
+/// Running sessions, so they can be ended when the proxy shuts down.
+type Registry = Mutex<Vec<Weak<Session>>>;
+
+/// The sessions running in this proxy.
+static ACTIVE: Registry = Mutex::new(Vec::new());
+
+/// Keeps a session in its registry while it runs.
+struct Registered {
+    registry: &'static Registry,
+    session: Weak<Session>,
+}
+
+impl Registered {
+    fn new(registry: &'static Registry, session: &Arc<Session>) -> Self {
+        let session = Arc::downgrade(session);
+        registry.lock().unwrap().push(session.clone());
+        Self { registry, session }
+    }
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        self.registry
+            .lock()
+            .unwrap()
+            .retain(|session| !session.ptr_eq(&self.session) && session.strong_count() > 0);
+    }
+}
+
+/// End every running debug session as a `disconnect` would, waiting up to
+/// `timeout` in all. Called before the IntelliJ server stops: its debugger
+/// stops with it, while the programs it launched would keep running.
+pub fn end_all_sessions(timeout: Duration) {
+    end_sessions(&ACTIVE, timeout);
+}
+
+fn end_sessions(registry: &Registry, timeout: Duration) {
+    let sessions: Vec<Arc<Session>> = registry
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect();
+    if sessions.is_empty() {
+        return;
+    }
+    lsp_info!("Ending {} IntelliJ debug session(s)", sessions.len());
+    let deadline = Instant::now() + timeout;
+    let ending: Vec<_> = sessions
+        .into_iter()
+        .map(|session| {
+            thread::spawn(move || {
+                session.end_debuggee(deadline.saturating_duration_since(Instant::now()))
+            })
+        })
+        .collect();
+    for thread in ending {
+        let _ = thread.join();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -150,20 +353,56 @@ enum Direction {
     ToEditor,
 }
 
-fn pump(from: &TcpStream, mut to: &TcpStream, direction: Direction) -> io::Result<()> {
-    let mut reader = LspReader::new(io::BufReader::new(from));
+fn pump_to_adapter(editor: &TcpStream, session: &Session) -> io::Result<()> {
+    let mut reader = LspReader::new(io::BufReader::new(editor));
     while let Some(raw) = reader.read_message()? {
-        if matches!(direction, Direction::ToAdapter) && !is_dap_frame(&raw) {
+        if !is_dap_frame(&raw) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "not a DAP message",
             ));
         }
-        let out = rewrite_message(raw, direction);
-        to.write_all(&out)?;
-        to.flush()?;
+        session.editor_request(&raw);
+        let out = rewrite_message(raw, Direction::ToAdapter);
+        session.write_to_adapter(&out)?;
     }
     Ok(())
+}
+
+/// Forward the adapter's messages until it closes the connection. Once the
+/// editor is gone they are only read, so the adapter can still answer the
+/// `disconnect` that ends its debuggee.
+fn pump_to_editor(
+    adapter: &TcpStream,
+    mut editor: &TcpStream,
+    session: &Session,
+) -> io::Result<()> {
+    let mut reader = LspReader::new(io::BufReader::new(adapter));
+    let mut editor_open = true;
+    let result = loop {
+        let raw = match reader.read_message() {
+            Ok(Some(raw)) => raw,
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error),
+        };
+        let answered = disconnect_response(&raw);
+        if answered.is_some() {
+            session.mark_ended();
+        }
+        if !editor_open || answered == Some(true) {
+            continue;
+        }
+        let out = rewrite_message(raw, Direction::ToEditor);
+        if editor
+            .write_all(&out)
+            .and_then(|()| editor.flush())
+            .is_err()
+        {
+            editor_open = false;
+        }
+    };
+    session.mark_ended();
+    result
 }
 
 /// DAP frames start with their `Content-Length` header. Anything else (for
@@ -405,6 +644,7 @@ mod tests {
                 adapter_port,
                 || Err(io::Error::other("no restart")),
                 Duration::from_millis(200),
+                &ACTIVE,
             )
         });
 
@@ -419,6 +659,159 @@ mod tests {
         assert!(relay.is_finished(), "relay kept listening after going idle");
         relay.join().unwrap().unwrap();
         assert!(TcpStream::connect(("127.0.0.1", relay_port)).is_err());
+    }
+
+    /// A fake adapter that reads requests until a `disconnect`, answers it
+    /// and closes; reports the commands it saw and the disconnect arguments.
+    fn disconnect_recording_adapter() -> (u16, thread::JoinHandle<(Vec<String>, Value)>) {
+        use std::io::BufReader;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let adapter = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            let mut reader = LspReader::new(BufReader::new(&stream));
+            let mut commands = Vec::new();
+            loop {
+                let request = parse_lsp_content(&reader.read_message().unwrap().unwrap()).unwrap();
+                let command = request["command"].as_str().unwrap().to_string();
+                commands.push(command.clone());
+                let response = json!({
+                    "type": "response", "request_seq": request["seq"],
+                    "command": command, "success": true
+                });
+                (&stream)
+                    .write_all(encode_lsp(&response).as_bytes())
+                    .unwrap();
+                if command == "disconnect" {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return (commands, request["arguments"].clone());
+                }
+            }
+        });
+        (port, adapter)
+    }
+
+    fn registry() -> &'static Registry {
+        Box::leak(Box::new(Mutex::new(Vec::new())))
+    }
+
+    fn start_relay(adapter_port: u16, registry: &'static Registry) -> u16 {
+        let listener = tcp::bind_loopback().unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            serve(
+                listener,
+                adapter_port,
+                || Err(io::Error::other("no restart")),
+                Duration::from_secs(1),
+                registry,
+            )
+        });
+        port
+    }
+
+    fn send(editor: &TcpStream, seq: u64, command: &str) {
+        let request = json!({ "seq": seq, "type": "request", "command": command, "arguments": {} });
+        let mut editor = editor;
+        editor.write_all(encode_lsp(&request).as_bytes()).unwrap();
+    }
+
+    /// Read the editor side until the response to `command`.
+    fn await_response(reader: &mut LspReader<io::BufReader<&TcpStream>>, command: &str) {
+        loop {
+            let message = parse_lsp_content(&reader.read_message().unwrap().unwrap()).unwrap();
+            if message["command"] == command {
+                return;
+            }
+        }
+    }
+
+    fn connect_editor(port: u16) -> TcpStream {
+        let editor = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        editor
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        editor
+    }
+
+    #[test]
+    fn a_vanished_editor_terminates_the_launched_debuggee() {
+        let (adapter_port, adapter) = disconnect_recording_adapter();
+        let editor = connect_editor(start_relay(adapter_port, registry()));
+        let mut reader = LspReader::new(io::BufReader::new(&editor));
+        send(&editor, 1, "launch");
+        await_response(&mut reader, "launch");
+        drop(reader);
+        drop(editor);
+
+        let (commands, arguments) = adapter.join().unwrap();
+        assert_eq!(commands, ["launch", "disconnect"]);
+        assert_eq!(arguments["terminateDebuggee"], json!(true));
+    }
+
+    #[test]
+    fn a_vanished_editor_only_detaches_from_an_attached_jvm() {
+        let (adapter_port, adapter) = disconnect_recording_adapter();
+        let editor = connect_editor(start_relay(adapter_port, registry()));
+        let mut reader = LspReader::new(io::BufReader::new(&editor));
+        send(&editor, 1, "attach");
+        await_response(&mut reader, "attach");
+        drop(reader);
+        drop(editor);
+
+        let (commands, arguments) = adapter.join().unwrap();
+        assert_eq!(commands, ["attach", "disconnect"]);
+        assert_eq!(arguments["terminateDebuggee"], json!(false));
+    }
+
+    #[test]
+    fn an_editor_disconnect_is_not_repeated() {
+        let (adapter_port, adapter) = disconnect_recording_adapter();
+        let editor = connect_editor(start_relay(adapter_port, registry()));
+        let mut reader = LspReader::new(io::BufReader::new(&editor));
+        send(&editor, 1, "launch");
+        send(&editor, 2, "disconnect");
+        await_response(&mut reader, "disconnect");
+
+        let (commands, arguments) = adapter.join().unwrap();
+        assert_eq!(commands, ["launch", "disconnect"]);
+        // The editor's own arguments, not the relay's.
+        assert_eq!(arguments, json!({}));
+    }
+
+    #[test]
+    fn shutting_down_ends_running_sessions_without_telling_the_editor() {
+        let (adapter_port, adapter) = disconnect_recording_adapter();
+        let registry = registry();
+        let editor = connect_editor(start_relay(adapter_port, registry));
+        let mut reader = LspReader::new(io::BufReader::new(&editor));
+        send(&editor, 1, "launch");
+        await_response(&mut reader, "launch");
+
+        end_sessions(registry, Duration::from_secs(5));
+        let (commands, arguments) = adapter.join().unwrap();
+        assert_eq!(commands, ["launch", "disconnect"]);
+        assert_eq!(arguments["terminateDebuggee"], json!(true));
+        // The relay's own disconnect response stays with the relay: the
+        // editor only sees its session close.
+        assert!(reader.read_message().unwrap().is_none());
+        // The session leaves the registry once its relay thread is done.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let running = || {
+            registry
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.strong_count() > 0)
+        };
+        while running() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!running(), "the ended session stayed registered");
     }
 
     #[test]

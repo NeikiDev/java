@@ -198,6 +198,10 @@ fn main() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+    // Its own process group: the programs the server starts (debuggees,
+    // builds) join it, so they can be stopped with the server.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
 
     let mut child = cmd.spawn().unwrap_or_else(|e| {
         eprintln!("Failed to spawn {bin}: {e}");
@@ -330,13 +334,20 @@ fn main() {
                 thread::sleep(std::time::Duration::from_millis(50));
             }
             Ok(None) => {
-                let _ = child.kill();
+                // The editor is gone: end debug sessions while the server
+                // still runs, so the programs they launched stop with them.
+                dap_relay::end_all_sessions(DEBUG_SHUTDOWN_TIMEOUT);
+                kill_server(&mut child);
                 break child.wait();
             }
             Err(error) => break Err(error),
         }
     };
     alive.store(false, Ordering::Relaxed);
+    // Programs the server started and left behind, such as a debugged Spring
+    // Boot app still holding its port.
+    #[cfg(unix)]
+    stop_process_group(child.id());
     let _ = stdout_thread.join();
     lsp_info!("{:?} process exited: {status:?}", server_mode());
     pending.clear();
@@ -344,6 +355,54 @@ fn main() {
     output.shutdown();
     decompile.cleanup_cache();
     let _ = fs::remove_file(&port_file);
+}
+
+/// How long the proxy waits for debug sessions to end when it shuts down.
+const DEBUG_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long processes left in the server's group get to exit after SIGTERM.
+#[cfg(unix)]
+const GROUP_TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Stop the server, with the processes it started where the platform allows.
+fn kill_server(child: &mut process::Child) {
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .args(["/pid", &child.id().to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+}
+
+/// Stop what is left of the server's process group (its leader, the
+/// server, has exited): SIGTERM first, so a Spring Boot app shuts down
+/// cleanly, then SIGKILL for whatever is still there after the grace time.
+#[cfg(unix)]
+fn stop_process_group(group: u32) {
+    let Ok(group) = libc::pid_t::try_from(group) else {
+        return;
+    };
+    let signal = |signal| unsafe { libc::killpg(group, signal) } == 0;
+    if !signal(libc::SIGTERM) {
+        return;
+    }
+    lsp_info!("Stopping processes the server left behind");
+    let deadline = std::time::Instant::now() + GROUP_TERM_GRACE;
+    while std::time::Instant::now() < deadline {
+        thread::sleep(std::time::Duration::from_millis(100));
+        if !signal(0) {
+            return;
+        }
+    }
+    lsp_warn!("Processes the server left behind ignored SIGTERM; killing them");
+    signal(libc::SIGKILL);
+}
+
+/// Whether an editor message is the LSP `shutdown` request.
+fn is_shutdown_request(raw: &[u8]) -> bool {
+    contains_subslice(raw, b"\"shutdown\"")
+        && parse_lsp_content(raw).is_some_and(|message| message["method"] == "shutdown")
 }
 
 fn run_zed_input(context: StdinContext) {
@@ -355,6 +414,11 @@ fn run_zed_input(context: StdinContext) {
             Ok(None) | Err(_) => break,
         };
         if server_mode() == ServerMode::Intellij {
+            if is_shutdown_request(&raw) {
+                // The server's debugger stops with it; end its sessions
+                // first so the programs they launched stop too.
+                dap_relay::end_all_sessions(DEBUG_SHUTDOWN_TIMEOUT);
+            }
             if answered_by_proxy(&context, &raw) {
                 continue;
             }
