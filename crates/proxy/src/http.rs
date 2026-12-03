@@ -366,7 +366,7 @@ mod tests {
 
         thread::sleep(DEFAULT_TIMEOUT + Duration::from_secs(1));
         let response = json!({ "jsonrpc": "2.0", "id": request["id"], "result": 1 });
-        assert!(exchange.pending.route(&response));
+        assert!(exchange.pending.route(response.clone()).is_none());
 
         assert_eq!(exchange.finish(), response);
     }

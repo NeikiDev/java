@@ -45,6 +45,26 @@ pub fn code_only(text: &str, hidden: &[Range<usize>]) -> String {
     code
 }
 
+/// Whether `text` holds code: anything but white space and the comments and
+/// literals [`code_only`] blanks out. Reads only up to the first code, so it
+/// is cheap where [`hidden_regions`] would read the whole file.
+///
+/// For a `text` that starts outside a comment or literal, this is the same
+/// as `!code_only(..)[start..].trim().is_empty()` on the whole file.
+pub fn has_code(text: &str) -> bool {
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return false;
+        }
+        match hidden_length(rest) {
+            0 => return true,
+            hidden => rest = &rest[hidden..],
+        }
+    }
+}
+
 /// The length of the comment or literal `rest` starts with, else 0.
 fn hidden_length(rest: &str) -> usize {
     if rest.starts_with("//") {
@@ -147,6 +167,34 @@ mod tests {
         assert_eq!(code.matches('\n').count(), 2);
         let words: Vec<&str> = code.split_whitespace().collect();
         assert_eq!(words, ["a", "b", "d"]);
+    }
+
+    #[test]
+    fn has_code_agrees_with_the_whole_file_view() {
+        let texts = [
+            "package a;\n\nclass A {}\n",
+            "package a;\n\ncla",
+            "package a;\n\ncla // later\n/* more */\n",
+            "x \"a}\" 'b' /* c */ // d\n  \t",
+            "/* open comment",
+            "a \"open literal\nb",
+            "\u{1F600} y /* \u{1F600} */",
+            "",
+        ];
+        for text in texts {
+            let hidden = hidden_regions(text);
+            let code = code_only(text, &hidden);
+            for (offset, _) in text.char_indices().chain([(text.len(), ' ')]) {
+                if is_hidden_at(&hidden, offset) {
+                    continue;
+                }
+                assert_eq!(
+                    has_code(&text[offset..]),
+                    !code[offset..].trim().is_empty(),
+                    "{text:?} at {offset}"
+                );
+            }
+        }
     }
 
     #[test]

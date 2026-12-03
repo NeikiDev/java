@@ -7,8 +7,16 @@ use std::{
     time::Duration,
 };
 
-/// How often a non-blocking listener is polled.
+/// How often the test runner looks for the end of a session.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// The first and the longest pause between two looks at a waiting
+/// listener. It starts short, so the editor that connects right after it got
+/// the port is served at once, and doubles while nobody connects. The debug
+/// relay keeps its listener open for restarts during the whole session, so
+/// a fixed short pause would wake the CPU 40 times a second for as long as
+/// the user debugs.
+const ACCEPT_PAUSE_MIN: Duration = Duration::from_millis(5);
+const ACCEPT_PAUSE_MAX: Duration = Duration::from_millis(250);
 
 /// A non-blocking listener on a free loopback port (never reachable from
 /// other machines).
@@ -24,6 +32,7 @@ pub fn accept_while(
     listener: &TcpListener,
     keep_waiting: impl Fn() -> bool,
 ) -> io::Result<Option<TcpStream>> {
+    let mut pause = ACCEPT_PAUSE_MIN;
     while keep_waiting() {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -31,7 +40,8 @@ pub fn accept_while(
                 return Ok(Some(stream));
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(POLL_INTERVAL);
+                thread::sleep(pause);
+                pause = (pause * 2).min(ACCEPT_PAUSE_MAX);
             }
             Err(error) => return Err(error),
         }

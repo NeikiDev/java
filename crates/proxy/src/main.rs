@@ -7,6 +7,7 @@ mod document_symbols;
 mod documents;
 mod file_templates;
 mod http;
+mod incoming;
 mod java_files;
 mod java_source;
 mod json_walk;
@@ -59,6 +60,13 @@ use std::{
 
 /// How long a worker waits for the server to generate a class stub.
 const CLASS_STUB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often the main thread looks at the server process when nothing woke
+/// it. The stdio threads wake it as soon as either side of the transport
+/// closes, so this only bounds how late a failed write to the editor is
+/// noticed. Kept long so an idle proxy does not wake the CPU 20 times a
+/// second.
+const EXIT_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Part of every proxy-owned request id (`<proxy id>-proxy-<kind>-<n>`).
 const OWNED_ID_MARKER: &str = "-proxy-";
@@ -297,7 +305,14 @@ fn main() {
         java: (server_mode() == ServerMode::Intellij)
             .then(|| JavaFiles::new(http_channel.clone(), output.clone())),
     };
-    thread::spawn(move || run_zed_input(stdin_context));
+    // The stdio threads wake the main thread when they end, so it does not
+    // have to poll the child to notice a closed transport.
+    let main_thread = thread::current();
+    let waker = main_thread.clone();
+    thread::spawn(move || {
+        run_zed_input(stdin_context);
+        waker.unpark();
+    });
 
     // --- Thread 2: JDTLS stdout -> Zed stdout ---
     let stdout_context = StdoutContext {
@@ -311,7 +326,11 @@ fn main() {
         latest_workspace: Arc::clone(&latest_workspace_job),
         library,
     };
-    let stdout_thread = thread::spawn(move || run_jdtls_output(child_stdout, stdout_context));
+    let waker = main_thread;
+    let stdout_thread = thread::spawn(move || {
+        run_jdtls_output(child_stdout, stdout_context);
+        waker.unpark();
+    });
 
     // --- Thread 3: HTTP server for extension requests ---
     let http_alive = Arc::clone(&alive);
@@ -329,13 +348,14 @@ fn main() {
     // --- Thread 4: Parent process monitor ---
     spawn_parent_monitor(Arc::clone(&alive), child.id());
 
-    // Poll so broken editor/JDTLS transport can terminate the child and release
-    // all pending proxy jobs instead of waiting indefinitely in `Child::wait`.
+    // Wait (woken by the stdio threads) so a broken editor/server transport
+    // can terminate the child and release all pending proxy jobs instead of
+    // waiting indefinitely in `Child::wait`.
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) if alive.load(Ordering::Relaxed) && !output.failed() => {
-                thread::sleep(std::time::Duration::from_millis(50));
+                thread::park_timeout(EXIT_CHECK_INTERVAL);
             }
             Ok(None) => {
                 // The editor is gone: end debug sessions while the server
@@ -465,12 +485,14 @@ fn run_zed_input(context: StdinContext) {
 /// IntelliJ mode: whether one of the proxy's own completion providers
 /// answers this editor message, so the server must not see it.
 fn answered_by_proxy(context: &StdinContext, raw: &[u8]) -> bool {
+    // Parsed at most once, by the first feature that needs the JSON.
+    let incoming = incoming::Incoming::new(raw);
     let spring = context.spring.as_ref();
     let maven = context.maven.as_ref();
     let java = context.java.as_ref();
-    spring.is_some_and(|spring| spring.handle(raw))
-        || maven.is_some_and(|maven| maven.handle(raw))
-        || java.is_some_and(|java| java.handle(raw))
+    spring.is_some_and(|spring| spring.handle(&incoming))
+        || maven.is_some_and(|maven| maven.handle(&incoming))
+        || java.is_some_and(|java| java.handle(&incoming))
 }
 
 fn route_zed_message(context: &StdinContext, raw: &[u8]) -> InputRoute {
@@ -638,9 +660,9 @@ fn route_jdtls_message(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     let Some(message) = parse_lsp_content(&raw) else {
         return OutputRoute::Raw(raw);
     };
-    if context.pending.route(&message) {
+    let Some(message) = context.pending.route(message) else {
         return OutputRoute::Consumed;
-    }
+    };
     if message
         .get("id")
         .is_some_and(|id| context.suppressed.lock().unwrap().take(id))
@@ -818,17 +840,28 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     if !has_id && !has_jar_uri && !has_nav_link && !has_completions {
         return OutputRoute::Raw(raw);
     }
-    let Some(mut message) = parse_lsp_content(&raw) else {
+    let Some(message) = parse_lsp_content(&raw) else {
         return OutputRoute::Raw(raw);
     };
-    if has_id && context.pending.route(&message) {
-        return OutputRoute::Consumed;
-    }
+    let mut message = if has_id {
+        match context.pending.route(message) {
+            Some(message) => message,
+            None => return OutputRoute::Consumed,
+        }
+    } else {
+        message
+    };
     let raw = if has_completions && completions::demote_unlikely_types(&mut message) {
         encode_lsp(&message).into_bytes()
     } else {
         raw
     };
+    // Nothing left to rewrite (most completion lists): send it from here.
+    // Queueing it for the library workers would make it wait behind archive
+    // extraction and class-stub requests, which can take seconds.
+    if !has_jar_uri && !has_nav_link {
+        return OutputRoute::Raw(raw);
+    }
     let Some(root) = library_sources::cache_root() else {
         return OutputRoute::Raw(raw);
     };
@@ -1289,6 +1322,25 @@ mod tests {
         assert_eq!(
             route_intellij_input(frame(&project_hover)),
             IntellijInput::Forward(frame(&project_hover))
+        );
+    }
+
+    #[test]
+    fn intellij_responses_without_library_links_skip_the_library_workers() {
+        let fixture = RoutingFixture::new();
+        let mut context = fixture.stdout_context();
+        let root: &'static Path = Box::leak(std::env::temp_dir().into_boxed_path());
+        context.library = Some(LibraryJobs::start(fixture.output.clone(), root, |_| None));
+        // A completion list goes out from the output thread itself instead
+        // of waiting behind archive extraction on a worker.
+        let completion = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": { "isIncomplete": false, "items": [{ "label": "List", "sortText": "a" }] }
+        });
+        assert_eq!(
+            route_intellij_output(&context, frame(&completion)),
+            OutputRoute::Raw(frame(&completion))
         );
     }
 

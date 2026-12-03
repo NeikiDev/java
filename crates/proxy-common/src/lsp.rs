@@ -20,7 +20,7 @@ impl<R: Read> LspReader<R> {
     }
 
     pub fn read_message(&mut self) -> io::Result<Option<Vec<u8>>> {
-        let mut header_buf = Vec::new();
+        let mut header_buf = Vec::with_capacity(64);
         loop {
             let mut byte = [0u8; 1];
             match self.reader.read(&mut byte) {
@@ -33,12 +33,14 @@ impl<R: Read> LspReader<R> {
             }
         }
 
+        // Read the body straight behind the header: one allocation and no
+        // second copy, which matters for multi-megabyte `didOpen` texts and
+        // completion lists.
+        let header_len = header_buf.len();
         let content_length = parse_content_length(&header_buf);
-        let mut content = vec![0u8; content_length];
-        self.reader.read_exact(&mut content)?;
-
         let mut message = header_buf;
-        message.extend_from_slice(&content);
+        message.resize(header_len + content_length, 0);
+        self.reader.read_exact(&mut message[header_len..])?;
         Ok(Some(message))
     }
 }
@@ -68,12 +70,11 @@ impl<R: AsyncRead + Unpin> AsyncLspReader<R> {
             }
         }
 
+        let header_len = header_buf.len();
         let content_length = parse_content_length(&header_buf);
-        let mut content = vec![0u8; content_length];
-        self.reader.read_exact(&mut content).await?;
-
         let mut message = header_buf;
-        message.extend_from_slice(&content);
+        message.resize(header_len + content_length, 0);
+        self.reader.read_exact(&mut message[header_len..]).await?;
         Ok(Some(message))
     }
 }

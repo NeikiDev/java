@@ -273,6 +273,7 @@ Want one of these, or something else? [Open an issue](https://github.com/NeikiDe
 | `Another language server already uses the instance directory` | Wait a few seconds, then `editor: restart language server` |
 | Asks you to set `accept_eula` | Do step 3 and 4 |
 | Starts, but nothing works | Activate your license (step 6) |
+| High CPU or memory use | Normal for some minutes after opening a project (indexing). Set a memory limit with `jvm_args`, see [Resource use](docs/intellij.md#resource-use) |
 
 Logs: `dev: open language server logs` → `intellij`. More help in [docs/intellij.md](docs/intellij.md#troubleshooting). If you are still stuck, [open an issue](https://github.com/NeikiDev/java/issues).
 
