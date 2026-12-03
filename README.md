@@ -25,6 +25,7 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | ✅ | IntelliJ inspections, quick fixes, rename, find references, formatting |
 | ✅ | Go to definition into the JDK and your dependencies (classes without sources open as a signature stub) |
 | ✅ | Debugging `main` methods and single tests (also Spring Boot apps) |
+| ✅ | Lombok: completion, diagnostics and navigation for generated members, without extra setup |
 | ✅ | Spring: "Could not autowire" warnings, wrong Spring Data query methods |
 | ✅ | JPQL completion inside `@Query` |
 | ✅ | Spring Data method name completion (`findByEmailAnd…`) |

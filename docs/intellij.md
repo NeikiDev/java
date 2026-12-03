@@ -160,7 +160,7 @@ The server offers only "Generate toString()". For the rest the proxy asks the se
 
 ## Lombok
 
-Lombok is understood by the IntelliJ server, not by this extension: IntelliJ IDEA reads Lombok's annotations with its bundled Lombok plugin, so there is no `-javaagent` and no `lombok_support` setting as with JDTLS. How complete this is in the server has not been tested from Zed yet. Your project needs Lombok as a normal dependency (`provided` scope in Maven, `compileOnly` and `annotationProcessor` in Gradle). Since JDK 23, `javac` runs only the annotation processors that are listed, so also add Lombok to `annotationProcessorPaths` of the `maven-compiler-plugin`, as in [`examples/lombok`](../examples/lombok/pom.xml).
+Lombok is understood by the IntelliJ server, not by this extension: IntelliJ IDEA reads Lombok's annotations with its bundled Lombok plugin, so there is no `-javaagent` and no `lombok_support` setting as with JDTLS. Tested from Zed with [`examples/lombok`](../examples/lombok): completion, diagnostics and go to definition know the generated members (getters, setters, builders, `@With`, the `@Slf4j` logger with its name from `lombok.config`), and debugging works. Your project needs Lombok as a normal dependency (`provided` scope in Maven, `compileOnly` and `annotationProcessor` in Gradle). Since JDK 23, `javac` runs only the annotation processors that are listed, so also add Lombok to `annotationProcessorPaths` of the `maven-compiler-plugin`, as in [`examples/lombok`](../examples/lombok/pom.xml).
 
 The proxy's own code actions (see [Generating code](#generating-code)) know the common Lombok annotations and do not offer what Lombok already writes:
 
@@ -175,7 +175,7 @@ The proxy's own code actions (see [Generating code](#generating-code)) know the 
 
 An annotation counts as Lombok's when it is written as `@lombok.Data` or when the file imports `lombok.Data` or `lombok.*`. "Generate constructor" is still offered with `@Data`, because `@Data` only writes a constructor for the final fields. Keep in mind that `@Data` writes none at all once the class has a constructor of its own. Other accessor names (`@Accessors(fluent = true)` or `lombok.accessors.*` in `lombok.config`) are not taken into account.
 
-Completion, diagnostics, navigation and rename on generated members depend on the server. The checklist in [`examples/lombok/TESTING.md`](../examples/lombok/TESTING.md) covers them; please report what does not work.
+Everything else about the generated members comes from the server. The checklist in [`examples/lombok/TESTING.md`](../examples/lombok/TESTING.md) lists what to try, including rename; please report what does not work.
 
 ## Spring Boot properties files
 
@@ -304,10 +304,7 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 - JPQL: completion of entity fields inside `@Query`
 - `application.properties`: completion of Spring Boot keys and go to definition on a key (see [Spring Boot properties files](#spring-boot-properties-files))
 - `pom.xml`: completion of dependency coordinates from the local Maven repository and of `${...}` properties (see [Maven pom.xml files](#maven-pomxml-files))
-
-**Not tested yet**
-
-- Lombok: whether the server understands the generated members (completion, diagnostics, navigation, rename). The proxy's own code actions already leave out what Lombok writes, see [Lombok](#lombok) and the checklist in [`examples/lombok`](../examples/lombok/TESTING.md)
+- Lombok: completion, diagnostics and go to definition on generated members, and debugging (see [Lombok](#lombok))
 
 **Does not work (yet)**
 
