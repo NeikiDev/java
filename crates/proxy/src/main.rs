@@ -362,8 +362,14 @@ fn main() {
     let _ = fs::remove_file(&port_file);
 }
 
-/// How long the proxy waits for debug sessions to end when it shuts down.
+/// How long the proxy waits for debug sessions to end once the editor is
+/// gone.
 const DEBUG_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The same wait before the editor's `shutdown` request is passed on. Zed
+/// kills the proxy 5 seconds after it sent that request, so this leaves the
+/// server time to answer and the proxy time to stop what the server left.
+const DEBUG_SHUTDOWN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long processes left in the server's group get to exit after SIGTERM.
 #[cfg(unix)]
@@ -423,7 +429,7 @@ fn run_zed_input(context: StdinContext) {
             if is_shutdown_request(&raw) {
                 // The server's debugger stops with it; end its sessions
                 // first so the programs they launched stop too.
-                dap_relay::end_all_sessions(DEBUG_SHUTDOWN_TIMEOUT);
+                dap_relay::end_all_sessions(DEBUG_SHUTDOWN_REQUEST_TIMEOUT);
             }
             if answered_by_proxy(&context, &raw) {
                 continue;
@@ -1094,6 +1100,44 @@ mod tests {
 
     fn frame(value: &Value) -> Vec<u8> {
         encode_lsp(value).into_bytes()
+    }
+
+    #[test]
+    fn only_the_shutdown_request_is_one() {
+        let shutdown = json!({ "jsonrpc": "2.0", "id": 9, "method": "shutdown" });
+        assert!(is_shutdown_request(&frame(&shutdown)));
+        let command = json!({
+            "jsonrpc": "2.0", "id": 10, "method": "workspace/executeCommand",
+            "params": { "command": "shutdown" }
+        });
+        assert!(!is_shutdown_request(&frame(&command)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn processes_left_in_the_servers_group_are_stopped() {
+        use std::{io::BufRead, os::unix::process::CommandExt};
+
+        // A server that starts a helper and is then killed, as the proxy
+        // kills it when the editor is gone.
+        let mut server = Command::new("sh")
+            .args(["-c", "sleep 60 & echo started; wait"])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut started = String::new();
+        BufReader::new(server.stdout.take().unwrap())
+            .read_line(&mut started)
+            .unwrap();
+        server.kill().unwrap();
+        server.wait().unwrap();
+        let group = server.id() as libc::pid_t;
+        let group_exists = || unsafe { libc::killpg(group, 0) } == 0;
+        assert!(group_exists(), "the helper outlives the server");
+
+        stop_process_group(server.id());
+        assert!(!group_exists());
     }
 
     #[test]
