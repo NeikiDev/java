@@ -10,7 +10,9 @@
 //! answers alone, without waiting for it.
 //!
 //! These requests carry a position but not the text around it, so the text
-//! of open Java files is mirrored here.
+//! of open Java files is mirrored here. The same mirror gives the `TODO`
+//! comments that are added to the server's diagnostics
+//! ([`crate::todo_comments`]).
 //!
 //! Zed asks for code actions whenever the cursor rests, to decide whether to
 //! show the light bulb. The generated actions need the file's symbols from
@@ -39,6 +41,7 @@ use crate::{
     javadoc::{javadoc_at, Javadoc},
     output::Output,
     spring_data::{method_name_at, MethodName},
+    todo_comments::{Tags, TodoDiagnostics},
 };
 
 /// Marks the proxy's items in `data`, so their `completionItem/resolve` is
@@ -57,6 +60,7 @@ pub struct JavaFiles<W> {
     output: Output,
     documents: Documents,
     symbols: SymbolCache,
+    todo: Option<TodoDiagnostics>,
 }
 
 /// The server's `documentSymbol` result of each open Java file, kept until
@@ -164,7 +168,20 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
             output,
             documents: Documents::default(),
             symbols: SymbolCache::default(),
+            todo: None,
         }
+    }
+
+    /// Report the comment `tags` of open Java files as diagnostics. The
+    /// returned handle completes the server's answers; `None` without tags.
+    pub fn report_todo_comments(&mut self, tags: &[String]) -> Option<TodoDiagnostics> {
+        let tags = Tags::new(tags);
+        if tags.is_empty() {
+            return None;
+        }
+        let todo = TodoDiagnostics::new(tags, self.documents.clone());
+        self.todo = Some(todo.clone());
+        Some(todo)
     }
 
     /// Look at an editor message; returns whether the proxy answers it
@@ -187,11 +204,21 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
             track(&mut self.documents.lock().unwrap(), uri, message);
             let closed = method == Some("textDocument/didClose");
             self.symbols.changed(uri, closed);
+            if let Some(todo) = &self.todo {
+                todo.track(uri, message);
+            }
             return false;
         }
         match method {
             Some("textDocument/completion") => self.complete(uri, message),
             Some("textDocument/codeAction") => self.code_actions(uri, message),
+            Some("textDocument/diagnostic") => {
+                // The server answers; the tags are added to its answer.
+                if let Some(todo) = &self.todo {
+                    todo.request(uri, message);
+                }
+                false
+            }
             _ => false,
         }
     }
@@ -305,7 +332,8 @@ fn may_concern_java_text(incoming: &Incoming) -> bool {
     let mentions = |text: &str| incoming.mentions(text.as_bytes());
     let is_handled = mentions("\"textDocument/did")
         || mentions("\"textDocument/completion\"")
-        || mentions("\"textDocument/codeAction\"");
+        || mentions("\"textDocument/codeAction\"")
+        || mentions("\"textDocument/diagnostic\"");
     let is_foreign = mentions(LIBRARY_SOURCES_DIR) || mentions(DECOMPILED_DIR);
     mentions(".java\"") && is_handled && !is_foreign
 }
@@ -784,9 +812,11 @@ mod tests {
         let hover = br#"{"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///R.java"}}}"#;
         let xml = br#"{"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///pom.xml"}}}"#;
         let action = br#"{"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///R.java"}}}"#;
+        let diagnostic = br#"{"method":"textDocument/diagnostic","params":{"textDocument":{"uri":"file:///R.java"}}}"#;
         let concerns = |raw: &[u8]| may_concern_java_text(&Incoming::new(raw));
         assert!(concerns(completion));
         assert!(concerns(action));
+        assert!(concerns(diagnostic));
         assert!(!concerns(hover));
         assert!(!concerns(xml));
         // Files extracted from libraries belong to the server under
@@ -795,5 +825,30 @@ mod tests {
             r#"{{"method":"textDocument/completion","params":{{"textDocument":{{"uri":"file:///tmp/{LIBRARY_SOURCES_DIR}/x/R.java"}}}}}}"#
         );
         assert!(!concerns(library.as_bytes()));
+    }
+
+    #[test]
+    fn diagnostic_requests_go_to_the_server_and_get_the_todo_comments() {
+        let mut session = Session::start();
+        assert!(session.completions.report_todo_comments(&[]).is_none());
+        let todo = session
+            .completions
+            .report_todo_comments(&["TODO".to_string()])
+            .unwrap();
+        let uri = "file:///p/A.java";
+        assert!(!session.open(uri, "class A {} // TODO split\n"));
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "textDocument/diagnostic",
+            "params": { "textDocument": { "uri": uri } }
+        });
+        assert!(!session.editor_sends(request), "the server answers");
+
+        let mut answer =
+            json!({ "jsonrpc": "2.0", "id": 11, "result": { "kind": "full", "items": [] } });
+        assert!(todo.may_concern(encode_lsp(&answer).as_bytes()));
+        assert!(todo.complete(&mut answer));
+        assert_eq!(answer["result"]["items"][0]["message"], json!("TODO split"));
     }
 }

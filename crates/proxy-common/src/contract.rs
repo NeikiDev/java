@@ -54,6 +54,42 @@ impl ServerMode {
     }
 }
 
+/// Environment variable with the comment tags the IntelliJ proxy reports as
+/// diagnostics (`lsp.intellij.settings.todo_tags`), separated by commas.
+/// Unset means [`DEFAULT_TODO_TAGS`]; empty means none.
+pub const TODO_TAGS_ENV: &str = "JAVA_LSP_PROXY_TODO_TAGS";
+
+/// The comment tags reported when `todo_tags` is not set: the task tags
+/// Eclipse and JDTLS use by default.
+pub const DEFAULT_TODO_TAGS: &[&str] = &["TODO", "FIXME", "XXX"];
+
+/// Whether `tag` can be passed in [`TODO_TAGS_ENV`]: not empty, at most 32
+/// bytes, no whitespace and no comma.
+pub fn is_valid_todo_tag(tag: &str) -> bool {
+    !tag.is_empty() && tag.len() <= 32 && !tag.chars().any(|c| c.is_whitespace() || c == ',')
+}
+
+/// The [`TODO_TAGS_ENV`] value for `tags`, which must all be valid.
+pub fn todo_tags_env_value(tags: &[String]) -> String {
+    tags.join(",")
+}
+
+/// The tags a [`TODO_TAGS_ENV`] value names. Invalid entries are dropped.
+pub fn todo_tags_from_env_value(value: Option<&str>) -> Vec<String> {
+    match value {
+        None => DEFAULT_TODO_TAGS
+            .iter()
+            .map(|tag| tag.to_string())
+            .collect(),
+        Some(value) => value
+            .split(',')
+            .map(str::trim)
+            .filter(|tag| is_valid_todo_tag(tag))
+            .map(str::to_string)
+            .collect(),
+    }
+}
+
 /// Body of an HTTP POST to the proxy's side channel: an LSP request the proxy
 /// forwards to its server (or handles itself), answered with the server's
 /// JSON-RPC response.
@@ -93,5 +129,32 @@ mod tests {
             assert_eq!(ServerMode::from_env_value(Some(mode.env_value())), mode);
         }
         assert_eq!(ServerMode::from_env_value(None), ServerMode::Jdtls);
+    }
+
+    #[test]
+    fn todo_tags_round_trip_through_the_environment() {
+        let tags = vec!["TODO".to_string(), "@todo".to_string(), "HACK".to_string()];
+        let value = todo_tags_env_value(&tags);
+        assert_eq!(todo_tags_from_env_value(Some(&value)), tags);
+    }
+
+    #[test]
+    fn unset_todo_tags_mean_the_defaults_and_empty_means_none() {
+        assert_eq!(todo_tags_from_env_value(None), ["TODO", "FIXME", "XXX"]);
+        assert!(todo_tags_from_env_value(Some("")).is_empty());
+        assert_eq!(
+            todo_tags_from_env_value(Some("TODO,, ,FIXME")),
+            ["TODO", "FIXME"]
+        );
+    }
+
+    #[test]
+    fn validates_todo_tags() {
+        assert!(is_valid_todo_tag("TODO"));
+        assert!(is_valid_todo_tag("@todo"));
+        assert!(!is_valid_todo_tag(""));
+        assert!(!is_valid_todo_tag("TO DO"));
+        assert!(!is_valid_todo_tag("A,B"));
+        assert!(!is_valid_todo_tag(&"X".repeat(33)));
     }
 }

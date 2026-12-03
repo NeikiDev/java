@@ -26,6 +26,7 @@ mod spring_data;
 mod spring_properties;
 mod tcp;
 mod test_runner;
+mod todo_comments;
 mod user_temp;
 
 use completion_triggers::AddedTriggers;
@@ -39,7 +40,8 @@ use navigation_cache::Foreign;
 use output::Output;
 use pending::PendingResponses;
 use proxy_common::contract::{
-    sha1_hex, ServerMode, DECOMPILED_DIR, LIBRARY_SOURCES_DIR, SERVER_MODE_ENV,
+    sha1_hex, todo_tags_from_env_value, ServerMode, DECOMPILED_DIR, LIBRARY_SOURCES_DIR,
+    SERVER_MODE_ENV, TODO_TAGS_ENV,
 };
 use proxy_common::{
     contains_subslice, encode_lsp, file_uri_to_path, parse_lsp_content, raw_has_id, send_cancel,
@@ -60,6 +62,7 @@ use std::{
     },
     thread,
 };
+use todo_comments::TodoDiagnostics;
 
 /// How long a worker waits for the server to generate a class stub.
 const CLASS_STUB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -165,6 +168,8 @@ struct StdoutContext {
     /// IntelliJ mode: the characters the proxy adds to those that start
     /// completion.
     triggers: AddedTriggers,
+    /// IntelliJ mode: adds `TODO` comments to the server's diagnostics.
+    todo: Option<TodoDiagnostics>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,6 +298,14 @@ fn main() {
     let latest_workspace_job = Arc::new(Mutex::new(None::<u64>));
     let triggers = AddedTriggers::default();
 
+    let mut java = (server_mode() == ServerMode::Intellij)
+        .then(|| JavaFiles::new(http_channel.clone(), output.clone()));
+    let todo = java.as_mut().and_then(|java| {
+        let tags = todo_tags_from_env_value(env::var(TODO_TAGS_ENV).ok().as_deref());
+        lsp_info!("TODO comments reported as diagnostics: {tags:?}");
+        java.report_todo_comments(&tags)
+    });
+
     // --- Thread 1: Zed stdin -> JDTLS stdin ---
     let stdin_context = StdinContext {
         writer: Arc::clone(&child_stdin),
@@ -312,8 +325,7 @@ fn main() {
             )
         }),
         maven: (server_mode() == ServerMode::Intellij).then(|| MavenPom::new(output.clone())),
-        java: (server_mode() == ServerMode::Intellij)
-            .then(|| JavaFiles::new(http_channel.clone(), output.clone())),
+        java,
         triggers: triggers.clone(),
     };
     // The stdio threads wake the main thread when they end, so it does not
@@ -337,6 +349,7 @@ fn main() {
         latest_workspace: Arc::clone(&latest_workspace_job),
         library,
         triggers,
+        todo,
     };
     let waker = main_thread;
     let stdout_thread = thread::spawn(move || {
@@ -856,7 +869,9 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     let has_nav_link = navigation_links::may_contain_links(&raw);
     let has_completions = completions::may_be_completions(&raw);
     let declares_triggers = completion_triggers::may_declare(&raw);
-    if !has_id && !has_jar_uri && !has_nav_link && !has_completions && !declares_triggers {
+    let todo = context.todo.as_ref().filter(|todo| todo.may_concern(&raw));
+    let is_plain = !has_id && !has_jar_uri && !has_nav_link && !has_completions;
+    if is_plain && !declares_triggers && todo.is_none() {
         return OutputRoute::Raw(raw);
     }
     let Some(message) = parse_lsp_content(&raw) else {
@@ -872,6 +887,7 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     };
     let mut changed = declares_triggers && context.triggers.add_to(&mut message);
     changed |= has_completions && completions::demote_unlikely_types(&mut message);
+    changed |= todo.is_some_and(|todo| todo.complete(&mut message));
     let raw = if changed {
         encode_lsp(&message).into_bytes()
     } else {
@@ -1145,6 +1161,7 @@ mod tests {
                 latest_workspace: Arc::clone(&self.latest_workspace),
                 library: None,
                 triggers: AddedTriggers::default(),
+                todo: None,
             }
         }
     }
@@ -1383,6 +1400,44 @@ mod tests {
         assert_eq!(
             route_intellij_output(&context, frame(&completion)),
             OutputRoute::Raw(frame(&completion))
+        );
+    }
+
+    #[test]
+    fn intellij_output_router_adds_todo_comments_to_diagnostics() {
+        let fixture = RoutingFixture::new();
+        let documents = documents::Documents::default();
+        let todo = TodoDiagnostics::new(
+            todo_comments::Tags::new(&["TODO".to_string()]),
+            documents.clone(),
+        );
+        let mut context = fixture.stdout_context();
+        context.todo = Some(todo.clone());
+        let uri = "file:///p/A.java";
+        let did_open = json!({
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "version": 1, "text": "// TODO later\n" } }
+        });
+        documents::track(&mut documents.lock().unwrap(), uri, &did_open);
+        todo.track(uri, &did_open);
+        todo.request(
+            uri,
+            &json!({ "id": 5, "method": "textDocument/diagnostic", "params": { "textDocument": { "uri": uri } } }),
+        );
+
+        let answer =
+            json!({ "jsonrpc": "2.0", "id": 5, "result": { "kind": "full", "items": [] } });
+        let OutputRoute::Raw(raw) = route_intellij_output(&context, frame(&answer)) else {
+            panic!("expected a frame");
+        };
+        let routed = parse_lsp_content(&raw).unwrap();
+        assert_eq!(routed["result"]["items"][0]["message"], json!("TODO later"));
+
+        // Other server messages pass through untouched.
+        let hover = json!({ "jsonrpc": "2.0", "id": 6, "result": { "contents": "x" } });
+        assert_eq!(
+            route_intellij_output(&context, frame(&hover)),
+            OutputRoute::Raw(frame(&hover))
         );
     }
 

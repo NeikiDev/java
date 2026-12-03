@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use proxy_common::{
-    contract::{DECOMPILED_DIR, LIBRARY_SOURCES_DIR, SERVER_MODE_ENV, ServerMode},
+    contract::{
+        DECOMPILED_DIR, LIBRARY_SOURCES_DIR, SERVER_MODE_ENV, ServerMode, TODO_TAGS_ENV,
+        is_valid_todo_tag, todo_tags_env_value,
+    },
     zed_file_uri,
 };
 use zed_extension_api::{
@@ -148,6 +151,9 @@ impl LanguageServer for IntellijServer {
             SERVER_MODE_ENV.to_string(),
             ServerMode::Intellij.env_value().to_string(),
         ));
+        if let Some(tags) = todo_tags(&configuration)? {
+            env.push((TODO_TAGS_ENV.to_string(), todo_tags_env_value(&tags)));
+        }
 
         Ok(zed::Command {
             command: proxy_path,
@@ -388,6 +394,28 @@ fn ca_certificates(configuration: &Option<Value>) -> zed::Result<Vec<String>> {
     })
 }
 
+/// `todo_tags`: the comment tags the proxy reports as diagnostics. `None`
+/// when not set, so the proxy uses its defaults; `[]` turns them off.
+fn todo_tags(configuration: &Option<Value>) -> zed::Result<Option<Vec<String>>> {
+    let Some(value) = configuration
+        .as_ref()
+        .and_then(|configuration| configuration.get("todo_tags"))
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    let tags: Vec<String> = serde_json::from_value(value.clone()).map_err(|err| {
+        format!("`lsp.intellij.settings.todo_tags` must be a list of strings: {err}")
+    })?;
+    if let Some(invalid) = tags.iter().find(|tag| !is_valid_todo_tag(tag)) {
+        return Err(format!(
+            "Invalid tag \"{invalid}\" in `lsp.intellij.settings.todo_tags`: a tag must not be \
+             empty, longer than 32 characters, or contain spaces or commas"
+        ));
+    }
+    Ok(Some(tags))
+}
+
 /// Environment the official VS Code extension sets for the server.
 fn launch_env(
     configuration: &Option<Value>,
@@ -617,6 +645,27 @@ mod tests {
 
         let env = launch_env(&None, Some("-Dproxy=1".to_string()), None).unwrap();
         assert_eq!(env, vec![("IJ_JAVA_OPTIONS".into(), "-Dproxy=1".into())]);
+    }
+
+    #[test]
+    fn todo_tags_are_a_list_of_valid_tags() {
+        assert_eq!(todo_tags(&None).unwrap(), None);
+        assert_eq!(
+            todo_tags(&Some(json!({ "todo_tags": null }))).unwrap(),
+            None
+        );
+        assert_eq!(
+            todo_tags(&Some(json!({ "todo_tags": ["TODO", "HACK"] }))).unwrap(),
+            Some(vec!["TODO".to_string(), "HACK".to_string()])
+        );
+        assert_eq!(
+            todo_tags(&Some(json!({ "todo_tags": [] }))).unwrap(),
+            Some(Vec::new())
+        );
+        assert!(todo_tags(&Some(json!({ "todo_tags": "TODO" }))).is_err());
+        assert!(todo_tags(&Some(json!({ "todo_tags": ["TO DO"] }))).is_err());
+        assert!(todo_tags(&Some(json!({ "todo_tags": ["A,B"] }))).is_err());
+        assert!(todo_tags(&Some(json!({ "todo_tags": [""] }))).is_err());
     }
 
     #[test]
