@@ -13,9 +13,10 @@
 //! - editor → adapter: paths inside the library cache become their `jar:` URI
 //!   again (e.g. breakpoints set in an extracted library source).
 //!
-//! It also colors the text of `output` events (see [`console_colors`]), which
-//! Zed would otherwise draw in the muted text color. Other messages without a
-//! `source` are forwarded byte for byte.
+//! It also links the stack frames in `output` events to their files (see
+//! [`stack_trace_links`]) and colors the text of those events (see
+//! [`console_colors`]), which Zed would otherwise draw in the muted text
+//! color. Other messages without a `source` are forwarded byte for byte.
 
 use std::{
     io::{self, Write},
@@ -32,7 +33,10 @@ use std::{
 use proxy_common::{contains_subslice, encode_lsp, file_uri_to_path, parse_lsp_content, LspReader};
 use serde_json::Value;
 
-use crate::{console_colors, json_walk, library_sources, lsp_info, lsp_warn, tcp};
+use crate::{
+    console_colors, json_walk, library_sources, lsp_info, lsp_warn,
+    stack_trace_links::StackTraceLinks, tcp,
+};
 
 /// How long the relay waits for the editor to connect, first and again after
 /// the last session ended (Zed restarts a session by reconnecting).
@@ -48,13 +52,23 @@ const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 pub fn start(
     adapter_port: u16,
     reopen: impl FnMut() -> io::Result<u16> + Send + 'static,
+    links: Option<StackTraceLinks>,
 ) -> io::Result<u16> {
     let listener = tcp::bind_loopback()?;
     let port = listener.local_addr()?.port();
     thread::Builder::new()
         .name("intellij-dap-relay".into())
         .spawn(move || {
-            if let Err(error) = serve(listener, adapter_port, reopen, ACCEPT_TIMEOUT, &ACTIVE) {
+            let links = links.map(Arc::new);
+            let relay = serve(
+                listener,
+                adapter_port,
+                reopen,
+                ACCEPT_TIMEOUT,
+                &ACTIVE,
+                links,
+            );
+            if let Err(error) = relay {
                 lsp_warn!("IntelliJ debug relay ended: {error}");
             }
         })?;
@@ -67,16 +81,17 @@ fn serve(
     mut reopen: impl FnMut() -> io::Result<u16>,
     idle_timeout: Duration,
     registry: &'static Registry,
+    links: Option<Arc<StackTraceLinks>>,
 ) -> io::Result<()> {
     let sessions = Arc::new(Sessions::new());
     let keep_listening = || sessions.keep_listening(idle_timeout);
     let Some(first) = tcp::accept_while(&listener, keep_listening)? else {
         return Ok(());
     };
-    spawn_session(first, adapter_port, &sessions, registry)?;
+    spawn_session(first, adapter_port, &sessions, registry, &links)?;
     while let Some(editor) = tcp::accept_while(&listener, keep_listening)? {
         match reopen() {
-            Ok(port) => spawn_session(editor, port, &sessions, registry)?,
+            Ok(port) => spawn_session(editor, port, &sessions, registry, &links)?,
             Err(error) => {
                 lsp_warn!("IntelliJ debug relay cannot restart the session: {error}");
                 let _ = editor.shutdown(Shutdown::Both);
@@ -121,15 +136,17 @@ fn spawn_session(
     adapter_port: u16,
     sessions: &Arc<Sessions>,
     registry: &'static Registry,
+    links: &Option<Arc<StackTraceLinks>>,
 ) -> io::Result<()> {
     let sessions = Arc::clone(sessions);
+    let links = links.clone();
     sessions.begin();
     let spawned = thread::Builder::new()
         .name("intellij-dap-session".into())
         .spawn({
             let sessions = Arc::clone(&sessions);
             move || {
-                if let Err(error) = relay_session(editor, adapter_port, registry) {
+                if let Err(error) = relay_session(editor, adapter_port, registry, links) {
                     lsp_warn!("IntelliJ debug session relay ended: {error}");
                 }
                 sessions.end();
@@ -145,6 +162,7 @@ fn relay_session(
     editor: TcpStream,
     adapter_port: u16,
     registry: &'static Registry,
+    links: Option<Arc<StackTraceLinks>>,
 ) -> io::Result<()> {
     editor.set_nonblocking(false)?;
     let adapter = TcpStream::connect(("localhost", adapter_port))?;
@@ -161,7 +179,7 @@ fn relay_session(
             session.end_debuggee(DISCONNECT_TIMEOUT);
             result
         },
-        || pump_to_editor(&adapter, &editor, &session),
+        || pump_to_editor(&adapter, &editor, &session, links.as_deref()),
     )
 }
 
@@ -371,7 +389,7 @@ fn pump_to_adapter(editor: &TcpStream, session: &Session) -> io::Result<()> {
             ));
         }
         session.editor_request(&raw);
-        let out = rewrite_message(raw, Direction::ToAdapter);
+        let out = rewrite_message(raw, Direction::ToAdapter, None);
         session.write_to_adapter(&out)?;
     }
     Ok(())
@@ -384,6 +402,7 @@ fn pump_to_editor(
     adapter: &TcpStream,
     mut editor: &TcpStream,
     session: &Session,
+    links: Option<&StackTraceLinks>,
 ) -> io::Result<()> {
     let mut reader = LspReader::new(io::BufReader::new(adapter));
     let mut editor_open = true;
@@ -400,7 +419,7 @@ fn pump_to_editor(
         if !editor_open || answered == Some(true) {
             continue;
         }
-        let out = rewrite_message(raw, Direction::ToEditor);
+        let out = rewrite_message(raw, Direction::ToEditor, links);
         if editor
             .write_all(&out)
             .and_then(|()| editor.flush())
@@ -425,7 +444,7 @@ fn is_dap_frame(raw: &[u8]) -> bool {
 /// Rewrites a `Source.path`, given the library cache root.
 type PathRewrite = fn(&str, Option<&Path>) -> Option<String>;
 
-fn rewrite_message(raw: Vec<u8>, direction: Direction) -> Vec<u8> {
+fn rewrite_message(raw: Vec<u8>, direction: Direction, links: Option<&StackTraceLinks>) -> Vec<u8> {
     let (marker, rewrite): (&[u8], PathRewrite) = match direction {
         Direction::ToEditor => (b"\"source", editor_path),
         Direction::ToAdapter => (
@@ -442,7 +461,13 @@ fn rewrite_message(raw: Vec<u8>, direction: Direction) -> Vec<u8> {
     let Some(mut message) = parse_lsp_content(&raw) else {
         return raw;
     };
-    let mut changed = may_be_output && colorize_output(&mut message);
+    let mut changed = false;
+    if may_be_output && is_output_event(&message) {
+        if let Some(links) = links {
+            changed |= link_stack_frames(&mut message, links);
+        }
+        changed |= colorize_output(&mut message);
+    }
     if has_sources {
         let root = library_sources::cache_root();
         changed |= rewrite_sources(&mut message, &mut |path| rewrite(path, root));
@@ -454,11 +479,30 @@ fn rewrite_message(raw: Vec<u8>, direction: Direction) -> Vec<u8> {
     }
 }
 
-/// Give the text of an `output` event a readable color (see [`console_colors`]).
-fn colorize_output(message: &mut Value) -> bool {
-    if message["type"] != "event" || message["event"] != "output" {
+fn is_output_event(message: &Value) -> bool {
+    message["type"] == "event" && message["event"] == "output"
+}
+
+/// Link the stack frames of an `output` event (see [`stack_trace_links`]).
+fn link_stack_frames(message: &mut Value, links: &StackTraceLinks) -> bool {
+    let body = &mut message["body"];
+    if body["category"] == "telemetry" {
         return false;
     }
+    let Some(Value::String(output)) = body.get_mut("output") else {
+        return false;
+    };
+    match links.link(output) {
+        Some(linked) => {
+            *output = linked;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Give the text of an `output` event a readable color (see [`console_colors`]).
+fn colorize_output(message: &mut Value) -> bool {
     let body = &mut message["body"];
     let category = body["category"].as_str().map(str::to_owned);
     let Some(Value::String(output)) = body.get_mut("output") else {
@@ -592,7 +636,7 @@ mod tests {
             "body": { "category": "stderr", "output": "boom\n" }
         }))
         .into_bytes();
-        let message = parse_lsp_content(&rewrite_message(raw, Direction::ToEditor)).unwrap();
+        let message = parse_lsp_content(&rewrite_message(raw, Direction::ToEditor, None)).unwrap();
         assert_eq!(message["body"]["output"], json!("\u{1b}[31mboom\n"));
 
         // Requests to the adapter that mention `"output"` stay as they are.
@@ -600,7 +644,29 @@ mod tests {
             "type": "request", "command": "evaluate", "arguments": { "expression": "\"output\"" }
         }))
         .into_bytes();
-        assert_eq!(rewrite_message(raw.clone(), Direction::ToAdapter), raw);
+        assert_eq!(
+            rewrite_message(raw.clone(), Direction::ToAdapter, None),
+            raw
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn stack_frames_in_output_events_are_linked_and_colored() {
+        let links = StackTraceLinks::new(Box::new(|lines| {
+            Some(vec![json!([{ "uri": "file:///p/App.java" }]); lines.len()])
+        }));
+        let raw = encode_lsp(&json!({
+            "type": "event", "event": "output",
+            "body": { "category": "stderr", "output": "\tat dev.App.main(App.java:3)\n" }
+        }))
+        .into_bytes();
+        let message =
+            parse_lsp_content(&rewrite_message(raw, Direction::ToEditor, Some(&links))).unwrap();
+        assert_eq!(
+            message["body"]["output"],
+            json!("\u{1b}[31m\tat dev.App.main(App.java:3) \u{1b}[90mzed://file/p/App.java:3\u{1b}[0m\u{1b}[31m\n")
+        );
     }
 
     #[test]
@@ -633,7 +699,7 @@ mod tests {
                 .unwrap();
         });
 
-        let relay_port = start(adapter_port, || Err(io::Error::other("no restart"))).unwrap();
+        let relay_port = start(adapter_port, || Err(io::Error::other("no restart")), None).unwrap();
         let editor = TcpStream::connect(("127.0.0.1", relay_port)).unwrap();
         let request = json!({ "seq": 1, "type": "request", "command": "stackTrace" });
         (&editor)
@@ -667,8 +733,12 @@ mod tests {
         };
         let first = fake_adapter("first");
         let mut second = Some(fake_adapter("second"));
-        let relay_port =
-            start(first, move || second.take().ok_or(io::Error::other("once"))).unwrap();
+        let relay_port = start(
+            first,
+            move || second.take().ok_or(io::Error::other("once")),
+            None,
+        )
+        .unwrap();
 
         for expected in ["first", "second"] {
             let editor = TcpStream::connect(("127.0.0.1", relay_port)).unwrap();
@@ -697,6 +767,7 @@ mod tests {
                 || Err(io::Error::other("no restart")),
                 Duration::from_millis(200),
                 &ACTIVE,
+                None,
             )
         });
 
@@ -761,6 +832,7 @@ mod tests {
                 || Err(io::Error::other("no restart")),
                 Duration::from_secs(1),
                 registry,
+                None,
             )
         });
         port
@@ -901,6 +973,6 @@ mod tests {
     fn unchanged_messages_are_forwarded_byte_for_byte() {
         let raw =
             encode_lsp(&json!({ "type": "event", "event": "stopped", "body": {} })).into_bytes();
-        assert_eq!(rewrite_message(raw.clone(), Direction::ToEditor), raw);
+        assert_eq!(rewrite_message(raw.clone(), Direction::ToEditor, None), raw);
     }
 }

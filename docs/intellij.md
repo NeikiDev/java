@@ -369,6 +369,22 @@ Zed arranges the debug panel by itself, and remembers the arrangement **per debu
 
 The **Terminal** tab shows the `build` task of `.zed/debug.json`. Frames and Variables stay empty until the program stops at a breakpoint.
 
+### Clickable stack traces
+
+Stack traces in the **Console** tab link to your code. Every line of a class from your project gets a dimmed link at its end:
+
+```text
+	at dev.example.demo.Boom.explode(Boom.java:17) zed://file/Users/me/demo/src/main/java/dev/example/demo/Boom.java:17
+```
+
+Hold `cmd` (`ctrl` on Linux) and click the link to open the file at that line.
+
+- The server finds the file of each frame (`jetbrains.stackTrace.resolve`), so classes with the same name in different modules end up in the right file.
+- Frames of the JDK and of libraries stay as they are, so long traces from Spring or Tomcat do not fill up with links.
+- Zed's console does not open plain file names, only URLs, so the link is a `zed://` URL. Zed hands it to the operating system, which passes it to the Zed app registered for `zed://`. With more than one Zed installed (for example Zed and Zed Preview), the file can open in the other one.
+- Not on Windows: a `zed://file` link cannot carry a drive letter path.
+- The server looks up each class once. While it is busy (for example indexing), output waits at most 2 seconds for it, and after 3 failed lookups in a row the links stay off until the next debug session.
+
 ## What works and what does not
 
 Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](../examples)).

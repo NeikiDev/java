@@ -34,11 +34,11 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | ✅ | `application.properties` and `application.yml`: completion of Spring Boot keys, go to definition on a key (properties) |
 | ✅ | Maven or Gradle import progress in the status bar |
 | ✅ | `pom.xml`: completion of `groupId`, `artifactId` and `version` from your local Maven repository, and of `${...}` properties |
+| ✅ | Clickable stack traces in the debug console: frames of your code link to the file and line |
 | ❌ | Refactorings that ask for a choice or for options (Extract method, Change signature, which import), and the list of conflicts before a rename |
 | ❌ | Typing input (`System.in`) into a program started with the debugger |
 | ❌ | Go to test, and from a test to the class it tests |
 | ❌ | Reload the project or clear the caches without restarting the server, and build errors shown in the status bar |
-| ❌ | Clickable stack traces that open the file and line |
 | ❌ | IntelliJ tools for the AI agent: find usages, refactorings, diagnostics, Spring and the debugger |
 | ❌ | Checksum check of the IntelliJ server download |
 
@@ -279,7 +279,6 @@ In the order we want to build them:
 | Go to test and back | `intellij/relatedTests` returns the tests of a class, or the class a test tests | Seen |
 | Reload the project, clear caches, build errors | `intellij/reloadWorkspace`, `intellij/workspaceImportStatus` (also asks which build tool to use when a project has more than one) and `intellij/importLog` with a "failed" flag | Partly: import progress is shown, the rest is seen |
 | Missing settings | `intellij.workspace.reloadOnBuildFileSave`, `intellij.bazel.projectview`, `intellij.bazel.build` | Seen |
-| Clickable stack traces | `jetbrains.stackTrace.patterns` (patterns for stack trace lines) and `jetbrains.stackTrace.resolve` (file and line of a frame) | Seen |
 | IntelliJ tools for the AI agent | 23 tools reachable through the server. JetBrains' extension also bundles an `ide` command line tool for agents: find symbol, usages, implementations, rename, move file, diagnostics, reformat, Spring beans, endpoints and config keys, and the debugger (stack, variables, evaluate) | Tried: the list of server tools is returned. Would need a bridge to a Zed context server |
 
 ### Ideas

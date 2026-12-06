@@ -10,12 +10,15 @@ use std::{
 };
 
 use crate::pending::PendingResponses;
+use crate::stack_trace_links::{Resolve, StackTraceLinks, RESOLVE_COMMAND};
 use proxy_common::contract::ProxyRequest;
 use proxy_common::{send_cancel, send_lsp};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long debug output waits for the server to place its stack frames.
+const STACK_TRACE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a client may take to send its request.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest request body accepted (the extension's requests are a few KB).
@@ -257,6 +260,7 @@ fn relay_debug_server<W: Write + Send + 'static>(
     let Some(adapter_port) = result_port(&response) else {
         return response;
     };
+    let links = StackTraceLinks::new(stack_trace_resolver(channel.clone()));
     let reopen = move || {
         let response = channel.send_request(
             "workspace/executeCommand".into(),
@@ -270,13 +274,29 @@ fn relay_debug_server<W: Write + Send + 'static>(
             ))
         })
     };
-    match crate::dap_relay::start(adapter_port, reopen) {
+    match crate::dap_relay::start(adapter_port, reopen, Some(links)) {
         Ok(relay_port) => response["result"] = relay_port.into(),
         Err(error) => {
             crate::lsp_warn!("Cannot start the debug relay, connecting directly: {error}");
         }
     }
     response
+}
+
+/// Resolves stack trace lines with the server, for [`StackTraceLinks`].
+fn stack_trace_resolver<W: Write + Send + 'static>(channel: LspChannel<W>) -> Resolve {
+    Box::new(move |lines| {
+        let params = serde_json::json!({
+            "command": RESOLVE_COMMAND,
+            "arguments": [{ "lines": lines }],
+        });
+        let response = channel.send_request(
+            "workspace/executeCommand".into(),
+            params,
+            STACK_TRACE_TIMEOUT,
+        );
+        response.get("result")?.as_array().cloned()
+    })
 }
 
 fn write_response(stream: &mut std::net::TcpStream, response: &Value) {

@@ -25,6 +25,7 @@ mod pending;
 mod query_methods;
 mod spring_data;
 mod spring_properties;
+mod stack_trace_links;
 mod tcp;
 mod test_runner;
 mod todo_comments;

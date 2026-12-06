@@ -47,5 +47,6 @@ Logs: `zed: open log` and, for the server, the language server log view
 - [ ] "Debug App (IntelliJ)" from `.zed/debug.json` works
 - [ ] Program output: compare both debug.json entries (`integratedTerminal` default vs `internalConsole`)
 - [ ] Restarting a debug session works
+- [ ] Stack traces: add `throw new IllegalStateException("boom");` at the end of `App.main` and debug App. In the Console tab, the `at dev.example.demo.App.main(App.java:…)` line ends with a dimmed `zed://file/…/App.java:…` link; cmd-click opens `App.java` at that line. JDK lines (`at java.base/…`) have no link
 - [ ] Gutter Debug on `GreeterTest.greetsByName` runs the single test
 - [ ] Gutter Debug on the parameterized test runs both cases
