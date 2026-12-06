@@ -12,9 +12,9 @@
 //! its command there.
 //!
 //! Zed asks for code actions whenever the cursor rests. The server's answer
-//! is kept for a few seconds per revision of a file: moving the cursor
-//! through a file asks the server once, and a test created meanwhile is
-//! still found soon after.
+//! is kept for a few seconds per class: moving the cursor through a file or
+//! typing in it asks the server once, and a test created meanwhile is still
+//! found soon after.
 
 use std::{
     collections::HashMap,
@@ -37,7 +37,7 @@ const RELATED_TESTS: &str = "intellij/relatedTests";
 /// The command of the proxy's code actions. The server does not know it.
 pub const OPEN_COMMAND: &str = "javaLspProxy.openRelatedTest";
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long an answer of the server is used for the same file revision.
+/// How long an answer of the server is used for the same class.
 const KEEP_FOR: Duration = Duration::from_secs(10);
 
 /// The server's answers, per file.
@@ -47,21 +47,27 @@ pub struct RelatedTests {
 }
 
 struct Cached {
-    revision: u64,
-    subject: Position,
+    class: String,
     fetched: Instant,
     answer: Arc<Value>,
+}
+
+/// The type the server is asked about.
+#[derive(Debug, PartialEq)]
+struct Subject<'a> {
+    name: &'a str,
+    /// Where its name starts.
+    position: Position,
 }
 
 impl RelatedTests {
     /// The code actions that open the tests of the class at the cursor of a
     /// `textDocument/codeAction` request with `params`, or the classes it
-    /// tests. `symbols` are those of the file `uri` at `revision`.
+    /// tests. `symbols` are those of the file `uri`.
     pub fn actions<W: Write>(
         &self,
         channel: &LspChannel<W>,
         uri: &str,
-        revision: u64,
         symbols: &Value,
         params: &Value,
     ) -> Vec<Value> {
@@ -69,24 +75,18 @@ impl RelatedTests {
             return Vec::new();
         }
         let cursor = params.pointer("/range/start").and_then(symbols::position);
-        let Some(subject) = subject_position(symbols, cursor) else {
+        let Some(subject) = subject(symbols, cursor) else {
             return Vec::new();
         };
-        let answer = self.fetch(channel, uri, revision, subject);
+        let answer = self.fetch(channel, uri, &subject);
         actions_for(&answer)
     }
 
-    fn fetch<W: Write>(
-        &self,
-        channel: &LspChannel<W>,
-        uri: &str,
-        revision: u64,
-        subject: Position,
-    ) -> Arc<Value> {
-        if let Some(answer) = self.cached(uri, revision, subject) {
+    fn fetch<W: Write>(&self, channel: &LspChannel<W>, uri: &str, subject: &Subject) -> Arc<Value> {
+        if let Some(answer) = self.cached(uri, subject.name) {
             return answer;
         }
-        let (line, character) = subject;
+        let (line, character) = subject.position;
         let mut response = channel.send_request(
             RELATED_TESTS.into(),
             json!({
@@ -96,28 +96,25 @@ impl RelatedTests {
             LOOKUP_TIMEOUT,
         );
         let answer = Arc::new(response["result"].take());
-        // Errors and timeouts are not kept: the next request asks again.
-        if answer.is_object() {
-            self.store(uri, revision, subject, Arc::clone(&answer));
-        }
+        // Errors and timeouts are kept too: the code actions wait for this
+        // answer, so a busy server is not asked again each time the cursor
+        // rests.
+        self.store(uri, subject.name, Arc::clone(&answer));
         answer
     }
 
-    fn cached(&self, uri: &str, revision: u64, subject: Position) -> Option<Arc<Value>> {
+    fn cached(&self, uri: &str, class: &str) -> Option<Arc<Value>> {
         let cache = self.cache.lock().unwrap();
         let cached = cache.get(uri)?;
-        let is_current = cached.revision == revision
-            && cached.subject == subject
-            && cached.fetched.elapsed() < KEEP_FOR;
+        let is_current = cached.class == class && cached.fetched.elapsed() < KEEP_FOR;
         is_current.then(|| Arc::clone(&cached.answer))
     }
 
-    fn store(&self, uri: &str, revision: u64, subject: Position, answer: Arc<Value>) {
+    fn store(&self, uri: &str, class: &str, answer: Arc<Value>) {
         let mut cache = self.cache.lock().unwrap();
         cache.retain(|_, cached| cached.fetched.elapsed() < KEEP_FOR);
         let cached = Cached {
-            revision,
-            subject,
+            class: class.to_string(),
             fetched: Instant::now(),
             answer,
         };
@@ -132,10 +129,10 @@ pub fn may_offer(params: &Value) -> bool {
     params.pointer("/context/only").is_none()
 }
 
-/// Where to ask the server. It looks for the outermost class at the
-/// position, so the start of the name of the type the cursor is in, or of
-/// the file's first type when the cursor is outside of them (on an import).
-fn subject_position(symbols: &Value, cursor: Option<Position>) -> Option<Position> {
+/// What to ask the server about. It looks for the outermost class at a
+/// position, so the type the cursor is in, or the file's first type when
+/// the cursor is outside of them (on an import).
+fn subject(symbols: &Value, cursor: Option<Position>) -> Option<Subject<'_>> {
     let types: Vec<&Value> = symbols
         .as_array()?
         .iter()
@@ -147,9 +144,11 @@ fn subject_position(symbols: &Value, cursor: Option<Position>) -> Option<Positio
             .find(|symbol| symbols::contains(symbol, cursor))
     });
     let subject = at_cursor.or(types.first())?;
-    subject
-        .pointer("/selectionRange/start")
-        .and_then(symbols::position)
+    let name_start = subject.pointer("/selectionRange/start")?;
+    Some(Subject {
+        name: symbols::name(subject)?,
+        position: symbols::position(name_start)?,
+    })
 }
 
 /// One code action per target of the server's answer that is a file.
@@ -188,23 +187,31 @@ pub fn open<W>(channel: &LspChannel<W>, output: &Output, incoming: &Incoming) ->
         return false;
     };
     let is_open = message["method"] == "workspace/executeCommand"
-        && message.pointer("/params/command") == Some(&json!(OPEN_COMMAND));
+        && message["params"]["command"] == OPEN_COMMAND;
     let Some(id) = message.get("id").filter(|_| is_open) else {
         return false;
     };
-    if let Some(target) = message.pointer("/params/arguments/0") {
+    if let Some(params) = show_document(&message["params"]["arguments"][0]) {
         output.send_value(&json!({
             "jsonrpc": "2.0",
             "id": channel.next_id("show"),
             "method": "window/showDocument",
-            "params": {
-                "uri": target["uri"],
-                "takeFocus": true,
-                "selection": target["range"]
-            }
+            "params": params
         }));
     }
     output.send_value(&json!({ "jsonrpc": "2.0", "id": id, "result": null }))
+}
+
+/// The `window/showDocument` parameters that open `target`. Only a file is
+/// opened, as only files are offered.
+fn show_document(target: &Value) -> Option<Value> {
+    let uri = target["uri"].as_str()?;
+    file_uri_to_path(uri)?;
+    let mut params = json!({ "uri": uri, "takeFocus": true });
+    if target["range"].is_object() {
+        params["selection"] = target["range"].clone();
+    }
+    Some(params)
 }
 
 /// Whether a raw server message may be the `initialize` result.
@@ -255,20 +262,62 @@ mod tests {
     #[test]
     fn the_server_is_asked_about_the_type_at_the_cursor_or_the_first_one() {
         let symbols = json!([type_symbol("Cart", 2, 5), type_symbol("Item", 7, 9)]);
+        let cart = Subject {
+            name: "Cart",
+            position: (2, 13),
+        };
+        let item = Subject {
+            name: "Item",
+            position: (7, 13),
+        };
         assert_eq!(
-            subject_position(&symbols, Some((8, 4))),
-            Some((7, 13)),
+            subject(&symbols, Some((8, 4))),
+            Some(item),
             "the cursor is in the second type"
         );
         assert_eq!(
-            subject_position(&symbols, Some((0, 0))),
-            Some((2, 13)),
+            subject(&symbols, Some((0, 0))).as_ref(),
+            Some(&cart),
             "the cursor is on the package line"
         );
-        assert_eq!(subject_position(&symbols, None), Some((2, 13)));
+        assert_eq!(subject(&symbols, None), Some(cart));
         let no_types = json!([{ "name": "x", "kind": symbols::FIELD }]);
-        assert_eq!(subject_position(&no_types, Some((0, 0))), None);
-        assert_eq!(subject_position(&Value::Null, Some((0, 0))), None);
+        assert_eq!(subject(&no_types, Some((0, 0))), None);
+        assert_eq!(subject(&Value::Null, Some((0, 0))), None);
+    }
+
+    #[test]
+    fn an_answer_is_kept_for_its_class() {
+        let related = RelatedTests::default();
+        let uri = "file:///p/Cart.java";
+        assert!(related.cached(uri, "Cart").is_none());
+        related.store(uri, "Cart", Arc::new(json!({ "isTest": true })));
+        assert_eq!(
+            related.cached(uri, "Cart").as_deref(),
+            Some(&json!({ "isTest": true }))
+        );
+        assert!(related.cached(uri, "Item").is_none(), "another class");
+        assert!(related.cached("file:///p/Item.java", "Cart").is_none());
+    }
+
+    #[test]
+    fn only_files_are_opened() {
+        let name = json!({ "start": position(3, 13), "end": position(3, 21) });
+        let uri = "file:///p/src/test/java/shop/CartTest.java";
+        assert_eq!(
+            show_document(&json!({ "uri": uri, "range": name })),
+            Some(json!({ "uri": uri, "takeFocus": true, "selection": name }))
+        );
+        assert_eq!(
+            show_document(&json!({ "uri": uri })),
+            Some(json!({ "uri": uri, "takeFocus": true }))
+        );
+        assert_eq!(
+            show_document(&json!({ "uri": "https://example.com/" })),
+            None
+        );
+        assert_eq!(show_document(&json!({ "uri": 3 })), None);
+        assert_eq!(show_document(&Value::Null), None);
     }
 
     #[test]

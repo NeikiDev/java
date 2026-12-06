@@ -180,7 +180,7 @@ Open the code actions menu (`cmd-.` on macOS, `ctrl-.` on Linux and Windows) any
 - A class without tests gets no action, and neither does a test whose tested class is not found.
 - The tests of the outermost class are looked up, also when the cursor is in a nested class. With the cursor above the class (on an import), the file's first class is used.
 - Zed has no "Go to test" command for extensions, so the proxy offers this in the code actions menu. It asks the server (`intellij/relatedTests`) and opens the file with `window/showDocument`.
-- The answer is kept for 10 seconds while the file does not change, so a test you just created can take that long to show up.
+- The answer is kept for 10 seconds, also while you type, so a test you just created can take that long to show up.
 - When the editor asks for one kind of action only (for example `source.organizeImports` on save), these actions are not added.
 
 ## Lombok

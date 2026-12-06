@@ -308,9 +308,7 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
                     let generated = scope.spawn(|| {
                         let symbols = symbols.fetch(&channel, &uri, revision);
                         let mut actions = code_generation::actions(&text, &uri, &symbols, &params);
-                        actions.extend(
-                            related_tests.actions(&channel, &uri, revision, &symbols, &params),
-                        );
+                        actions.extend(related_tests.actions(&channel, &uri, &symbols, &params));
                         actions
                     });
                     let response = channel.send_request(
@@ -700,7 +698,8 @@ mod tests {
             answer_code_action(&mut session, 1),
             ["textDocument/codeAction"]
         );
-        // A change makes the symbols stale.
+        // A change makes the symbols stale. The tests of the class are not
+        // looked up again.
         session.editor_sends(json!({
             "jsonrpc": "2.0",
             "method": "textDocument/didChange",
@@ -711,12 +710,30 @@ mod tests {
         }));
         assert!(session.editor_sends(code_action_request(uri, None)));
         assert_eq!(
-            answer_code_action(&mut session, 3),
-            [
-                "intellij/relatedTests",
-                "textDocument/codeAction",
-                "textDocument/documentSymbol"
-            ]
+            answer_code_action(&mut session, 2),
+            ["textDocument/codeAction", "textDocument/documentSymbol"]
+        );
+    }
+
+    #[test]
+    fn a_failed_lookup_of_the_tests_is_not_repeated_at_once() {
+        let uri = "file:///p/A.java";
+        let mut session = Session::start();
+        session.open(uri, "class A {\n    int x;\n}\n");
+        assert!(session.editor_sends(code_action_request(uri, None)));
+        for _ in 0..3 {
+            session.server_answers(|request| match request["method"].as_str() {
+                Some("intellij/relatedTests") => Value::Null,
+                Some("textDocument/documentSymbol") => class_a_symbols(),
+                Some("textDocument/codeAction") => json!([]),
+                other => panic!("unexpected request {other:?}"),
+            });
+        }
+        session.editor_receives();
+        assert!(session.editor_sends(code_action_request(uri, None)));
+        assert_eq!(
+            answer_code_action(&mut session, 1),
+            ["textDocument/codeAction"]
         );
     }
 
