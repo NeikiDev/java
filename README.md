@@ -34,8 +34,16 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | ✅ | `application.properties` and `application.yml`: completion of Spring Boot keys, go to definition on a key (properties) |
 | ✅ | Maven or Gradle import progress in the status bar |
 | ✅ | `pom.xml`: completion of `groupId`, `artifactId` and `version` from your local Maven repository, and of `${...}` properties |
+| ❌ | Refactorings that ask for a choice or for options (Extract method, Change signature, which import), and the list of conflicts before a rename |
+| ❌ | Typing input (`System.in`) into a program started with the debugger |
+| ❌ | Go to test, and from a test to the class it tests |
+| ❌ | Kotlin files |
+| ❌ | Reload the project or clear the caches without restarting the server, and build errors shown in the status bar |
+| ❌ | Clickable stack traces that open the file and line |
+| ❌ | IntelliJ tools for the AI agent: find usages, refactorings, diagnostics, Spring and the debugger |
+| ❌ | Checksum check of the IntelliJ server download |
 
-The full list and the reasons are in [docs/intellij.md](docs/intellij.md#what-works-and-what-does-not).
+❌ means planned but not built yet, see the [Roadmap](#roadmap). The full list and the reasons are in [docs/intellij.md](docs/intellij.md#what-works-and-what-does-not).
 
 ## Setup
 
@@ -258,19 +266,35 @@ All of them already switch to IntelliJ in their `.zed/settings.json`. Open one i
 
 ## Roadmap
 
-Ideas for what could come next. None of this is built yet. "Seen" means the server announces the feature (a bundled plugin, a command or a capability) but it has not been tried from Zed; "tried" means the command was called and returned useful data.
+None of this is built yet. "Seen" means the server or JetBrains' own VS Code extension (version 1.0.162) uses the feature, but it has not been tried from Zed. "Tried" means the command was called and returned useful data.
+
+### Planned
+
+In the order we want to build them:
+
+| Feature | What the server offers | Status |
+|---|---|---|
+| Refactorings with choices and options | Messages to the editor: pick one action (`intellij/chooseAction`), fill in options (`intellij/editOptions`), show conflicts (`intellij/showConflicts`). The server sends them only to an editor that announces them as experimental capabilities. JetBrains' extension also asks for code actions to be computed lazily (`lazyIntentions`) | Seen. The proxy announces none of them yet, so the server may hold back some refactorings |
+| Checksum of the server download | A `.sha256` file next to every server archive on `download.jetbrains.com`. The hash in Open VSX's `server-bundle.json` is only right for macOS on Apple Silicon | Tried: the files exist for every platform and match JetBrains' extension |
+| Input for debugged programs | `intellij/processInput` sends typed text to the program's `System.in` | Seen |
+| Go to test and back | `intellij/relatedTests` returns the tests of a class, or the class a test tests | Seen |
+| Kotlin files | A Kotlin plugin, Kotlin debug support and Kotlin inlay hint settings (`jetbrains.kotlin.hints.*`) | Seen. The extension attaches the server to Java, Properties, XML and YAML only |
+| Reload the project, clear caches, build errors | `intellij/reloadWorkspace`, `intellij/workspaceImportStatus` (also asks which build tool to use when a project has more than one) and `intellij/importLog` with a "failed" flag | Partly: import progress is shown, the rest is seen |
+| Missing settings | `intellij.workspace.reloadOnBuildFileSave`, `intellij.bazel.projectview`, `intellij.bazel.build` | Seen |
+| Clickable stack traces | `jetbrains.stackTrace.patterns` (patterns for stack trace lines) and `jetbrains.stackTrace.resolve` (file and line of a frame) | Seen |
+| IntelliJ tools for the AI agent | 23 tools reachable through the server. JetBrains' extension also bundles an `ide` command line tool for agents: find symbol, usages, implementations, rename, move file, diagnostics, reformat, Spring beans, endpoints and config keys, and the debugger (stack, variables, evaluate) | Tried: the list of server tools is returned. Would need a bridge to a Zed context server |
+
+### Ideas
 
 | Idea | What the server offers | Status |
 |---|---|---|
 | Values and hover in `application.properties` | Type, default value and the values set in the project for each key (`intellij.spring.boot.configValues`) | Tried: no list of allowed values, so only booleans and existing values could be offered |
-| Kotlin files | A Kotlin plugin and Kotlin debug support | Seen. The extension only attaches the server to Java and Properties |
 | More in `pom.xml` | Nothing: the server answers every request in a `pom.xml` with an empty result | Tried. Go to definition on a dependency and artifacts that are not in the local repository would have to be built in the proxy |
 | Spring XML files | An XML plugin | Seen |
 | Bazel projects | A Bazel plugin; the `intellij_bazel` debug adapter is already wired up | Seen, never tested with a Bazel project |
 | Run tests without the debugger, with results | Test discovery per file and module, used today only for the debug buttons | Tried for discovery. Zed has no test results view for extensions |
+| Test coverage | Coverage runs, used by JetBrains' extension | Seen. Zed has no coverage view |
 | Spring beans and endpoints | Lists of beans and HTTP endpoints with their locations (`intellij.spring.beans`, `intellij.spring.endpoints`) | Tried. Needs a place in Zed to show them |
-| Clickable stack traces | Commands that resolve a stack trace line to a file and line | Seen |
-| IntelliJ tools for the AI agent | 23 tools (run configurations and more) reachable through the server | Tried: the list is returned. Would need a bridge to a Zed context server |
 
 Want one of these, or something else? [Open an issue](https://github.com/NeikiDev/java/issues). Features the server itself lacks are better requested from JetBrains.
 
@@ -311,7 +335,7 @@ Then point the extension to it:
 | Download | Check |
 |---|---|
 | `java-lsp-proxy`, `gradle-lsp-bridge` | SHA-256 from [`release-checksums.json`](release-checksums.json), recorded by the release workflow |
-| IntelliJ server | Newest version over HTTPS. The version name is checked before it is used in a path or URL. |
+| IntelliJ server | Over HTTPS, the version that JetBrains' newest extension on Open VSX pins. The version name is checked before it is used in a path or URL. No checksum yet ([planned](#planned)) |
 | JDTLS, Lombok, JDK, java-debug, Java Test Runner, Gradle Language Server | Downloaded over HTTPS as in upstream, without a checksum |
 
 A download that does not match its checksum is deleted and not started. Restarting the language server downloads it again. A path you set yourself (`lsp_proxy_path`, `intellij_server_path` and others) is used as it is.
