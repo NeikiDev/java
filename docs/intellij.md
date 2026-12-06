@@ -380,10 +380,11 @@ Stack traces in the **Console** tab link to your code. Every line of a class fro
 Hold `cmd` (`ctrl` on Linux) and click the link to open the file at that line.
 
 - The server finds the file of each frame (`jetbrains.stackTrace.resolve`), so classes with the same name in different modules end up in the right file.
+- Logger output that puts the jar after the frame, like `(App.java:20) ~[classes/:na]` from Logback, is linked too.
 - Frames of the JDK and of libraries stay as they are, so long traces from Spring or Tomcat do not fill up with links.
 - Zed's console does not open plain file names, only URLs, so the link is a `zed://` URL. Zed hands it to the operating system, which passes it to the Zed app registered for `zed://`. With more than one Zed installed (for example Zed and Zed Preview), the file can open in the other one.
 - Not on Windows: a `zed://file` link cannot carry a drive letter path.
-- The server looks up each class once. While it is busy (for example indexing), output waits at most 2 seconds for it, and after 3 failed lookups in a row the links stay off until the next debug session.
+- The server looks up each class once. While it is busy (for example indexing), output waits at most 2 seconds for it, and after 3 failed lookups in a row the links stay off until you start the debugger again. Zed's restart button keeps them off, because it reconnects to the same debug session.
 
 ## What works and what does not
 

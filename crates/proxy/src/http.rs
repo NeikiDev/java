@@ -290,12 +290,15 @@ fn stack_trace_resolver<W: Write + Send + 'static>(channel: LspChannel<W>) -> Re
             "command": RESOLVE_COMMAND,
             "arguments": [{ "lines": lines }],
         });
-        let response = channel.send_request(
+        let mut response = channel.send_request(
             "workspace/executeCommand".into(),
             params,
             STACK_TRACE_TIMEOUT,
         );
-        response.get("result")?.as_array().cloned()
+        match response.get_mut("result")?.take() {
+            Value::Array(results) => Some(results),
+            _ => None,
+        }
     })
 }
 

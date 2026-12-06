@@ -13,7 +13,7 @@
 //! remembered for as long as the debug relay runs.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Mutex,
@@ -38,6 +38,10 @@ const MAX_FAILURES: usize = 3;
 /// Remembered classes; the cache starts over when it grows past this.
 const MAX_KNOWN: usize = 4096;
 
+/// Longer lines are not frames; this also bounds what the cache and a
+/// request to the server can hold of the program's output.
+const MAX_FRAME_BYTES: usize = 1024;
+
 pub struct StackTraceLinks {
     resolve: Resolve,
     /// Frame key → path of the project file, `None` for other frames.
@@ -59,6 +63,9 @@ impl StackTraceLinks {
     pub fn link(&self, output: &str) -> Option<String> {
         if cfg!(windows) {
             // `zed://file` URLs carry a Unix path; Zed would not open a drive path.
+            return None;
+        }
+        if !output.contains("at ") {
             return None;
         }
         let lines: Vec<&str> = output.split_inclusive('\n').collect();
@@ -91,20 +98,15 @@ impl StackTraceLinks {
         if self.failures.load(Ordering::Relaxed) >= MAX_FAILURES {
             return;
         }
-        let mut unknown: Vec<&Frame> = Vec::new();
-        {
-            let known = self.known.lock().unwrap();
-            for frame in frames {
-                if !known.contains_key(&frame.key) && !unknown.iter().any(|f| f.key == frame.key) {
-                    unknown.push(frame);
-                }
-            }
-        }
+        let unknown = self.unknown(frames);
         if unknown.is_empty() {
             return;
         }
         let lines: Vec<&str> = unknown.iter().map(|frame| frame.text).collect();
-        let Some(results) = (self.resolve)(&lines) else {
+        // An answer that is not one entry per line cannot be matched to the
+        // frames, and a wrong match would link a frame to another file.
+        let results = (self.resolve)(&lines).filter(|results| results.len() == lines.len());
+        let Some(results) = results else {
             self.failures.fetch_add(1, Ordering::Relaxed);
             return;
         };
@@ -113,10 +115,18 @@ impl StackTraceLinks {
         if known.len() + unknown.len() > MAX_KNOWN {
             known.clear();
         }
-        for (index, frame) in unknown.iter().enumerate() {
-            let locations = results.get(index).unwrap_or(&Value::Null);
+        for (frame, locations) in unknown.iter().zip(&results) {
             known.insert(frame.key.clone(), project_file(locations));
         }
+    }
+
+    /// The frames whose class is not known yet, one per class.
+    fn unknown<'a>(&self, frames: impl Iterator<Item = &'a Frame<'a>>) -> Vec<&'a Frame<'a>> {
+        let known = self.known.lock().unwrap();
+        let mut seen = HashSet::new();
+        frames
+            .filter(|frame| !known.contains_key(&frame.key) && seen.insert(frame.key.as_str()))
+            .collect()
     }
 }
 
@@ -124,7 +134,7 @@ impl StackTraceLinks {
 struct Frame<'a> {
     /// The class and its file, which decide where every frame of it lives.
     key: String,
-    /// The line without surrounding white space, as the server wants it.
+    /// The line from `at` to the closing parenthesis, as the server wants it.
     text: &'a str,
     /// The 1-based line number in the file.
     line: u32,
@@ -132,9 +142,15 @@ struct Frame<'a> {
 
 impl<'a> Frame<'a> {
     fn parse(line: &'a str) -> Option<Self> {
+        if line.len() > MAX_FRAME_BYTES {
+            return None;
+        }
         let text = line.trim();
         let call = text.strip_prefix("at ")?.trim_start();
-        let (method, location) = call.strip_suffix(')')?.split_once('(')?;
+        // Loggers may add the jar after the frame: `(App.java:20) ~[classes/:na]`.
+        let (method, rest) = call.split_once('(')?;
+        let (location, _) = rest.split_once(')')?;
+        let text = &text[..text.len() - rest.len() + location.len() + 1];
         let (file, number) = location.rsplit_once(':')?;
         let line = number.parse().ok()?;
         // `java.base/java.util.Objects.requireNonNull`, `app//dev.example.App.main`
@@ -157,7 +173,9 @@ fn project_file(locations: &Value) -> Option<String> {
         .as_array()?
         .iter()
         .filter_map(|location| location["uri"].as_str())
-        .find_map(file_uri_to_path)
+        .filter_map(file_uri_to_path)
+        // `file://host/…` gives a relative path, which would not make a URL.
+        .find(|path| path.is_absolute())
         .map(|path| path.to_string_lossy().into_owned())
 }
 
@@ -293,5 +311,52 @@ mod tests {
         assert!(Frame::parse("at main(App.java:1)").is_none());
         assert!(Frame::parse("Caused by: java.lang.RuntimeException: at x(A.java:1)").is_none());
         assert!(Frame::parse("\tat dev.example.App.run(App.java)").is_none());
+        let long = format!(
+            "at dev.example.{}.run(App.java:1)",
+            "A".repeat(MAX_FRAME_BYTES)
+        );
+        assert!(Frame::parse(&long).is_none());
+    }
+
+    #[test]
+    fn a_frame_followed_by_its_jar_is_linked() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let lines = Arc::clone(&asked);
+        let links = StackTraceLinks::new(Box::new(move |asked| {
+            lines
+                .lock()
+                .unwrap()
+                .extend(asked.iter().map(|line| line.to_string()));
+            Some(vec![json!([location("file:///p/App.java")]); asked.len()])
+        }));
+        assert_eq!(
+            links.link("\tat dev.example.App.main(App.java:20) ~[classes/:na]\n").unwrap(),
+            "\tat dev.example.App.main(App.java:20) ~[classes/:na] \u{1b}[90mzed://file/p/App.java:20\u{1b}[0m\n"
+        );
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["at dev.example.App.main(App.java:20)"]
+        );
+    }
+
+    #[test]
+    fn answers_that_do_not_match_the_lines_are_not_used() {
+        let short = StackTraceLinks::new(Box::new(|_| {
+            Some(vec![json!([location("file:///p/Greeter.java")])])
+        }));
+        let output = "\tat dev.example.App.main(App.java:20)\n\
+                      \tat dev.example.Greeter.greet(Greeter.java:7)\n";
+        assert_eq!(short.link(output), None);
+
+        let remote = StackTraceLinks::new(Box::new(|lines| {
+            Some(vec![
+                json!([location("file://host/p/App.java")]);
+                lines.len()
+            ])
+        }));
+        assert_eq!(
+            remote.link("\tat dev.example.App.main(App.java:20)\n"),
+            None
+        );
     }
 }
