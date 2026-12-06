@@ -231,7 +231,7 @@ impl<'a> Class<'a> {
             methods: of_kind(symbols::METHOD).filter_map(symbols::name).collect(),
             types: members
                 .iter()
-                .filter(|member| symbols::kind(member).is_some_and(is_type_kind))
+                .filter(|member| symbols::kind(member).is_some_and(symbols::is_type_kind))
                 .filter_map(symbols::name)
                 .collect(),
             constructors: of_kind(symbols::CONSTRUCTOR).map(symbols::detail).collect(),
@@ -395,16 +395,9 @@ fn imports(code: &str) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-fn is_type_kind(kind: u64) -> bool {
-    matches!(
-        kind,
-        symbols::CLASS | symbols::ENUM | symbols::INTERFACE | symbols::RECORD
-    )
-}
-
 fn innermost_type(symbols: &[Value], cursor: Position) -> Option<&Value> {
     let is_type = |symbol: &&Value| {
-        let is_type = symbols::kind(symbol).is_some_and(is_type_kind);
+        let is_type = symbols::kind(symbol).is_some_and(symbols::is_type_kind);
         is_type && symbols::contains(symbol, cursor)
     };
     let outer = symbols.iter().find(is_type)?;

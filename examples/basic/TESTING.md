@@ -39,6 +39,10 @@ Logs: `zed: open log` and, for the server, the language server log view
 - [ ] Go to definition on `List.of` opens JDK source (read-only file)
 - [ ] Go to definition on `GsonBuilder` opens Gson source (needs the sources jar)
 - [ ] Links in hover docs open in Zed
+- [ ] Code actions (cmd-.) anywhere in `Greeter.java`, also on the `package` line, offer "Go to test GreeterTest", which opens `GreeterTest.java`
+- [ ] Code actions in `GreeterTest.java` offer "Go to tested class Greeter", which opens `Greeter.java`
+- [ ] `Person.java` has no test: no "Go to test" action
+- [ ] Create `src/test/java/dev/example/demo/PersonTest.java` with an empty class: within 10 seconds, `Person.java` offers "Go to test PersonTest"
 
 ## Debugging
 - [ ] Breakpoint in `App.main`, gutter Debug button stops there

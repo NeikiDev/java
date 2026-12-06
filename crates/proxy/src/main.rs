@@ -23,6 +23,7 @@ mod navigation_links;
 mod output;
 mod pending;
 mod query_methods;
+mod related_tests;
 mod spring_data;
 mod spring_properties;
 mod stack_trace_links;
@@ -484,7 +485,7 @@ fn run_zed_input(context: StdinContext) {
                 // first so the programs they launched stop too.
                 dap_relay::end_all_sessions(DEBUG_SHUTDOWN_REQUEST_TIMEOUT);
             }
-            if import_progress::is_create_response(&raw) || answered_by_proxy(&context, &raw) {
+            if answers_proxy_request(&raw) || answered_by_proxy(&context, &raw) {
                 continue;
             }
             match route_intellij_input(raw) {
@@ -512,6 +513,18 @@ fn run_zed_input(context: StdinContext) {
         }
     }
     context.alive.store(false, Ordering::Relaxed);
+}
+
+/// Whether a raw editor message answers a request of the proxy (to create a
+/// progress, to show a document), which the server must not see.
+fn answers_proxy_request(raw: &[u8]) -> bool {
+    contains_subslice(raw, OWNED_ID_MARKER.as_bytes())
+        && parse_lsp_content(raw).is_some_and(|message| {
+            message.get("method").is_none()
+                && message["id"]
+                    .as_str()
+                    .is_some_and(|id| id.contains(OWNED_ID_MARKER))
+        })
 }
 
 /// IntelliJ mode: whether one of the proxy's own completion providers
@@ -867,7 +880,7 @@ fn route_intellij_input(raw: Vec<u8>) -> IntellijInput {
 
 /// Server → editor: answer proxy-injected HTTP requests, replace `jar:`
 /// library URIs with extracted `file://` copies Zed can open, and add the
-/// proxy's trigger characters to the server's.
+/// proxy's trigger characters and commands to the server's.
 fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     if let Some(route) = route_import_progress(context, &raw) {
         return route;
@@ -879,9 +892,10 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     let has_nav_link = navigation_links::may_contain_links(&raw);
     let has_completions = completions::may_be_completions(&raw);
     let declares_triggers = completion_triggers::may_declare(&raw);
+    let declares_commands = related_tests::may_declare(&raw);
     let todo = context.todo.as_ref().filter(|todo| todo.may_concern(&raw));
     let is_plain = !has_id && !has_jar_uri && !has_nav_link && !has_completions;
-    if is_plain && !declares_triggers && todo.is_none() {
+    if is_plain && !declares_triggers && !declares_commands && todo.is_none() {
         return OutputRoute::Raw(raw);
     }
     let Some(message) = parse_lsp_content(&raw) else {
@@ -896,6 +910,7 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
         message
     };
     let mut changed = declares_triggers && context.triggers.add_to(&mut message);
+    changed |= declares_commands && related_tests::declare_command(&mut message);
     changed |= has_completions && completions::demote_unlikely_types(&mut message);
     changed |= todo.is_some_and(|todo| todo.complete(&mut message));
     let raw = if changed {
@@ -1238,21 +1253,39 @@ mod tests {
     }
 
     #[test]
-    fn intellij_capabilities_get_the_proxys_trigger_characters() {
+    fn intellij_capabilities_get_the_proxys_trigger_characters_and_commands() {
         let fixture = RoutingFixture::new();
         let context = fixture.stdout_context();
         let initialize = json!({ "jsonrpc": "2.0", "id": 0, "result": { "capabilities": {
-            "completionProvider": { "triggerCharacters": ["."] }
+            "completionProvider": { "triggerCharacters": ["."] },
+            "executeCommandProvider": { "commands": ["start_debug_server"] }
         } } });
         // Passed on at once, not queued behind library jobs.
         let OutputRoute::Raw(raw) = route_intellij_output(&context, frame(&initialize)) else {
             panic!("the initialize result is passed on at once");
         };
-        let routed = parse_lsp_content(&raw).unwrap();
+        let capabilities = &parse_lsp_content(&raw).unwrap()["result"]["capabilities"];
         assert_eq!(
-            routed["result"]["capabilities"]["completionProvider"]["triggerCharacters"],
+            capabilities["completionProvider"]["triggerCharacters"],
             json!([".", "*"])
         );
+        assert_eq!(
+            capabilities["executeCommandProvider"]["commands"],
+            json!(["start_debug_server", related_tests::OPEN_COMMAND])
+        );
+    }
+
+    #[test]
+    fn only_answers_to_the_proxys_requests_are_held_back() {
+        let progress = json!({ "jsonrpc": "2.0", "id": "abc-proxy-progress-1", "result": null });
+        assert!(answers_proxy_request(&frame(&progress)));
+        let shown =
+            json!({ "jsonrpc": "2.0", "id": "abc-proxy-show-2", "result": { "success": true } });
+        assert!(answers_proxy_request(&frame(&shown)));
+        let request = json!({ "jsonrpc": "2.0", "id": 4, "method": "x", "params": "-proxy-" });
+        assert!(!answers_proxy_request(&frame(&request)));
+        let other = json!({ "jsonrpc": "2.0", "id": 4, "result": "-proxy-" });
+        assert!(!answers_proxy_request(&frame(&other)));
     }
 
     #[test]

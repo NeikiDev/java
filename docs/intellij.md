@@ -33,7 +33,8 @@ Zed  ──LSP──>  java-lsp-proxy  ──LSP──>  intellij-server
                   │  Maven dependencies, new-file templates and
                   │  Javadoc comments itself
                   ├─ adds code actions that generate getters, setters,
-                  │  constructors, equals() and hashCode()
+                  │  constructors, equals() and hashCode(), and that
+                  │  go to a class's tests and back
                   ├─ adds TODO comments to the diagnostics
                   └─ relays the debugger and fixes its source paths
 ```
@@ -165,6 +166,22 @@ The new members are added at the end of the class the cursor is in, indented lik
 - What Lombok writes is not generated again, see [Lombok](#lombok).
 
 The server offers only "Generate toString()". For the rest the proxy asks the server for the class's fields, methods and constructors and writes the members itself. They always cover all fields; there is no dialog to pick some of them. When the editor asks for one kind of action only (for example `source.organizeImports` on save), the generated ones are not added.
+
+## Go to test
+
+Open the code actions menu (`cmd-.` on macOS, `ctrl-.` on Linux and Windows) anywhere in a class:
+
+| Action | Opens |
+|---|---|
+| Go to test CustomerServiceTest | A test of the class. There is one action for each test the server finds |
+| Go to tested class CustomerService | In a test: the class it tests |
+
+- The server finds them the way IntelliJ IDEA's "Go to Test" does, mostly by the class names.
+- A class without tests gets no action, and neither does a test whose tested class is not found.
+- The tests of the outermost class are looked up, also when the cursor is in a nested class. With the cursor above the class (on an import), the file's first class is used.
+- Zed has no "Go to test" command for extensions, so the proxy offers this in the code actions menu. It asks the server (`intellij/relatedTests`) and opens the file with `window/showDocument`.
+- The answer is kept for 10 seconds while the file does not change, so a test you just created can take that long to show up.
+- When the editor asks for one kind of action only (for example `source.organizeImports` on save), these actions are not added.
 
 ## Lombok
 
@@ -398,6 +415,7 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 - Quick fixes and code actions
 - Snippets in code (`sout`, `fori`, `psvm`, ...) and templates for a new file (`class`, `record`, ...), see [Snippets and new files](#snippets-and-new-files)
 - Code actions that generate getters, setters, constructors, `equals()` and `hashCode()` and a builder, see [Generating code](#generating-code)
+- Go to test and back to the tested class from the code actions menu, see [Go to test](#go-to-test)
 - Javadoc after `/**`, with `@param`, `@return` and `@throws`, see [Javadoc](#javadoc)
 - Hover documentation, go to definition, find references, rename, formatting, inlay hints
 - Go to definition into the JDK and into dependencies, with sources where they exist and a signature stub where they do not
@@ -438,7 +456,7 @@ Almost all memory and CPU goes to the server itself, a Java program. The proxy b
 The proxy is built to add as little as possible on top of the server:
 
 - Messages pass through as they are. The proxy reads a message only when one of its features needs it, and then only once.
-- Zed asks for code actions every time the cursor stops, to decide whether to show the light bulb. The proxy's own actions need the class's fields and methods from the server. It remembers them until the file changes, so moving the cursor around costs the server no extra work.
+- Zed asks for code actions every time the cursor stops, to decide whether to show the light bulb. The proxy's own actions need the class's fields and methods from the server. It remembers them until the file changes, so moving the cursor around costs the server no extra work. The tests of the class are looked up at most once every 10 seconds per file.
 - Completion checks for the proxy's own suggestions (new-file templates, Spring Data method names) look at the text around the cursor first and stop early where they have nothing to offer.
 - In `pom.xml`, what the proxy found in the local Maven repository is kept for 30 seconds, so typing a group id does not read the repository again on every key.
 - Archives with library sources are opened once and kept open (up to 16). Extracted files are reused as long as the archive does not change.

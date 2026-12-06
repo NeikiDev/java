@@ -1,6 +1,6 @@
 //! What the proxy adds in Java files: completion items
 //! ([`crate::spring_data`], [`crate::file_templates`], [`crate::javadoc`])
-//! and code actions ([`crate::code_generation`]).
+//! and code actions ([`crate::code_generation`], [`crate::related_tests`]).
 //!
 //! Where one of them applies, the editor's request is not forwarded. The
 //! proxy sends the same request to the server itself, builds its own part
@@ -40,6 +40,7 @@ use crate::{
     incoming::Incoming,
     javadoc::{javadoc_at, Javadoc},
     output::Output,
+    related_tests::{self, RelatedTests},
     spring_data::{method_name_at, MethodName},
     todo_comments::{Tags, TodoDiagnostics},
 };
@@ -60,6 +61,7 @@ pub struct JavaFiles<W> {
     output: Output,
     documents: Documents,
     symbols: SymbolCache,
+    related_tests: RelatedTests,
     todo: Option<TodoDiagnostics>,
 }
 
@@ -168,6 +170,7 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
             output,
             documents: Documents::default(),
             symbols: SymbolCache::default(),
+            related_tests: RelatedTests::default(),
             todo: None,
         }
     }
@@ -188,6 +191,9 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
     /// itself, so the server must not see it.
     pub fn handle(&self, incoming: &Incoming) -> bool {
         if incoming.mentions(ITEM_MARKER.as_bytes()) && self.resolve_own_item(incoming) {
+            return true;
+        }
+        if related_tests::open(&self.channel, &self.output, incoming) {
             return true;
         }
         if !may_concern_java_text(incoming) {
@@ -284,7 +290,7 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
         let (Some(id), Some(params)) = (message.get("id"), message.get("params")) else {
             return false;
         };
-        if !code_generation::may_offer(params) {
+        if !code_generation::may_offer(params) && !related_tests::may_offer(params) {
             return false;
         }
         let Some(text) = self.documents.lock().unwrap().get(uri).cloned() else {
@@ -295,12 +301,17 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
         let revision = self.symbols.revision(uri);
         let (channel, uri, params) = (self.channel.clone(), uri.to_string(), params.clone());
         let symbols = self.symbols.clone();
+        let related_tests = self.related_tests.clone();
         self.output
             .respond_from_worker("java-code-actions", id.clone(), move || {
                 let (generated, mut response) = thread::scope(|scope| {
                     let generated = scope.spawn(|| {
                         let symbols = symbols.fetch(&channel, &uri, revision);
-                        code_generation::actions(&text, &uri, &symbols, &params)
+                        let mut actions = code_generation::actions(&text, &uri, &symbols, &params);
+                        actions.extend(
+                            related_tests.actions(&channel, &uri, revision, &symbols, &params),
+                        );
+                        actions
                     });
                     let response = channel.send_request(
                         "textDocument/codeAction".into(),
@@ -590,8 +601,9 @@ mod tests {
         let mut session = Session::start();
         session.open(uri, "class A {\n    int x;\n}\n");
         assert!(session.editor_sends(code_action_request(uri, None)));
-        for _ in 0..2 {
+        for _ in 0..3 {
             session.server_answers(|request| match request["method"].as_str() {
+                Some("intellij/relatedTests") => no_related_tests(),
                 Some("textDocument/documentSymbol") => json!([{
                     "name": "A",
                     "kind": 5,
@@ -641,12 +653,17 @@ mod tests {
         }])
     }
 
+    fn no_related_tests() -> Value {
+        json!({ "isTest": false, "sourceName": "A", "targets": [] })
+    }
+
     /// Answer the requests one code action request causes; returns their
     /// methods, sorted.
     fn answer_code_action(session: &mut Session, requests: usize) -> Vec<String> {
         let mut methods: Vec<String> = (0..requests)
             .map(|_| {
                 session.server_answers(|request| match request["method"].as_str() {
+                    Some("intellij/relatedTests") => no_related_tests(),
                     Some("textDocument/documentSymbol") => class_a_symbols(),
                     Some("textDocument/codeAction") => json!([]),
                     other => panic!("unexpected request {other:?}"),
@@ -669,8 +686,12 @@ mod tests {
         session.open(uri, "class A {\n    int x;\n}\n");
         assert!(session.editor_sends(code_action_request(uri, None)));
         assert_eq!(
-            answer_code_action(&mut session, 2),
-            ["textDocument/codeAction", "textDocument/documentSymbol"]
+            answer_code_action(&mut session, 3),
+            [
+                "intellij/relatedTests",
+                "textDocument/codeAction",
+                "textDocument/documentSymbol"
+            ]
         );
         // The cursor moved, the file did not change: only the server's own
         // code actions are asked for.
@@ -690,8 +711,57 @@ mod tests {
         }));
         assert!(session.editor_sends(code_action_request(uri, None)));
         assert_eq!(
-            answer_code_action(&mut session, 2),
-            ["textDocument/codeAction", "textDocument/documentSymbol"]
+            answer_code_action(&mut session, 3),
+            [
+                "intellij/relatedTests",
+                "textDocument/codeAction",
+                "textDocument/documentSymbol"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_tests_of_a_class_are_offered_and_opened() {
+        let uri = "file:///p/src/main/java/A.java";
+        let test_uri = "file:///p/src/test/java/ATest.java";
+        let test_name = json!({ "start": position(2, 13), "end": position(2, 18) });
+        let mut session = Session::start();
+        session.open(uri, "class A {\n    int x;\n}\n");
+        assert!(session.editor_sends(code_action_request(uri, None)));
+        for _ in 0..3 {
+            session.server_answers(|request| match request["method"].as_str() {
+                Some("intellij/relatedTests") => {
+                    assert_eq!(request["params"]["position"], position(0, 6));
+                    json!({ "isTest": false, "sourceName": "A", "targets": [
+                        { "uri": test_uri, "range": test_name }
+                    ] })
+                }
+                Some("textDocument/documentSymbol") => class_a_symbols(),
+                Some("textDocument/codeAction") => json!([]),
+                other => panic!("unexpected request {other:?}"),
+            });
+        }
+        let response = session.editor_receives();
+        let go_to_test = response["result"].as_array().unwrap().last().unwrap();
+        assert_eq!(go_to_test["title"], json!("Go to test ATest"));
+
+        let command = &go_to_test["command"];
+        assert!(session.editor_sends(json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "workspace/executeCommand",
+            "params": { "command": command["command"], "arguments": command["arguments"] }
+        })));
+        let shown = session.editor_receives();
+        assert_eq!(shown["method"], json!("window/showDocument"));
+        assert!(shown["id"].as_str().unwrap().starts_with("test-show-"));
+        assert_eq!(
+            shown["params"],
+            json!({ "uri": test_uri, "takeFocus": true, "selection": test_name })
+        );
+        assert_eq!(
+            session.editor_receives(),
+            json!({ "jsonrpc": "2.0", "id": 8, "result": null })
         );
     }
 

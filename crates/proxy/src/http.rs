@@ -197,12 +197,19 @@ fn is_loopback_host(host: &str) -> bool {
         .any(|loopback| name.eq_ignore_ascii_case(loopback))
 }
 
+impl<W> LspChannel<W> {
+    /// A new id for a request of the proxy, `<owned prefix><kind>-<n>`.
+    pub fn next_id(&self, kind: &str) -> Value {
+        let seq = self.counter.fetch_add(1, Ordering::Relaxed);
+        Value::String(format!("{}{kind}-{seq}", self.owned_id_prefix))
+    }
+}
+
 impl<W: Write> LspChannel<W> {
     /// Send an LSP request into the server's stdin and wait for its response
     /// (or a timeout/write-failure error response).
     pub fn send_request(&self, method: String, params: Value, timeout: Duration) -> Value {
-        let seq = self.counter.fetch_add(1, Ordering::Relaxed);
-        let id = Value::String(format!("{}http-{seq}", self.owned_id_prefix));
+        let id = self.next_id("http");
         let rx = self.pending.register(id.clone());
 
         let lsp_req = LspRequest {

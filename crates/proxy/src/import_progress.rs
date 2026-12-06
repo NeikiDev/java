@@ -32,8 +32,6 @@ use crate::output::Output;
 
 const IMPORT_LOG: &str = "intellij/importLog";
 const IMPORT_STATE: &str = "intellij/workspaceImportState";
-/// Part of the id of every progress the proxy asks the editor to create.
-const CREATE_ID_MARKER: &str = "-proxy-progress-";
 const TITLE: &str = "Importing project";
 /// Log lines shown in the status bar at most this often; a Maven import
 /// writes hundreds of them per second.
@@ -215,18 +213,6 @@ impl ImportProgress {
     }
 }
 
-/// Whether a raw editor message answers a `window/workDoneProgress/create`
-/// request of the proxy, which the server must not see.
-pub fn is_create_response(raw: &[u8]) -> bool {
-    contains_subslice(raw, CREATE_ID_MARKER.as_bytes())
-        && proxy_common::parse_lsp_content(raw).is_some_and(|message| {
-            message.get("method").is_none()
-                && message["id"]
-                    .as_str()
-                    .is_some_and(|id| id.contains(CREATE_ID_MARKER))
-        })
-}
-
 fn progress(token: &str, value: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -263,7 +249,7 @@ fn cut(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proxy_common::{encode_lsp, parse_lsp_content, LspReader};
+    use proxy_common::{parse_lsp_content, LspReader};
     use std::{
         io::{self, BufReader, Write},
         sync::mpsc,
@@ -473,17 +459,6 @@ mod tests {
         let sent =
             sent_for(&[json!({ "method": IMPORT_STATE, "params": { "phase": "FINISHED" } })]);
         assert!(sent.is_empty());
-    }
-
-    #[test]
-    fn only_answers_to_its_own_requests_are_held_back() {
-        let own = json!({ "jsonrpc": "2.0", "id": "abc-proxy-progress-1", "result": null });
-        assert!(is_create_response(encode_lsp(&own).as_bytes()));
-        let request =
-            json!({ "jsonrpc": "2.0", "id": 4, "method": "x", "params": "-proxy-progress-" });
-        assert!(!is_create_response(encode_lsp(&request).as_bytes()));
-        let other = json!({ "jsonrpc": "2.0", "id": 4, "result": null });
-        assert!(!is_create_response(encode_lsp(&other).as_bytes()));
     }
 
     #[test]

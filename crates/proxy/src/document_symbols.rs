@@ -28,6 +28,12 @@ pub fn kind(symbol: &Value) -> Option<u64> {
     symbol.get("kind")?.as_u64()
 }
 
+/// Whether a symbol kind declares a type: a class, enum, interface or
+/// record.
+pub fn is_type_kind(kind: u64) -> bool {
+    matches!(kind, CLASS | ENUM | INTERFACE | RECORD)
+}
+
 pub fn name(symbol: &Value) -> Option<&str> {
     symbol.get("name")?.as_str()
 }
