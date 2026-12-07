@@ -3,8 +3,8 @@
 #
 # Usage: scripts/release-checksums.sh <tag> <assets-dir>
 #
-# <assets-dir> holds the release's java-lsp-proxy-* and gradle-lsp-bridge-*
-# archives. For each archive the script hashes the program inside it, which is
+# <assets-dir> holds the release's java-lsp-proxy-*, intellij-lsp-proxy-* and
+# gradle-lsp-bridge-* archives. For each archive the script hashes the program inside it, which is
 # what the extension checks after Zed has unpacked the download.
 set -euo pipefail
 
@@ -25,10 +25,11 @@ sha256() {
 
 entries=()
 shopt -s nullglob
-for asset in "$assets"/java-lsp-proxy-* "$assets"/gradle-lsp-bridge-*; do
+for asset in "$assets"/java-lsp-proxy-* "$assets"/intellij-lsp-proxy-* "$assets"/gradle-lsp-bridge-*; do
   name=$(basename "$asset")
   case $name in
     java-lsp-proxy-*) program=java-lsp-proxy ;;
+    intellij-lsp-proxy-*) program=intellij-lsp-proxy ;;
     gradle-lsp-bridge-*) program=gradle-lsp-bridge ;;
   esac
   case $name in
