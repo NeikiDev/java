@@ -489,8 +489,6 @@ fn queue_rewrite_response(
 
 // --- Utilities ---
 
-// --- Utilities ---
-
 fn clear_latest_workspace(latest: &Mutex<Option<u64>>, token: u64) {
     let mut latest = latest.lock().unwrap();
     if *latest == Some(token) {

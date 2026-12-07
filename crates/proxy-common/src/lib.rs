@@ -1,6 +1,7 @@
 //! Primitives shared by the Zed Java extension's native binaries
-//! (`java-lsp-proxy` and `gradle-lsp-bridge`) and, except for [`platform`]
-//! and the `runtime` modules, the WASM extension itself:
+//! (`java-lsp-proxy`, `intellij-lsp-proxy` and `gradle-lsp-bridge`) and,
+//! except for [`platform`] and the `runtime` modules, the WASM extension
+//! itself:
 //!
 //! - [`contract`]: names the extension and the proxy must agree on.
 //! - [`fs`]: atomic file replacement.
