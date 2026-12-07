@@ -508,6 +508,9 @@ The proxy is too old. This happens if `lsp_proxy_path` points to an old build, o
 **"java-lsp-proxy only runs JDTLS"**
 `lsp_proxy_path` in `lsp.intellij.settings` still names `java-lsp-proxy`. The IntelliJ server has its own proxy now: point the setting at `intellij-lsp-proxy` (`cargo build --release -p intellij-lsp-proxy`), or remove it to use the downloaded one.
 
+**"intellij-lsp-proxy only runs the IntelliJ server"**
+The other way round: `lsp_proxy_path` in `lsp.jdtls.settings` names `intellij-lsp-proxy`. Point it at `java-lsp-proxy`, or remove it to use the downloaded one.
+
 **The debugged app keeps running after Zed is closed ("Port 8080 already in use")**
 Older proxies left a launched program running when Zed quit during a debug session. The proxy now ends running debug sessions when Zed goes away or the language server shuts down (a program you attached to is only detached, not stopped). As a last resort it stops every process the IntelliJ server started and left behind (this can include a Gradle daemon, which starts again on the next build): first with SIGTERM, so Spring Boot shuts down cleanly, and after 5 seconds with SIGKILL. This applies on macOS and Linux; on Windows the server's process tree is ended when the proxy stops it. If an old process still holds the port, find it with `lsof -i :8080` (Windows: `netstat -ano | findstr :8080`) and stop it.
 

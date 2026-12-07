@@ -145,8 +145,9 @@ impl LanguageServer for IntellijServer {
         let license_file = configured_path(&configuration, worktree, "/license_file");
 
         let mut env = launch_env(&configuration, inherited_java_options, license_file)?;
-        // intellij-lsp-proxy needs no mode. It tells java-lsp-proxy, should
-        // `lsp_proxy_path` still name that one, to stop with a clear message.
+        // Tells each proxy which server it was started for, so the wrong
+        // one (`lsp_proxy_path` naming the other proxy) stops with a clear
+        // message instead of running the server half-supported.
         env.push((
             SERVER_MODE_ENV.to_string(),
             ServerMode::Intellij.env_value().to_string(),

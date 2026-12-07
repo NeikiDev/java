@@ -33,10 +33,26 @@ use proxy_common::{json_walk, log, navigation_cache, output, pending, tcp, user_
 use proxy_common::{lsp_debug, lsp_error, lsp_info, lsp_log, lsp_warn};
 
 use output::Output;
+use proxy_common::contract::{ServerMode, SERVER_MODE_ENV};
 use proxy_common::server::Launch;
 
 fn main() {
     let output = Output::start();
     log::init(output.clone());
+    // The extension sets the mode for the IntelliJ server only. Without it,
+    // this program was named for JDTLS (`lsp_proxy_path` in
+    // `lsp.jdtls.settings`): say so instead of running JDTLS without its
+    // `jdt://` handling and with the IntelliJ port file.
+    if ServerMode::from_env_value(std::env::var(SERVER_MODE_ENV).ok().as_deref())
+        != ServerMode::Intellij
+    {
+        let message = "intellij-lsp-proxy only runs the IntelliJ server. JDTLS needs \
+                       java-lsp-proxy: point lsp.jdtls.settings.lsp_proxy_path at it, \
+                       or remove the setting to use the downloaded one.";
+        eprintln!("{message}");
+        lsp_error!("{message}");
+        output.shutdown();
+        std::process::exit(1);
+    }
     proxy::run(Launch::from_args("intellij-lsp-proxy"), output);
 }
