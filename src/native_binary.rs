@@ -93,9 +93,11 @@ impl NativeBinary {
             if verify_file(&bin_path, &expected, &label).is_ok() {
                 return Ok(bin_path);
             }
-            // Damaged or not the published file: replace it.
-            fs::remove_dir_all(&version_dir)
-                .map_err(|err| format!("Failed to remove {label}: {err}"))?;
+            // Damaged or not the published file: replace it. Only this
+            // program's file: the other programs of the release share the
+            // folder and may be running (on Windows they cannot be deleted
+            // then, which would block this install too).
+            fs::remove_file(&bin_path).map_err(|err| format!("Failed to remove {label}: {err}"))?;
         } else if bin_path.is_dir() {
             fs::remove_dir_all(&bin_path)
                 .map_err(|err| format!("Failed to remove invalid {name} path: {err}"))?;
@@ -117,7 +119,8 @@ impl NativeBinary {
                 .map_err(|err| format!("Failed to make {name} executable at {bin_path_str}: {err}"))
         });
         if let Err(err) = installed {
-            let _ = fs::remove_dir_all(&version_dir);
+            // Again only this program's file, not its siblings in the folder.
+            let _ = fs::remove_file(&bin_path);
             return Err(err);
         }
         let _ = remove_all_directories_except(NATIVE_BIN_DIR, version);
@@ -143,11 +146,12 @@ fn release_checksum(checksums: &str, version: &str, asset: &str) -> zed::Result<
              To use a program you built yourself, set its path in the settings."
         ));
     }
-    checksums
-        .sha256
-        .get(asset)
-        .cloned()
-        .ok_or_else(|| format!("No checksum for {asset} in release {version}"))
+    checksums.sha256.get(asset).cloned().ok_or_else(|| {
+        format!(
+            "No checksum for {asset} in release {version}, so it cannot be downloaded. \
+                 To use a program you built yourself, set its path in the settings."
+        )
+    })
 }
 
 #[cfg(test)]
