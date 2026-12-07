@@ -418,6 +418,7 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 - Go to test and back to the tested class from the code actions menu, see [Go to test](#go-to-test)
 - Javadoc after `/**`, with `@param`, `@return` and `@throws`, see [Javadoc](#javadoc)
 - Hover documentation, go to definition, find references, rename, formatting, inlay hints
+- Renaming a public class also renames its file, also when only the case changes (`PersonDTO` → `PersonDto`) on macOS and Windows. Zed would refuse that rename there, since the disk sees the new name as the file itself, so the proxy renames the file in two steps through `PersonDto.java.case-rename`
 - Go to definition into the JDK and into dependencies, with sources where they exist and a signature stub where they do not
 - Debugging of `main` methods and of single tests, including Spring Boot apps
 - Spring: missing beans ("Could not autowire. No beans of 'X' type found")

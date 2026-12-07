@@ -24,6 +24,7 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | ✅ | Generate getters and setters, constructors (all fields, final fields, none), `equals()` and `hashCode()`, a builder, `toString()` from the code actions menu |
 | ✅ | Javadoc: type `/**` above a method and get `@param`, `@return` and `@throws` |
 | ✅ | IntelliJ inspections, quick fixes, rename, find references, formatting |
+| ✅ | Renaming a class renames its file too, also when only the case changes (`PersonDTO` → `PersonDto`) on macOS and Windows |
 | ✅ | `TODO`, `FIXME` and `XXX` comments in the diagnostics panel, like with JDTLS |
 | ✅ | Go to definition into the JDK and your dependencies (classes without sources open as a signature stub) |
 | ✅ | Debugging `main` methods and single tests (also Spring Boot apps) |

@@ -1,3 +1,4 @@
+mod case_renames;
 mod code_generation;
 mod completion_triggers;
 mod completions;
@@ -700,6 +701,9 @@ fn run_jdtls_output(reader: impl io::Read, context: StdoutContext) {
 }
 
 fn route_jdtls_message(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
+    // Both servers: Zed does not carry out a file rename that only changes
+    // case on a disk that ignores case.
+    let raw = case_renames::split_in_raw(raw);
     if server_mode() == ServerMode::Intellij {
         return route_intellij_output(context, raw);
     }
@@ -1272,6 +1276,24 @@ mod tests {
         assert_eq!(
             capabilities["executeCommandProvider"]["commands"],
             json!(["start_debug_server", related_tests::OPEN_COMMAND])
+        );
+    }
+
+    #[test]
+    fn rename_results_reach_the_editor() {
+        let fixture = RoutingFixture::new();
+        let context = fixture.stdout_context();
+        // No such file on this disk, so the rename stays a single step.
+        let rename = json!({ "jsonrpc": "2.0", "id": 12, "result": { "documentChanges": [{
+            "kind": "rename",
+            "oldUri": "file:///missing/project/PersonDTO.java",
+            "newUri": "file:///missing/project/PersonDto.java"
+        }] } });
+        let raw = frame(&rename);
+
+        assert_eq!(
+            route_jdtls_message(&context, raw.clone()),
+            OutputRoute::Raw(raw)
         );
     }
 

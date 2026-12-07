@@ -14,6 +14,8 @@ Logs: `zed: open log` and, for the server, the language server log view
 - [ ] Code action (cmd-.) on `unused` offers a quick fix
 - [ ] Inlay hints on the `var` lines and the stream chain
 - [ ] Rename `Greeter.greet` (F2) updates `App.java` and `GreeterTest.java`
+- [ ] Rename the record `Person` (F2) to `PersonData`: `Person.java` becomes `PersonData.java`, `App.java` and `Greeter.java` use the new name
+- [ ] Rename it to `PERSONDATA`, then back to `Person` (only the case changes): the file is renamed each time, also on macOS and Windows. No `.case-rename` file is left in the folder. The proxy log shows `Renaming ... in two steps, since the disk ignores case` on macOS and Windows only
 - [ ] Format document works
 
 ## TODO comments
