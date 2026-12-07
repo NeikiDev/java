@@ -20,6 +20,7 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | | |
 |---|---|
 | ✅ | Completion with auto import (`List (java.util)`) |
+| ✅ | Parameter names when a method is completed: `findByName(firstName, lastName)`, `tab` jumps to the next one, like JDTLS |
 | ✅ | Snippets: `sout`, `fori`, `iter`, `psvm` and more, and `class`, `interface`, `record`, `enum` in a new file |
 | ✅ | Generate getters and setters, constructors (all fields, final fields, none), `equals()` and `hashCode()`, a builder, `toString()` from the code actions menu |
 | ✅ | Javadoc: type `/**` above a method and get `@param`, `@return` and `@throws` |
@@ -36,7 +37,6 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | ✅ | `pom.xml`: completion of `groupId`, `artifactId` and `version` from your local Maven repository, and of `${...}` properties |
 | ✅ | Clickable stack traces in the debug console: frames of your code link to the file and line |
 | ✅ | Go to test, and from a test to the class it tests, from the code actions menu |
-| ❌ | Parameter names when a method is completed: `findByName(firstName, lastName)` with each name as a placeholder, `tab` jumps to the next one, like JDTLS |
 | ❌ | "Implement methods": add the missing methods of an interface or abstract class from the code actions menu, like JDTLS's "Add unimplemented methods" |
 | ❌ | Refactorings that ask for a choice or for options (Extract method, Change signature, which import), and the list of conflicts before a rename |
 | ❌ | Typing input (`System.in`) into a program started with the debugger |
@@ -159,6 +159,7 @@ Everything goes under `lsp.intellij.settings` in your Zed settings. Only `accept
 | `jvm_args` | `["-Xmx1g"]` | JVM options for the server, for example a lower or higher memory limit (default 2 GB). |
 | `check_updates` | `"always"` | When to look for a new server version: `"always"` (default, at most once a day), `"once"` or `"never"`. |
 | `system_path` | `"/path/to/dir"` | Absolute path where the per-project server folders go. Default: your OS cache folder. |
+| `guess_method_arguments` | `"off"` | What goes between the parentheses of a method picked from the completion list: `"insertParameterNames"` (default, the parameter names as placeholders, see [Parameter names in completion](docs/intellij.md#parameter-names-in-completion)) or `"off"` (empty parentheses, as the server sends them). |
 | `todo_tags` | `["TODO", "FIXME"]` | Comment tags shown as diagnostics (see [TODO comments](docs/intellij.md#todo-comments)). Default: `["TODO", "FIXME", "XXX"]`. `[]` turns them off. |
 
 **License** (details in [docs/intellij.md](docs/intellij.md#license))
@@ -226,6 +227,10 @@ All of them in one block:
       // once a day) | "once" | "never".
       "check_updates": "always",
 
+      // What goes between the parentheses of a completed method:
+      // "insertParameterNames" (default) | "off".
+      "guess_method_arguments": "insertParameterNames",
+
       // Comment tags shown as diagnostics. Default: ["TODO", "FIXME", "XXX"].
       // [] turns them off.
       "todo_tags": ["TODO", "FIXME", "XXX"],
@@ -275,7 +280,6 @@ In the order we want to build them:
 
 | Feature | What the server offers | Status |
 |---|---|---|
-| Parameter names in completed methods | Each method in the completion list has its parameter names in `labelDetails.detail` (`(String firstName, String lastName)`). JDTLS uses them: with `java.completion.guessMethodArguments` (default `insertParameterNames`) it inserts `findByName(${1:firstName}, ${2:lastName})`, and `tab` jumps from one name to the next. The IntelliJ server inserts empty parentheses. Plan: the proxy turns the inserted text of each method into such a snippet, built from `labelDetails.detail` | Seen in the completion labels. How the server inserts the parentheses is not tried yet |
 | Implement methods | Completion in a class body already offers each missing method with its full signature (`public List<Order> findByCustomer(String firstName, String lastName) {...}`). The quick fix itself is missing, most likely because in IntelliJ it opens a dialog. Plan: build one code action from the completion items, see [docs/implement-methods.md](docs/implement-methods.md) | Seen in completion. Not tried as a code action yet |
 | Refactorings with choices and options | Messages to the editor: pick one action (`intellij/chooseAction`), fill in options (`intellij/editOptions`), show conflicts (`intellij/showConflicts`). The server sends them only to an editor that announces them as experimental capabilities. JetBrains' extension also asks for code actions to be computed lazily (`lazyIntentions`) | Seen. The proxy announces none of them yet, so the server may hold back some refactorings |
 | Checksum of the server download | A `.sha256` file next to every server archive on `download.jetbrains.com`. The hash in Open VSX's `server-bundle.json` is only right for macOS on Apple Silicon | Tried: the files exist for every platform and match JetBrains' extension |
@@ -349,6 +353,7 @@ This fork is based on [zed-extensions/java](https://github.com/zed-extensions/ja
 - IntelliJ debug adapters (`intellij_jvm`, `intellij_gradle`, `intellij_bazel`) and gutter debugging of mains and tests
 - Proxy support for IntelliJ: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion, templates for new Java files, code actions that generate getters, setters, constructors, `equals()` and `hashCode()` (leaving out what Lombok writes), Javadoc completion after `/**`
 - Completion labels that show the package (`List (java.util)`), with rarely wanted types (`java.awt`, JDK internals) sorted last
+- Parameter names as placeholders in methods picked from the completion list, as JDTLS inserts them
 - Native binaries downloaded from this repository's releases and checked against SHA-256 checksums
 
 ## Credits

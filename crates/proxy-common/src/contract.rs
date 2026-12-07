@@ -90,6 +90,51 @@ pub fn todo_tags_from_env_value(value: Option<&str>) -> Vec<String> {
     }
 }
 
+/// Environment variable with `lsp.intellij.settings.guess_method_arguments`:
+/// what the IntelliJ proxy puts between the parentheses of a method chosen
+/// from the completion list. Unset or unknown means the default,
+/// [`MethodArguments::ParameterNames`].
+pub const METHOD_ARGUMENTS_ENV: &str = "JAVA_LSP_PROXY_GUESS_METHOD_ARGUMENTS";
+
+/// What goes between the parentheses of a completed method call. The names
+/// are those of JDTLS's `java.completion.guessMethodArguments`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MethodArguments {
+    /// Whatever the server inserts: empty parentheses.
+    Off,
+    /// The parameter names as snippet placeholders:
+    /// `findByName(${1:firstName}, ${2:lastName})`.
+    #[default]
+    ParameterNames,
+}
+
+impl MethodArguments {
+    /// Every mode, for messages that list the allowed setting values.
+    pub const ALL: [Self; 2] = [Self::Off, Self::ParameterNames];
+
+    /// The setting value naming this mode, also its [`METHOD_ARGUMENTS_ENV`]
+    /// value.
+    pub fn setting_value(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::ParameterNames => "insertParameterNames",
+        }
+    }
+
+    /// The mode a setting value names, `None` for an unknown value.
+    pub fn from_setting_value(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.setting_value() == value)
+    }
+
+    /// The mode for a [`METHOD_ARGUMENTS_ENV`] value: the default when unset
+    /// or unknown.
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        value.and_then(Self::from_setting_value).unwrap_or_default()
+    }
+}
+
 /// Body of an HTTP POST to the proxy's side channel: an LSP request the proxy
 /// forwards to its server (or handles itself), answered with the server's
 /// JSON-RPC response.
@@ -129,6 +174,25 @@ mod tests {
             assert_eq!(ServerMode::from_env_value(Some(mode.env_value())), mode);
         }
         assert_eq!(ServerMode::from_env_value(None), ServerMode::Jdtls);
+    }
+
+    #[test]
+    fn method_arguments_round_trip_through_the_environment() {
+        for mode in MethodArguments::ALL {
+            assert_eq!(
+                MethodArguments::from_env_value(Some(mode.setting_value())),
+                mode
+            );
+        }
+        assert_eq!(
+            MethodArguments::from_env_value(None),
+            MethodArguments::ParameterNames
+        );
+        assert_eq!(
+            MethodArguments::from_env_value(Some("insertBestGuessedArguments")),
+            MethodArguments::ParameterNames
+        );
+        assert_eq!(MethodArguments::from_setting_value("Off"), None);
     }
 
     #[test]

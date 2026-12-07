@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use proxy_common::{
     contract::{
-        DECOMPILED_DIR, LIBRARY_SOURCES_DIR, SERVER_MODE_ENV, ServerMode, TODO_TAGS_ENV,
-        is_valid_todo_tag, todo_tags_env_value,
+        DECOMPILED_DIR, LIBRARY_SOURCES_DIR, METHOD_ARGUMENTS_ENV, MethodArguments,
+        SERVER_MODE_ENV, ServerMode, TODO_TAGS_ENV, is_valid_todo_tag, todo_tags_env_value,
     },
     zed_file_uri,
 };
@@ -153,6 +153,12 @@ impl LanguageServer for IntellijServer {
         ));
         if let Some(tags) = todo_tags(&configuration)? {
             env.push((TODO_TAGS_ENV.to_string(), todo_tags_env_value(&tags)));
+        }
+        if let Some(mode) = method_arguments(&configuration)? {
+            env.push((
+                METHOD_ARGUMENTS_ENV.to_string(),
+                mode.setting_value().to_string(),
+            ));
         }
 
         Ok(zed::Command {
@@ -416,6 +422,32 @@ fn todo_tags(configuration: &Option<Value>) -> zed::Result<Option<Vec<String>>> 
     Ok(Some(tags))
 }
 
+/// `guess_method_arguments`: what the proxy puts between the parentheses of a
+/// completed method. `None` when not set, so the proxy uses its default.
+fn method_arguments(configuration: &Option<Value>) -> zed::Result<Option<MethodArguments>> {
+    let Some(value) = configuration
+        .as_ref()
+        .and_then(|configuration| configuration.get("guess_method_arguments"))
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .and_then(MethodArguments::from_setting_value)
+        .map(Some)
+        .ok_or_else(|| {
+            let allowed: Vec<String> = MethodArguments::ALL
+                .iter()
+                .map(|mode| format!("\"{}\"", mode.setting_value()))
+                .collect();
+            format!(
+                "`lsp.intellij.settings.guess_method_arguments` must be one of {}, not {value}",
+                allowed.join(", ")
+            )
+        })
+}
+
 /// Environment the official VS Code extension sets for the server.
 fn launch_env(
     configuration: &Option<Value>,
@@ -645,6 +677,27 @@ mod tests {
 
         let env = launch_env(&None, Some("-Dproxy=1".to_string()), None).unwrap();
         assert_eq!(env, vec![("IJ_JAVA_OPTIONS".into(), "-Dproxy=1".into())]);
+    }
+
+    #[test]
+    fn method_arguments_are_off_or_parameter_names() {
+        let setting = |value: Value| Some(json!({ "guess_method_arguments": value }));
+        assert_eq!(method_arguments(&None), Ok(None));
+        assert_eq!(method_arguments(&setting(Value::Null)), Ok(None));
+        assert_eq!(
+            method_arguments(&setting(json!("off"))),
+            Ok(Some(MethodArguments::Off))
+        );
+        assert_eq!(
+            method_arguments(&setting(json!("insertParameterNames"))),
+            Ok(Some(MethodArguments::ParameterNames))
+        );
+        let error = method_arguments(&setting(json!("insertBestGuessedArguments"))).unwrap_err();
+        assert!(
+            error.contains("\"off\", \"insertParameterNames\""),
+            "{error}"
+        );
+        assert!(method_arguments(&setting(json!(false))).is_err());
     }
 
     #[test]

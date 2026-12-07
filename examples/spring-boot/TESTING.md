@@ -16,6 +16,13 @@ Undo each "break it" edit after checking it. Items marked "known gap" are limits
 - [ ] Break it: change `:name` to `:nam` in the query, expect a parameter mismatch
 - [ ] Go to definition on `Customer` inside the JPQL string
 
+## Parameter names in completion (`CustomerController.java`)
+- [ ] In a method, type `service.reg` and pick `register`: `register(name, email)` is inserted, `name` is selected
+- [ ] Type over `name`, press `tab`: `email` is selected. Press `tab` again: the cursor is behind `)`
+- [ ] Type `service.activeC` and pick `activeCustomers`: `activeCustomers()` as before, no placeholder
+- [ ] Type `service::reg` and pick `register`: `service::register` without parentheses
+- [ ] Set `"guess_method_arguments": "off"` in `lsp.intellij.settings`, restart the server: `register()` with empty parentheses. The proxy log shows `Arguments of completed methods: off` at startup
+
 ## JPA entities (`Customer.java`, `PurchaseOrder.java`)
 - [ ] Break it: change `mappedBy = "customer"` to `mappedBy = "owner"`, expect an error
 - [ ] Break it: remove `@Id` from `PurchaseOrder`, expect an entity error

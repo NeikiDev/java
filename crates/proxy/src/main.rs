@@ -1,3 +1,4 @@
+mod argument_placeholders;
 mod code_generation;
 mod completion_triggers;
 mod completions;
@@ -44,8 +45,8 @@ use navigation_cache::Foreign;
 use output::Output;
 use pending::PendingResponses;
 use proxy_common::contract::{
-    sha1_hex, todo_tags_from_env_value, ServerMode, DECOMPILED_DIR, LIBRARY_SOURCES_DIR,
-    SERVER_MODE_ENV, TODO_TAGS_ENV,
+    sha1_hex, todo_tags_from_env_value, MethodArguments, ServerMode, DECOMPILED_DIR,
+    LIBRARY_SOURCES_DIR, METHOD_ARGUMENTS_ENV, SERVER_MODE_ENV, TODO_TAGS_ENV,
 };
 use proxy_common::{
     contains_subslice, encode_lsp, file_uri_to_path, parse_lsp_content, raw_has_id, send_cancel,
@@ -176,6 +177,9 @@ struct StdoutContext {
     todo: Option<TodoDiagnostics>,
     /// IntelliJ mode: shows the project import as progress.
     import: Option<ImportProgress>,
+    /// IntelliJ mode: what goes between the parentheses of a completed
+    /// method.
+    method_arguments: MethodArguments,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,6 +310,14 @@ fn main() {
 
     let mut java = (server_mode() == ServerMode::Intellij)
         .then(|| JavaFiles::new(http_channel.clone(), output.clone()));
+    let method_arguments =
+        MethodArguments::from_env_value(env::var(METHOD_ARGUMENTS_ENV).ok().as_deref());
+    if server_mode() == ServerMode::Intellij {
+        lsp_info!(
+            "Arguments of completed methods: {}",
+            method_arguments.setting_value()
+        );
+    }
     let todo = java.as_mut().and_then(|java| {
         let tags = todo_tags_from_env_value(env::var(TODO_TAGS_ENV).ok().as_deref());
         lsp_info!("TODO comments reported as diagnostics: {tags:?}");
@@ -358,6 +370,7 @@ fn main() {
         todo,
         import: (server_mode() == ServerMode::Intellij)
             .then(|| ImportProgress::new(output.clone(), &owned_id_prefix)),
+        method_arguments,
     };
     let waker = main_thread;
     let stdout_thread = thread::spawn(move || {
@@ -891,10 +904,13 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     let has_jar_uri = contains_subslice(&raw, b"\"jar:") || contains_subslice(&raw, b"\"jrt:");
     let has_nav_link = navigation_links::may_contain_links(&raw);
     let has_completions = completions::may_be_completions(&raw);
+    let has_parameter_names = context.method_arguments == MethodArguments::ParameterNames
+        && argument_placeholders::may_concern(&raw);
     let declares_triggers = completion_triggers::may_declare(&raw);
     let declares_commands = related_tests::may_declare(&raw);
     let todo = context.todo.as_ref().filter(|todo| todo.may_concern(&raw));
-    let is_plain = !has_id && !has_jar_uri && !has_nav_link && !has_completions;
+    let is_plain =
+        !has_id && !has_jar_uri && !has_nav_link && !has_completions && !has_parameter_names;
     if is_plain && !declares_triggers && !declares_commands && todo.is_none() {
         return OutputRoute::Raw(raw);
     }
@@ -912,6 +928,7 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     let mut changed = declares_triggers && context.triggers.add_to(&mut message);
     changed |= declares_commands && related_tests::declare_command(&mut message);
     changed |= has_completions && completions::demote_unlikely_types(&mut message);
+    changed |= has_parameter_names && argument_placeholders::add_to(&mut message);
     changed |= todo.is_some_and(|todo| todo.complete(&mut message));
     let raw = if changed {
         encode_lsp(&message).into_bytes()
@@ -1199,6 +1216,7 @@ mod tests {
                 triggers: AddedTriggers::default(),
                 todo: None,
                 import: None,
+                method_arguments: MethodArguments::default(),
             }
         }
     }
@@ -1452,6 +1470,41 @@ mod tests {
             "id": 3,
             "result": { "isIncomplete": false, "items": [{ "label": "List", "sortText": "a" }] }
         });
+        assert_eq!(
+            route_intellij_output(&context, frame(&completion)),
+            OutputRoute::Raw(frame(&completion))
+        );
+    }
+
+    #[test]
+    fn intellij_output_router_puts_parameter_names_into_completed_methods() {
+        let fixture = RoutingFixture::new();
+        let mut context = fixture.stdout_context();
+        let completion = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": { "isIncomplete": true, "items": [{
+                "label": "register",
+                "kind": 2,
+                "sortText": "a",
+                "labelDetails": { "detail": "(String name, String email)" },
+                "textEdit": {
+                    "range": { "start": { "line": 1, "character": 8 }, "end": { "line": 1, "character": 11 } },
+                    "newText": "register()"
+                }
+            }] }
+        });
+        let OutputRoute::Raw(raw) = route_intellij_output(&context, frame(&completion)) else {
+            panic!("a completion list is sent from the output thread");
+        };
+        let item = &parse_lsp_content(&raw).unwrap()["result"]["items"][0];
+        assert_eq!(
+            item["textEdit"]["newText"],
+            json!("register(${1:name}, ${2:email})")
+        );
+        assert_eq!(item["insertTextFormat"], json!(2));
+
+        context.method_arguments = MethodArguments::Off;
         assert_eq!(
             route_intellij_output(&context, frame(&completion)),
             OutputRoute::Raw(frame(&completion))

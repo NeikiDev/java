@@ -9,6 +9,7 @@ This page explains everything about the IntelliJ mode in detail. For a quick set
 - [Build tools and JDKs](#build-tools-and-jdks)
 - [Library sources](#library-sources)
 - [Snippets and new files](#snippets-and-new-files)
+- [Parameter names in completion](#parameter-names-in-completion)
 - [Generating code](#generating-code)
 - [Lombok](#lombok)
 - [Javadoc](#javadoc)
@@ -138,6 +139,25 @@ public class Invoice {
 This works as long as the file has no type yet. A license comment, a `package` statement and imports may already be there; an existing `package` statement is not repeated. A file outside the project's source folders gets the declaration without a package.
 
 The server only completes the keyword here. The proxy asks it to fill in a file template (the `interpolateFileTemplate` command the VS Code extension uses when a file is created) and offers the result as a snippet. The templates are the defaults of the VS Code extension and cannot be changed yet.
+
+## Parameter names in completion
+
+Pick a method from the completion list and its parameter names are put between the parentheses, as JDTLS does it:
+
+```java
+customers.findByNameAndEmail(name, email)
+//                           ^^^^  ^^^^^ placeholders
+```
+
+- The first name is selected. Type to replace it, or press `tab` to keep it and go to the next one. After the last one, `tab` puts the cursor behind the closing parenthesis.
+- This works for methods and constructors (`new Customer(name, email)`).
+- Methods without parameters get empty parentheses as before.
+- Nothing changes where the server does not insert empty parentheses: a method reference (`Customer::getName`), an overriding method with its body, or a call whose parentheses are already in the file.
+- When the server does not know the names (a library without sources or debug information shows `(String, int)`), the parentheses stay empty.
+
+The server inserts empty parentheses, but each method in its completion list carries the parameter names (`(String name, String email)`, shown next to the method in the list). The proxy turns the inserted text into a snippet with these names, in the list and again when Zed asks for an item's details (`completionItem/resolve`).
+
+To get empty parentheses back, set `"guess_method_arguments": "off"` in `lsp.intellij.settings` and restart the language server. JDTLS's third choice, `insertBestGuessedArguments` (local variables of a matching type instead of the names), is not offered: the proxy does not know which variables are in scope.
 
 ## Generating code
 
@@ -409,7 +429,7 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 
 **Works**
 
-- Completion, including auto import with the package shown (`List (java.util)`). Types from `java.awt`, `com.sun`, `sun`, `jdk`, `org.graalvm` and `io.micrometer.shaded` are sorted to the end of the list, so `java.util.List` comes before `java.awt.List`. They can still be picked.
+- Completion, including auto import with the package shown (`List (java.util)`), and parameter names as placeholders in a completed method (see [Parameter names in completion](#parameter-names-in-completion)). Types from `java.awt`, `com.sun`, `sun`, `jdk`, `org.graalvm` and `io.micrometer.shaded` are sorted to the end of the list, so `java.util.List` comes before `java.awt.List`. They can still be picked.
 - Diagnostics and IntelliJ inspections, for example raw types and unused variables
 - `TODO`, `FIXME` and `XXX` comments as diagnostics, like with JDTLS (see [TODO comments](#todo-comments))
 - Quick fixes and code actions
