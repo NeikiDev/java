@@ -192,7 +192,7 @@ The inlay hint settings are on by default and are read live. The other settings 
 
 | Setting | Example | What it does |
 |---|---|---|
-| `lsp_proxy_path` | `"/path/to/java-lsp-proxy"` | Use a locally built `java-lsp-proxy` instead of the downloaded one. |
+| `lsp_proxy_path` | `"/path/to/intellij-lsp-proxy"` | Use a locally built `intellij-lsp-proxy` instead of the downloaded one. |
 | `intellij_server_path` | `"/path/to/server-root"` | Use your own server installation instead of the managed download. Must be the folder that contains `bin/intellij-server` and `EULA.txt`. |
 | `eula_hash` | `"0123456789abcdef"` | Only with `intellij_server_path`: the first 16 hex digits of the SHA-256 of its `EULA.txt` (`shasum -a 256 EULA.txt \| cut -c1-16`). |
 
@@ -235,8 +235,8 @@ All of them in one block:
       // [] turns them off.
       "todo_tags": ["TODO", "FIXME", "XXX"],
 
-      // Use a locally built java-lsp-proxy instead of the downloaded one.
-      "lsp_proxy_path": "/path/to/java-lsp-proxy",
+      // Use a locally built intellij-lsp-proxy instead of the downloaded one.
+      "lsp_proxy_path": "/path/to/intellij-lsp-proxy",
 
       // Use your own server installation instead of the managed download.
       // It must point at the folder that contains bin/intellij-server and EULA.txt.
@@ -323,23 +323,28 @@ Logs: `dev: open language server logs` → `intellij`. More help in [docs/intell
 
 ## Building the proxy yourself
 
-The extension downloads a small helper program, `java-lsp-proxy`, from this repository's releases. To build it yourself (you need Rust):
+The extension downloads a small helper program for each server from this repository's releases: `intellij-lsp-proxy` for IntelliJ, `java-lsp-proxy` for JDTLS. To build them yourself (you need Rust):
 
 ```sh
-cargo build --release -p java-lsp-proxy
+cargo build --release -p intellij-lsp-proxy -p java-lsp-proxy
 ```
 
-Then point the extension to it:
+Then point the extension to them, each in its server's settings:
 
 ```jsonc
-"lsp": { "intellij": { "settings": { "lsp_proxy_path": "/absolute/path/to/target/release/java-lsp-proxy" } } }
+"lsp": {
+  "intellij": { "settings": { "lsp_proxy_path": "/absolute/path/to/target/release/intellij-lsp-proxy" } },
+  "jdtls": { "settings": { "lsp_proxy_path": "/absolute/path/to/target/release/java-lsp-proxy" } }
+}
 ```
+
+`just proxy-install` builds both and copies them into the extension's folder instead.
 
 ## How downloads are checked
 
 | Download | Check |
 |---|---|
-| `java-lsp-proxy`, `gradle-lsp-bridge` | SHA-256 from [`release-checksums.json`](release-checksums.json), recorded by the release workflow |
+| `java-lsp-proxy`, `intellij-lsp-proxy`, `gradle-lsp-bridge` | SHA-256 from [`release-checksums.json`](release-checksums.json), recorded by the release workflow |
 | IntelliJ server | Over HTTPS, the version that JetBrains' newest extension on Open VSX pins. The version name is checked before it is used in a path or URL. No checksum yet ([planned](#planned)) |
 | JDTLS, Lombok, JDK, java-debug, Java Test Runner, Gradle Language Server | Downloaded over HTTPS as in upstream, without a checksum |
 
@@ -351,7 +356,7 @@ This fork is based on [zed-extensions/java](https://github.com/zed-extensions/ja
 
 - The opt-in `intellij` language server: download, license and privacy settings, configuration
 - IntelliJ debug adapters (`intellij_jvm`, `intellij_gradle`, `intellij_bazel`) and gutter debugging of mains and tests
-- Proxy support for IntelliJ: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion, templates for new Java files, code actions that generate getters, setters, constructors, `equals()` and `hashCode()` (leaving out what Lombok writes), Javadoc completion after `/**`
+- A proxy of its own for IntelliJ (`intellij-lsp-proxy`, in `crates/intellij-proxy`), next to the JDTLS proxy, which stays close to upstream. Both share `crates/proxy-common`. The IntelliJ proxy adds: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion, templates for new Java files, code actions that generate getters, setters, constructors, `equals()` and `hashCode()` (leaving out what Lombok writes), Javadoc completion after `/**`
 - Completion labels that show the package (`List (java.util)`), with rarely wanted types (`java.awt`, JDK internals) sorted last
 - Parameter names as placeholders in methods picked from the completion list, as JDTLS inserts them
 - Native binaries downloaded from this repository's releases and checked against SHA-256 checksums

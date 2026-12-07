@@ -26,7 +26,7 @@ This page explains everything about the IntelliJ mode in detail. For a quick set
 ## How it works
 
 ```
-Zed  ──LSP──>  java-lsp-proxy  ──LSP──>  intellij-server
+Zed  ──LSP──>  intellij-lsp-proxy  ──LSP──>  intellij-server
                   │
                   ├─ turns jar: library links into real files Zed can open
                   ├─ rewrites IntelliJ hover links into links Zed can follow
@@ -41,7 +41,7 @@ Zed  ──LSP──>  java-lsp-proxy  ──LSP──>  intellij-server
 ```
 
 - **intellij-server** is the engine behind JetBrains' "Java and Kotlin by IntelliJ IDEA" extension for VS Code. The extension downloads it directly from `download.jetbrains.com` (about 390 MB, about 1.6 GB unpacked). The version is the one pinned by the latest JetBrains extension on [Open VSX](https://open-vsx.org/extension/JetBrains/intellij-server).
-- **java-lsp-proxy** is a small native program from this repository. It is downloaded from this repository's GitHub releases, or you build it yourself (see [Building the proxy](../README.md#building-the-proxy-yourself)).
+- **intellij-lsp-proxy** is a small native program from this repository. It is downloaded from this repository's GitHub releases, or you build it yourself (see [Building the proxy](../README.md#building-the-proxy-yourself)). JDTLS has its own proxy, `java-lsp-proxy`; both share their base in `crates/proxy-common`.
 
 The server is **opt-in**. It only starts when you list `intellij` in `language_servers` and accept the JetBrains User Agreement in the settings.
 
@@ -503,7 +503,10 @@ You listed `intellij` but did not accept the agreement yet. Read it and set `"ac
 Activate a license or trial (see [License](#license)) and restart the language server.
 
 **Go to definition into libraries or debugging does not work**
-The proxy is too old. This happens if `lsp_proxy_path` points to an old build, or if a proxy was copied into the extension folder by hand (`just proxy-install`). Delete `…/extensions/work/java/bin/java-lsp-proxy` and restart Zed, or rebuild the proxy.
+The proxy is too old. This happens if `lsp_proxy_path` points to an old build, or if a proxy was copied into the extension folder by hand (`just proxy-install`). Delete `…/extensions/work/java/bin/intellij-lsp-proxy` and restart Zed, or rebuild the proxy.
+
+**"java-lsp-proxy only runs JDTLS"**
+`lsp_proxy_path` in `lsp.intellij.settings` still names `java-lsp-proxy`. The IntelliJ server has its own proxy now: point the setting at `intellij-lsp-proxy` (`cargo build --release -p intellij-lsp-proxy`), or remove it to use the downloaded one.
 
 **The debugged app keeps running after Zed is closed ("Port 8080 already in use")**
 Older proxies left a launched program running when Zed quit during a debug session. The proxy now ends running debug sessions when Zed goes away or the language server shuts down (a program you attached to is only detached, not stopped). As a last resort it stops every process the IntelliJ server started and left behind (this can include a Gradle daemon, which starts again on the next build): first with SIGTERM, so Spring Boot shuts down cleanly, and after 5 seconds with SIGKILL. This applies on macOS and Linux; on Windows the server's process tree is ended when the proxy stops it. If an old process still holds the port, find it with `lsof -i :8080` (Windows: `netstat -ano | findstr :8080`) and stop it.
