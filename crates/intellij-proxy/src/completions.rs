@@ -4,7 +4,7 @@
 use serde_json::Value;
 
 /// The items of a completion response (a plain array or a `CompletionList`).
-fn completion_items(msg: &mut Value) -> Option<&mut Vec<Value>> {
+pub fn completion_items(msg: &mut Value) -> Option<&mut Vec<Value>> {
     match msg.get_mut("result")? {
         Value::Array(items) => Some(items),
         result => result.get_mut("items")?.as_array_mut(),
