@@ -221,9 +221,7 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
             track(&mut self.documents.lock().unwrap(), uri, message);
             let closed = method == Some("textDocument/didClose");
             self.symbols.changed(uri, closed);
-            if closed {
-                self.implement_methods.closed(uri);
-            }
+            self.implement_methods.files_changed();
             if let Some(todo) = &self.todo {
                 todo.track(uri, message);
             }
@@ -907,7 +905,7 @@ mod tests {
         assert_eq!(edits[1]["range"]["start"], position(3, 0));
 
         // The cursor rests on the class again: the answer is kept.
-        assert!(session.editor_sends(implement_request(quick_fixes)));
+        assert!(session.editor_sends(implement_request(quick_fixes.clone())));
         assert_eq!(
             session.server_answers(task_answer),
             "textDocument/codeAction"
@@ -917,6 +915,17 @@ mod tests {
             again["result"][1]["title"],
             json!("Add unimplemented methods")
         );
+
+        // Another file changed, maybe the interface: the server is asked
+        // again.
+        session.open("file:///p/Other.java", "interface Other {}\n");
+        assert!(session.editor_sends(implement_request(quick_fixes)));
+        let asked = (0..4)
+            .map(|_| session.server_answers(task_answer))
+            .filter(|method| method == "textDocument/completion")
+            .count();
+        assert_eq!(asked, 1);
+        session.editor_receives();
     }
 
     #[test]

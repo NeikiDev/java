@@ -18,7 +18,8 @@
 //! that adds all methods at the end of the class, and their imports another.
 //!
 //! The answer is kept per file revision and class, so moving the cursor over
-//! the diagnostic asks the server once.
+//! the diagnostic asks the server once. A change to any Java file drops it:
+//! the interface may have got another method.
 
 use std::{
     collections::HashMap,
@@ -62,6 +63,8 @@ const PARALLEL_RESOLVES: usize = 8;
 /// How long all resolves together may take, so the code actions menu does
 /// not wait for hundreds of slow answers one after the other.
 const RESOLVE_BUDGET: Duration = Duration::from_secs(6);
+/// The keywords a class's header lists types after, separated by commas.
+const SUPERTYPE_LISTS: [&str; 3] = ["extends", "implements", "permits"];
 /// The first line of the body JDTLS writes (its `METHODBODY` template).
 const STUB_COMMENT: &str = "// TODO Auto-generated method stub";
 
@@ -135,9 +138,10 @@ impl ImplementMethods {
         action
     }
 
-    /// The file is closed: its answers go.
-    pub fn closed(&self, uri: &str) {
-        self.cache.lock().unwrap().remove(uri);
+    /// A file was opened, changed or closed: all answers go, since the
+    /// methods a class lacks are declared in other files.
+    pub fn files_changed(&self) {
+        self.cache.lock().unwrap().clear();
     }
 }
 
@@ -153,10 +157,16 @@ impl<'a> ClassBody<'a> {
     /// first `{` outside parentheses (which skips `@A({1, 2})`) to the brace
     /// that closes it. The diagnostic is on a class's declaration, on the
     /// type of an anonymous class (`Runnable()` in `new Runnable() {`) or on
-    /// an enum constant's name, so the body follows in each case.
+    /// an enum constant's name, so the body follows in each case but one: an
+    /// enum constant without a body has none, and the next brace is another
+    /// constant's or class's.
     fn at(text: &'a str, start: usize) -> Option<Self> {
         let code = code_only(text, &hidden_regions(text));
-        let open_brace = start + body_brace(code.get(start..)?)?;
+        let declaration = code.get(start..)?;
+        let open_brace = start + body_brace(declaration)?;
+        if lists_constants(&declaration[..open_brace - start]) {
+            return None;
+        }
         let mut depth = 0usize;
         for (offset, character) in code[open_brace..].char_indices() {
             match character {
@@ -423,19 +433,48 @@ impl Method {
 
 /// The first `{` in `code` outside parentheses (which skips `@A({1, 2})`),
 /// where a class or method body starts. `None` when a `;` ends the
-/// declaration first.
+/// declaration first, or the `}` of the body around it.
 fn body_brace(code: &str) -> Option<usize> {
     let mut parentheses = 0usize;
     for (offset, character) in code.char_indices() {
         match character {
             '(' => parentheses += 1,
             ')' => parentheses = parentheses.saturating_sub(1),
-            ';' if parentheses == 0 => return None,
+            ';' | '}' if parentheses == 0 => return None,
             '{' if parentheses == 0 => return Some(offset),
             _ => {}
         }
     }
     None
+}
+
+/// Whether `header`, the code from a diagnostic to the next body, goes on to
+/// another enum constant: it has a comma outside parentheses and type
+/// arguments, and no list of supertypes that the comma could be in.
+fn lists_constants(header: &str) -> bool {
+    let mut parentheses = 0usize;
+    let mut angles = 0usize;
+    let mut comma = None;
+    for (offset, character) in header.char_indices() {
+        match character {
+            '(' => parentheses += 1,
+            ')' => parentheses = parentheses.saturating_sub(1),
+            // A `>` inside parentheses may be a lambda's arrow.
+            '<' if parentheses == 0 => angles += 1,
+            '>' if parentheses == 0 => angles = angles.saturating_sub(1),
+            ',' if parentheses == 0 && angles == 0 => {
+                comma = Some(offset);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(comma) = comma else {
+        return false;
+    };
+    !header[..comma]
+        .split(|character| !is_identifier_char(character))
+        .any(|word| SUPERTYPE_LISTS.contains(&word))
 }
 
 /// The name of the method a `signature` declares: the word before its
@@ -732,6 +771,48 @@ mod tests {
     }
 
     #[test]
+    fn braces_in_a_text_block_are_not_the_bodys() {
+        let text = "class A implements Runnable {\n    String json = \"\"\"\n        }\n        \"\"\";\n}\n";
+        assert_eq!(body_of(text, "class"), Some((28, text.len() - 2)));
+    }
+
+    #[test]
+    fn a_constant_without_a_body_does_not_take_the_next_ones() {
+        let constants = "enum E {\n  A, B(x -> 1, 2) {\n  }, C;\n  abstract void x();\n}\n";
+        assert_eq!(body_of(constants, "A,"), None);
+        let open = constants.find("2) {").unwrap() + 3;
+        let close = constants.find("},").unwrap();
+        assert_eq!(body_of(constants, "B("), Some((open, close)));
+        // The last constant of an enum that ends without a `;`.
+        let last = "enum E implements Runnable {\n  A\n}\nclass F {\n}\n";
+        assert_eq!(body_of(last, "A\n"), None);
+        // Commas in a class's header are not a list of constants.
+        let class = "class B<K, V> extends Base<K, V> implements Runnable, Closeable {\n}\n";
+        assert!(body_of(class, "class").is_some());
+        let sealed = "sealed class S permits A, B {\n}\n";
+        assert!(body_of(sealed, "sealed").is_some());
+        let anonymous = "Map<K, V> m = new AbstractMap<K, V>() {\n};\n";
+        assert!(body_of(anonymous, "AbstractMap").is_some());
+    }
+
+    #[test]
+    fn a_wrapped_header_does_not_indent_the_methods() {
+        let text = "public class Task\n        implements Runnable {\n    private int calls;\n}\n";
+        let body = ClassBody::at(text, 0).unwrap();
+        let run = item(
+            "public void run() {...}",
+            "@Override\npublic void run() {\n    go();\n}",
+        );
+        let methods = vec![Method::from_item(&run, text).unwrap()];
+        let action = body.action("file:///Task.java", &missing(position(0, 0)), &methods);
+        let edit = &action.unwrap()["edit"]["changes"]["file:///Task.java"][0];
+        assert_eq!(
+            edit["newText"],
+            json!("\n    @Override\n    public void run() {\n        go();\n    }\n")
+        );
+    }
+
+    #[test]
     fn snippets_become_plain_text() {
         assert_eq!(plain_text("run() {\n    $0\n}"), "run() {\n    \n}");
         assert_eq!(plain_text("${1:return ${2:null}};$0"), "return null;");
@@ -832,6 +913,31 @@ mod tests {
         );
         assert_eq!(lines[3].1, "int limit) {");
         assert_eq!(lines[4..], stub_body("find"));
+    }
+
+    #[test]
+    fn brackets_in_comments_and_literals_are_not_the_signatures() {
+        // A comment and a string with brackets before the body, `throws` on
+        // a line of its own and the brace on the next.
+        let lines = stub(
+            "@Override\n@Named(\"a) {\") // {\npublic void close(@Size(max = 2) char[] /* ( */ c)\n        throws IOException, TimeoutException\n{\n    char open = '{';\n}",
+        );
+        assert_eq!(lines[3].1, "throws IOException, TimeoutException");
+        assert_eq!(lines[4], (0, "{".to_string()));
+        assert_eq!(lines[5..], stub_body("close"));
+
+        // A whole method on one line, and a name that is not ASCII.
+        let lines = stub("@Override public int gr\u{f6}\u{df}e$() { return 0; }");
+        assert_eq!(lines[0].1, "@Override public int gr\u{f6}\u{df}e$() {");
+        assert_eq!(lines[1..], stub_body("gr\u{f6}\u{df}e$"));
+
+        // Parentheses in the return type's annotation and in a parameter's.
+        assert_eq!(
+            method_name("public @Size(max = 5) List<String> names(@A(b = @C(1)) int x) throws E"),
+            Some("names")
+        );
+        assert_eq!(method_name("public int size ()"), Some("size"));
+        assert_eq!(method_name("@Override"), None);
     }
 
     #[test]
