@@ -9,6 +9,7 @@ This page explains everything about the IntelliJ mode in detail. For a quick set
 - [Build tools and JDKs](#build-tools-and-jdks)
 - [Library sources](#library-sources)
 - [Snippets and new files](#snippets-and-new-files)
+- [Parameter names in completion](#parameter-names-in-completion)
 - [Generating code](#generating-code)
 - [Lombok](#lombok)
 - [Javadoc](#javadoc)
@@ -25,7 +26,7 @@ This page explains everything about the IntelliJ mode in detail. For a quick set
 ## How it works
 
 ```
-Zed  ──LSP──>  java-lsp-proxy  ──LSP──>  intellij-server
+Zed  ──LSP──>  intellij-lsp-proxy  ──LSP──>  intellij-server
                   │
                   ├─ turns jar: library links into real files Zed can open
                   ├─ rewrites IntelliJ hover links into links Zed can follow
@@ -33,14 +34,15 @@ Zed  ──LSP──>  java-lsp-proxy  ──LSP──>  intellij-server
                   │  Maven dependencies, new-file templates and
                   │  Javadoc comments itself
                   ├─ adds code actions that generate getters, setters,
-                  │  constructors, equals() and hashCode(), and that
-                  │  go to a class's tests and back
+                  │  constructors, equals() and hashCode(), that add
+                  │  missing methods, and that go to a class's tests
+                  │  and back
                   ├─ adds TODO comments to the diagnostics
                   └─ relays the debugger and fixes its source paths
 ```
 
 - **intellij-server** is the engine behind JetBrains' "Java and Kotlin by IntelliJ IDEA" extension for VS Code. The extension downloads it directly from `download.jetbrains.com` (about 390 MB, about 1.6 GB unpacked). The version is the one pinned by the latest JetBrains extension on [Open VSX](https://open-vsx.org/extension/JetBrains/intellij-server).
-- **java-lsp-proxy** is a small native program from this repository. It is downloaded from this repository's GitHub releases, or you build it yourself (see [Building the proxy](../README.md#building-the-proxy-yourself)).
+- **intellij-lsp-proxy** is a small native program from this repository. It is downloaded from this repository's GitHub releases, or you build it yourself (see [Building the proxy](../README.md#building-the-proxy-yourself)). JDTLS has its own proxy, `java-lsp-proxy`; both share their base in `crates/proxy-common`.
 
 The server is **opt-in**. It only starts when you list `intellij` in `language_servers` and accept the JetBrains User Agreement in the settings.
 
@@ -139,6 +141,28 @@ This works as long as the file has no type yet. A license comment, a `package` s
 
 The server only completes the keyword here. The proxy asks it to fill in a file template (the `interpolateFileTemplate` command the VS Code extension uses when a file is created) and offers the result as a snippet. The templates are the defaults of the VS Code extension and cannot be changed yet.
 
+## Parameter names in completion
+
+Pick a method from the completion list and its parameter names are put between the parentheses, as JDTLS does it:
+
+```java
+customers.findByNameAndEmail(name, email)
+//                           ^^^^  ^^^^^ placeholders
+```
+
+- The first name is selected. Type to replace it, or press `tab` to keep it and go to the next one. After the last one, `tab` puts the cursor behind the closing parenthesis.
+- This works for methods and constructors (`new Customer(name, email)`).
+- Methods without parameters get empty parentheses as before.
+- Nothing changes where the server does not insert empty parentheses: a method reference (`Customer::getName`) or an overriding method with its body.
+- If the call already has its parentheses, only the name is replaced. Rename `getVorname()` to `getNa`, pick `getName` and you get `getName()`, not `getName()()`. This works with `"guess_method_arguments": "off"` too.
+- When the server does not know the names (a library without sources or debug information shows `(String, int)`), the parentheses stay empty.
+
+The server inserts empty parentheses, but each method in its completion list carries the parameter names (`(String name, String email)`, shown next to the method in the list). The proxy turns the inserted text into a snippet with these names, in the list and again when Zed asks for an item's details (`completionItem/resolve`). If the server's answer to that request lacks the parameter names or the text, the proxy takes them from the item Zed asked about, so the placeholders are not lost when Zed replaces the item with the answer. Constructors with type arguments work too: `new ArrayList<>(initialCapacity)`.
+
+The server inserts its parentheses even when a `(` already follows the word at the cursor, and Zed replaces only the word, so the old parentheses stayed. JDTLS leaves the parentheses out in that case. The proxy does the same: it looks at its copy of the file, and when a `(` follows the word at the cursor, it takes the empty parentheses off the methods and constructors in the answer, before the parameter names would be added. Their ranges end at the `(`, so Zed does not replace the parentheses in the file either. Zed's resolve request carries the shortened text, and the server answers with parentheses again, so the proxy keeps the shortened text there too.
+
+To get empty parentheses back, set `"guess_method_arguments": "off"` in `lsp.intellij.settings` and restart the language server. JDTLS's third choice, `insertBestGuessedArguments` (local variables of a matching type instead of the names), is not offered: the proxy does not know which variables are in scope.
+
 ## Generating code
 
 Open the code actions menu (`cmd-.` on macOS, `ctrl-.` on Linux and Windows) anywhere in a class or enum:
@@ -153,6 +177,7 @@ Open the code actions menu (`cmd-.` on macOS, `ctrl-.` on Linux and Windows) any
 | Generate equals() and hashCode() | Both methods over the fields, with `java.util.Objects` |
 | Generate builder | `builder()`, a static nested `Builder` with one method per field and `build()`, and a private constructor that takes the builder: `Customer.builder().name("Ada").build()` |
 | Generate toString() | From the server itself |
+| Add unimplemented methods | The methods an interface or abstract class still needs, see [Add unimplemented methods](#add-unimplemented-methods) |
 
 The new members are added at the end of the class the cursor is in, indented like the rest of the file. An action is only offered when it has something to add:
 
@@ -166,6 +191,26 @@ The new members are added at the end of the class the cursor is in, indented lik
 - What Lombok writes is not generated again, see [Lombok](#lombok).
 
 The server offers only "Generate toString()". For the rest the proxy asks the server for the class's fields, methods and constructors and writes the members itself. They always cover all fields; there is no dialog to pick some of them. When the editor asks for one kind of action only (for example `source.organizeImports` on save), the generated ones are not added.
+
+### Add unimplemented methods
+
+A class that implements an interface (or extends an abstract class) but lacks some of its methods gets an error: "Class 'OrderServiceImpl' must either be declared abstract or implement abstract method ...". Open the code actions menu on that error and pick **Add unimplemented methods**. It adds all missing methods at once at the end of the class:
+
+```java
+@Override
+public List<Order> findByCustomer(String firstName, String lastName) {
+    // TODO Auto-generated method stub
+    throw new UnsupportedOperationException("Unimplemented method 'findByCustomer'");
+}
+```
+
+- The signatures are written by the server, as IntelliJ IDEA writes them: `@Override`, the parameter names of the interface, generic types filled in (`implements Comparator<Order>` gives `compare(Order o1, Order o2)`), and the imports they need.
+- The body is the one JDTLS writes: a `TODO` (shown as a diagnostic, see [TODO comments](#todo-comments)) and an exception that names the method. A method you forget fails when it is called, instead of quietly returning `0`, `""` or `null` as the server's own body (`return 0;`) would.
+- Also for anonymous classes (`new Runnable() { }`) and enum constants with a body.
+- The action is only offered on the error, as in JDTLS. There is no dialog to pick some of the methods: it always adds all of them.
+- How it works: IntelliJ IDEA's own fix opens a dialog, so the server leaves it out. Its completion in a class body offers every method the class may implement or override (`public void run() {...}`). The proxy asks for that completion at the end of the class, without changing the file, and keeps the items that implement a method: they have `@Override` and do not call `super`, which an overriding method does. Methods that only override one with a body (`toString()`, `equals()`) are not added.
+- Turning off "Insert @Override annotation" in IntelliJ's code style hides the action, since the methods can no longer be told apart.
+- The completion items are resolved 8 at a time, and for at most 6 seconds in all, so a class that extends a large class (hundreds of methods to override) does not flood the server. If some items could not be resolved in time, the action holds the methods found so far, and the next request asks the server again.
 
 ## Go to test
 
@@ -409,12 +454,12 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 
 **Works**
 
-- Completion, including auto import with the package shown (`List (java.util)`). Types from `java.awt`, `com.sun`, `sun`, `jdk`, `org.graalvm` and `io.micrometer.shaded` are sorted to the end of the list, so `java.util.List` comes before `java.awt.List`. They can still be picked.
+- Completion, including auto import with the package shown (`List (java.util)`), and parameter names as placeholders in a completed method (see [Parameter names in completion](#parameter-names-in-completion)). Types from `java.awt`, `com.sun`, `sun`, `jdk`, `org.graalvm` and `io.micrometer.shaded` are sorted to the end of the list, so `java.util.List` comes before `java.awt.List`. They can still be picked.
 - Diagnostics and IntelliJ inspections, for example raw types and unused variables
 - `TODO`, `FIXME` and `XXX` comments as diagnostics, like with JDTLS (see [TODO comments](#todo-comments))
 - Quick fixes and code actions
 - Snippets in code (`sout`, `fori`, `psvm`, ...) and templates for a new file (`class`, `record`, ...), see [Snippets and new files](#snippets-and-new-files)
-- Code actions that generate getters, setters, constructors, `equals()` and `hashCode()` and a builder, see [Generating code](#generating-code)
+- Code actions that generate getters, setters, constructors, `equals()` and `hashCode()` and a builder, and "Add unimplemented methods", see [Generating code](#generating-code)
 - Go to test and back to the tested class from the code actions menu, see [Go to test](#go-to-test)
 - Javadoc after `/**`, with `@param`, `@return` and `@throws`, see [Javadoc](#javadoc)
 - Hover documentation, go to definition, find references, rename, formatting, inlay hints
@@ -481,7 +526,13 @@ You listed `intellij` but did not accept the agreement yet. Read it and set `"ac
 Activate a license or trial (see [License](#license)) and restart the language server.
 
 **Go to definition into libraries or debugging does not work**
-The proxy is too old. This happens if `lsp_proxy_path` points to an old build, or if a proxy was copied into the extension folder by hand (`just proxy-install`). Delete `…/extensions/work/java/bin/java-lsp-proxy` and restart Zed, or rebuild the proxy.
+The proxy is too old. This happens if `lsp_proxy_path` points to an old build, or if a proxy was copied into the extension folder by hand (`just proxy-install`). Delete `…/extensions/work/java/bin/intellij-lsp-proxy` and restart Zed, or rebuild the proxy.
+
+**"java-lsp-proxy only runs JDTLS"**
+`lsp_proxy_path` in `lsp.intellij.settings` still names `java-lsp-proxy`. The IntelliJ server has its own proxy now: point the setting at `intellij-lsp-proxy` (`cargo build --release -p intellij-lsp-proxy`), or remove it to use the downloaded one.
+
+**"intellij-lsp-proxy only runs the IntelliJ server"**
+The other way round: `lsp_proxy_path` in `lsp.jdtls.settings` names `intellij-lsp-proxy`. Point it at `java-lsp-proxy`, or remove it to use the downloaded one.
 
 **The debugged app keeps running after Zed is closed ("Port 8080 already in use")**
 Older proxies left a launched program running when Zed quit during a debug session. The proxy now ends running debug sessions when Zed goes away or the language server shuts down (a program you attached to is only detached, not stopped). As a last resort it stops every process the IntelliJ server started and left behind (this can include a Gradle daemon, which starts again on the next build): first with SIGTERM, so Spring Boot shuts down cleanly, and after 5 seconds with SIGKILL. This applies on macOS and Linux; on Windows the server's process tree is ended when the proxy stops it. If an old process still holds the port, find it with `lsof -i :8080` (Windows: `netstat -ano | findstr :8080`) and stop it.

@@ -15,7 +15,6 @@ use serde_json::{json, Value};
 use crate::{
     document_symbols,
     documents::{offset_at, position_at, TypedRange},
-    http::LspChannel,
     java_files::{own_item, PLAIN_TEXT},
     java_source::{
         after_last_boundary, code_only, hidden_regions, imports_edit, is_hidden_at,
@@ -23,6 +22,7 @@ use crate::{
     },
     query_methods::{may_be_query_method, return_type, suggestions, Field},
 };
+use proxy_common::side_channel::LspChannel;
 
 const REPOSITORY_TYPE: &str = "Repository<";
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);

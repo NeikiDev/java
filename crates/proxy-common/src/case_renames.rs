@@ -20,8 +20,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{lsp_info, lsp_warn};
-use proxy_common::{contains_subslice, encode_lsp, file_uri_to_path, parse_lsp_content};
+use crate::{
+    contains_subslice, encode_lsp, file_uri_to_path, lsp_info, lsp_warn, parse_lsp_content,
+};
 use serde_json::Value;
 
 /// Added to the new name to get the name the file takes in between.
@@ -200,7 +201,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proxy_common::{path_to_file_uri, test_util::unique_temp_dir};
+    use crate::{path_to_file_uri, test_util::unique_temp_dir};
     use serde_json::json;
 
     fn rename(old_uri: &str, new_uri: &str) -> Value {
@@ -327,7 +328,7 @@ mod tests {
 
     #[test]
     fn passes_unrelated_messages_through_unparsed() {
-        let raw = proxy_common::test_util::frame(r#"{"jsonrpc":"2.0","id":1,"result":null}"#);
+        let raw = crate::test_util::frame(r#"{"jsonrpc":"2.0","id":1,"result":null}"#);
         assert!(!may_contain(&raw));
         assert_eq!(split_in_raw(raw.clone()), raw);
     }

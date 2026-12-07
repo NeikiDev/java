@@ -7,6 +7,9 @@ license = "Apache-2.0"
 publish = false
 
 [features]
+# What the language server proxies run on (threads, stdout, loopback TCP).
+# Off for the WASM extension.
+runtime = []
 tokio = ["dep:tokio"]
 test-util = []
 

@@ -20,8 +20,10 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | | |
 |---|---|
 | ✅ | Completion with auto import (`List (java.util)`) |
+| ✅ | Parameter names when a method is completed: `findByName(firstName, lastName)`, `tab` jumps to the next one, like JDTLS |
 | ✅ | Snippets: `sout`, `fori`, `iter`, `psvm` and more, and `class`, `interface`, `record`, `enum` in a new file |
 | ✅ | Generate getters and setters, constructors (all fields, final fields, none), `equals()` and `hashCode()`, a builder, `toString()` from the code actions menu |
+| ✅ | "Add unimplemented methods": add the missing methods of an interface or abstract class from the code actions menu, as in JDTLS |
 | ✅ | Javadoc: type `/**` above a method and get `@param`, `@return` and `@throws` |
 | ✅ | IntelliJ inspections, quick fixes, rename, find references, formatting |
 | ✅ | Renaming a class renames its file too, also when only the case changes (`PersonDTO` → `PersonDto`) on macOS and Windows |
@@ -37,7 +39,6 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | ✅ | `pom.xml`: completion of `groupId`, `artifactId` and `version` from your local Maven repository, and of `${...}` properties |
 | ✅ | Clickable stack traces in the debug console: frames of your code link to the file and line |
 | ✅ | Go to test, and from a test to the class it tests, from the code actions menu |
-| ❌ | "Implement methods": add the missing methods of an interface or abstract class from the code actions menu, like JDTLS's "Add unimplemented methods" |
 | ❌ | Refactorings that ask for a choice or for options (Extract method, Change signature, which import), and the list of conflicts before a rename |
 | ❌ | Typing input (`System.in`) into a program started with the debugger |
 | ❌ | Reload the project or clear the caches without restarting the server, and build errors shown in the status bar |
@@ -159,6 +160,7 @@ Everything goes under `lsp.intellij.settings` in your Zed settings. Only `accept
 | `jvm_args` | `["-Xmx1g"]` | JVM options for the server, for example a lower or higher memory limit (default 2 GB). |
 | `check_updates` | `"always"` | When to look for a new server version: `"always"` (default, at most once a day), `"once"` or `"never"`. |
 | `system_path` | `"/path/to/dir"` | Absolute path where the per-project server folders go. Default: your OS cache folder. |
+| `guess_method_arguments` | `"off"` | What goes between the parentheses of a method picked from the completion list: `"insertParameterNames"` (default, the parameter names as placeholders, see [Parameter names in completion](docs/intellij.md#parameter-names-in-completion)) or `"off"` (empty parentheses, as the server sends them). |
 | `todo_tags` | `["TODO", "FIXME"]` | Comment tags shown as diagnostics (see [TODO comments](docs/intellij.md#todo-comments)). Default: `["TODO", "FIXME", "XXX"]`. `[]` turns them off. |
 
 **License** (details in [docs/intellij.md](docs/intellij.md#license))
@@ -191,7 +193,7 @@ The inlay hint settings are on by default and are read live. The other settings 
 
 | Setting | Example | What it does |
 |---|---|---|
-| `lsp_proxy_path` | `"/path/to/java-lsp-proxy"` | Use a locally built `java-lsp-proxy` instead of the downloaded one. |
+| `lsp_proxy_path` | `"/path/to/intellij-lsp-proxy"` | Use a locally built `intellij-lsp-proxy` instead of the downloaded one. |
 | `intellij_server_path` | `"/path/to/server-root"` | Use your own server installation instead of the managed download. Must be the folder that contains `bin/intellij-server` and `EULA.txt`. |
 | `eula_hash` | `"0123456789abcdef"` | Only with `intellij_server_path`: the first 16 hex digits of the SHA-256 of its `EULA.txt` (`shasum -a 256 EULA.txt \| cut -c1-16`). |
 
@@ -226,12 +228,16 @@ All of them in one block:
       // once a day) | "once" | "never".
       "check_updates": "always",
 
+      // What goes between the parentheses of a completed method:
+      // "insertParameterNames" (default) | "off".
+      "guess_method_arguments": "insertParameterNames",
+
       // Comment tags shown as diagnostics. Default: ["TODO", "FIXME", "XXX"].
       // [] turns them off.
       "todo_tags": ["TODO", "FIXME", "XXX"],
 
-      // Use a locally built java-lsp-proxy instead of the downloaded one.
-      "lsp_proxy_path": "/path/to/java-lsp-proxy",
+      // Use a locally built intellij-lsp-proxy instead of the downloaded one.
+      "lsp_proxy_path": "/path/to/intellij-lsp-proxy",
 
       // Use your own server installation instead of the managed download.
       // It must point at the folder that contains bin/intellij-server and EULA.txt.
@@ -275,7 +281,6 @@ In the order we want to build them:
 
 | Feature | What the server offers | Status |
 |---|---|---|
-| Implement methods | Completion in a class body already offers each missing method with its full signature (`public List<Order> findByCustomer(String firstName, String lastName) {...}`). The quick fix itself is missing, most likely because in IntelliJ it opens a dialog. Plan: build one code action from the completion items, see [docs/implement-methods.md](docs/implement-methods.md) | Seen in completion. Not tried as a code action yet |
 | Refactorings with choices and options | Messages to the editor: pick one action (`intellij/chooseAction`), fill in options (`intellij/editOptions`), show conflicts (`intellij/showConflicts`). The server sends them only to an editor that announces them as experimental capabilities. JetBrains' extension also asks for code actions to be computed lazily (`lazyIntentions`) | Seen. The proxy announces none of them yet, so the server may hold back some refactorings |
 | Checksum of the server download | A `.sha256` file next to every server archive on `download.jetbrains.com`. The hash in Open VSX's `server-bundle.json` is only right for macOS on Apple Silicon | Tried: the files exist for every platform and match JetBrains' extension |
 | Input for debugged programs | `intellij/processInput` sends typed text to the program's `System.in` | Seen |
@@ -318,23 +323,28 @@ Logs: `dev: open language server logs` → `intellij`. More help in [docs/intell
 
 ## Building the proxy yourself
 
-The extension downloads a small helper program, `java-lsp-proxy`, from this repository's releases. To build it yourself (you need Rust):
+The extension downloads a small helper program for each server from this repository's releases: `intellij-lsp-proxy` for IntelliJ, `java-lsp-proxy` for JDTLS. To build them yourself (you need Rust):
 
 ```sh
-cargo build --release -p java-lsp-proxy
+cargo build --release -p intellij-lsp-proxy -p java-lsp-proxy
 ```
 
-Then point the extension to it:
+Then point the extension to them, each in its server's settings:
 
 ```jsonc
-"lsp": { "intellij": { "settings": { "lsp_proxy_path": "/absolute/path/to/target/release/java-lsp-proxy" } } }
+"lsp": {
+  "intellij": { "settings": { "lsp_proxy_path": "/absolute/path/to/target/release/intellij-lsp-proxy" } },
+  "jdtls": { "settings": { "lsp_proxy_path": "/absolute/path/to/target/release/java-lsp-proxy" } }
+}
 ```
+
+`just proxy-install` builds both and copies them into the extension's folder instead.
 
 ## How downloads are checked
 
 | Download | Check |
 |---|---|
-| `java-lsp-proxy`, `gradle-lsp-bridge` | SHA-256 from [`release-checksums.json`](release-checksums.json), recorded by the release workflow |
+| `java-lsp-proxy`, `intellij-lsp-proxy`, `gradle-lsp-bridge` | SHA-256 from [`release-checksums.json`](release-checksums.json), recorded by the release workflow |
 | IntelliJ server | Over HTTPS, the version that JetBrains' newest extension on Open VSX pins. The version name is checked before it is used in a path or URL. No checksum yet ([planned](#planned)) |
 | JDTLS, Lombok, JDK, java-debug, Java Test Runner, Gradle Language Server | Downloaded over HTTPS as in upstream, without a checksum |
 
@@ -346,8 +356,9 @@ This fork is based on [zed-extensions/java](https://github.com/zed-extensions/ja
 
 - The opt-in `intellij` language server: download, license and privacy settings, configuration
 - IntelliJ debug adapters (`intellij_jvm`, `intellij_gradle`, `intellij_bazel`) and gutter debugging of mains and tests
-- Proxy support for IntelliJ: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion, templates for new Java files, code actions that generate getters, setters, constructors, `equals()` and `hashCode()` (leaving out what Lombok writes), Javadoc completion after `/**`
+- A proxy of its own for IntelliJ (`intellij-lsp-proxy`, in `crates/intellij-proxy`), next to the JDTLS proxy, which stays close to upstream. Both share `crates/proxy-common`. The IntelliJ proxy adds: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion, templates for new Java files, code actions that generate getters, setters, constructors, `equals()` and `hashCode()` (leaving out what Lombok writes), Javadoc completion after `/**`
 - Completion labels that show the package (`List (java.util)`), with rarely wanted types (`java.awt`, JDK internals) sorted last
+- Parameter names as placeholders in methods picked from the completion list, as JDTLS inserts them
 - Native binaries downloaded from this repository's releases and checked against SHA-256 checksums
 
 ## Credits

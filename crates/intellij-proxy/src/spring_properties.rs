@@ -33,11 +33,11 @@ use serde_json::{json, Value};
 
 use crate::{
     documents::{document_uri, is_lifecycle_notification, offset_at, track, Documents, TypedRange},
-    http::LspChannel,
     incoming::Incoming,
     lsp_warn,
     output::Output,
 };
+use proxy_common::side_channel::LspChannel;
 
 const KEYS_COMMAND: &str = "intellij.spring.boot.configKeys";
 /// The most keys the server returns for one query.

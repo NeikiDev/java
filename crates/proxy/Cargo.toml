@@ -2,7 +2,7 @@
 name = "java-lsp-proxy"
 version.workspace = true
 edition = "2021"
-description = "Native LSP proxy for the Zed Java extension"
+description = "Native LSP proxy in front of JDTLS for the Zed Java extension"
 license = "Apache-2.0"
 publish = false
 
@@ -11,15 +11,9 @@ name = "java-lsp-proxy"
 path = "src/main.rs"
 
 [dependencies]
-crc32fast = "1"
-percent-encoding = "2"
-proxy-common.workspace = true
+proxy-common = { workspace = true, features = ["runtime"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-zip = { version = "2", default-features = false, features = ["deflate"] }
-
-[target."cfg(unix)".dependencies]
-libc = "0.2"
 
 [dev-dependencies]
-proxy-common = { workspace = true, features = ["test-util"] }
+proxy-common = { workspace = true, features = ["runtime", "test-util"] }

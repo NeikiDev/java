@@ -1,5 +1,5 @@
+use crate::encode_lsp;
 use crate::lsp_warn;
-use proxy_common::encode_lsp;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -40,7 +40,8 @@ impl Output {
         Self::start_with_writer(io::BufWriter::with_capacity(STDOUT_BUFFER, io::stdout()))
     }
 
-    pub(crate) fn start_with_writer(writer: impl Write + Send + 'static) -> Self {
+    /// An output that writes to `writer` instead of stdout (tests).
+    pub fn start_with_writer(writer: impl Write + Send + 'static) -> Self {
         let (sender, receiver) = mpsc::channel();
         let (done_sender, done) = mpsc::channel();
         let failed = Arc::new(AtomicBool::new(false));

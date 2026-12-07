@@ -26,7 +26,8 @@ const GITHUB_REPO: &str = "NeikiDev/java";
 const RELEASE_CHECKSUMS: &str = include_str!("../release-checksums.json");
 
 /// A native helper binary published with each extension release
-/// (`java-lsp-proxy`, `gradle-lsp-bridge`): an explicit setting wins, then a
+/// (`java-lsp-proxy`, `intellij-lsp-proxy`, `gradle-lsp-bridge`): an explicit
+/// setting wins, then a
 /// locally built copy, else the release asset, checked against
 /// [`RELEASE_CHECKSUMS`].
 pub struct NativeBinary {
@@ -35,9 +36,17 @@ pub struct NativeBinary {
 }
 
 impl NativeBinary {
-    /// The proxy every Java language server is launched through.
+    /// The proxy JDTLS is launched through.
     pub const PROXY: Self = Self {
         name: "java-lsp-proxy",
+        configured_path: get_lsp_proxy_path,
+    };
+
+    /// The proxy the IntelliJ server is launched through. Its path setting
+    /// has the same name as the JDTLS proxy's (`lsp_proxy_path`), in the
+    /// IntelliJ server's settings.
+    pub const INTELLIJ_PROXY: Self = Self {
+        name: "intellij-lsp-proxy",
         configured_path: get_lsp_proxy_path,
     };
 
@@ -84,9 +93,11 @@ impl NativeBinary {
             if verify_file(&bin_path, &expected, &label).is_ok() {
                 return Ok(bin_path);
             }
-            // Damaged or not the published file: replace it.
-            fs::remove_dir_all(&version_dir)
-                .map_err(|err| format!("Failed to remove {label}: {err}"))?;
+            // Damaged or not the published file: replace it. Only this
+            // program's file: the other programs of the release share the
+            // folder and may be running (on Windows they cannot be deleted
+            // then, which would block this install too).
+            fs::remove_file(&bin_path).map_err(|err| format!("Failed to remove {label}: {err}"))?;
         } else if bin_path.is_dir() {
             fs::remove_dir_all(&bin_path)
                 .map_err(|err| format!("Failed to remove invalid {name} path: {err}"))?;
@@ -108,7 +119,8 @@ impl NativeBinary {
                 .map_err(|err| format!("Failed to make {name} executable at {bin_path_str}: {err}"))
         });
         if let Err(err) = installed {
-            let _ = fs::remove_dir_all(&version_dir);
+            // Again only this program's file, not its siblings in the folder.
+            let _ = fs::remove_file(&bin_path);
             return Err(err);
         }
         let _ = remove_all_directories_except(NATIVE_BIN_DIR, version);
@@ -134,11 +146,12 @@ fn release_checksum(checksums: &str, version: &str, asset: &str) -> zed::Result<
              To use a program you built yourself, set its path in the settings."
         ));
     }
-    checksums
-        .sha256
-        .get(asset)
-        .cloned()
-        .ok_or_else(|| format!("No checksum for {asset} in release {version}"))
+    checksums.sha256.get(asset).cloned().ok_or_else(|| {
+        format!(
+            "No checksum for {asset} in release {version}, so it cannot be downloaded. \
+                 To use a program you built yourself, set its path in the settings."
+        )
+    })
 }
 
 #[cfg(test)]
@@ -153,7 +166,13 @@ mod tests {
         assert!(!checksums.sha256.is_empty());
         for (asset, hash) in &checksums.sha256 {
             assert!(
-                asset.starts_with("java-lsp-proxy-") || asset.starts_with("gradle-lsp-bridge-"),
+                [
+                    "java-lsp-proxy-",
+                    "intellij-lsp-proxy-",
+                    "gradle-lsp-bridge-"
+                ]
+                .iter()
+                .any(|program| asset.starts_with(program)),
                 "{asset}"
             );
             assert!(is_sha256_hex(hash), "{asset}: {hash}");

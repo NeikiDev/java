@@ -28,10 +28,10 @@ use serde_json::{json, Value};
 
 use crate::{
     document_symbols::{self as symbols, Position},
-    http::LspChannel,
     incoming::Incoming,
     output::Output,
 };
+use proxy_common::side_channel::LspChannel;
 
 const RELATED_TESTS: &str = "intellij/relatedTests";
 /// The command of the proxy's code actions. The server does not know it.

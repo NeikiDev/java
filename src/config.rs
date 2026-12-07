@@ -203,12 +203,14 @@ pub fn get_java_debug_jar(configuration: &Option<Value>, worktree: &Worktree) ->
     configured_path(configuration, worktree, "/java_debug_jar")
 }
 
+/// Path to a locally built proxy for the server whose settings these are:
+/// `java-lsp-proxy` for JDTLS, `intellij-lsp-proxy` for IntelliJ.
 pub fn get_lsp_proxy_path(configuration: &Option<Value>, worktree: &Worktree) -> Option<String> {
     configured_path(configuration, worktree, "/lsp_proxy_path")
 }
 
 /// Path to a local `gradle-lsp-bridge` binary, overriding the downloaded one.
-/// Parallel to [`get_lsp_proxy_path`] for the JDTLS proxy; primarily used to
+/// Parallel to [`get_lsp_proxy_path`] for the proxies; primarily used to
 /// test a locally-built bridge before a release ships the asset.
 pub fn get_gradle_bridge_path(
     configuration: &Option<Value>,

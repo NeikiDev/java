@@ -10,7 +10,7 @@
 //!
 //! [`user_temp`]: crate::user_temp
 
-use proxy_common::file_uri_to_path;
+use crate::file_uri_to_path;
 use serde_json::{json, Value};
 
 /// What to do with an editor message about another server's cached file.

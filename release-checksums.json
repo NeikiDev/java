@@ -1,17 +1,23 @@
 {
-  "version": "v6.8.31-intellij.12",
+  "version": "v6.8.31-intellij.13",
   "sha256": {
-    "java-lsp-proxy-darwin-aarch64.tar.gz": "269af1a1aef2a101200b4a0b4feab8ba4c33227b4eaef146fb50110894a052c5",
-    "java-lsp-proxy-darwin-x86_64.tar.gz": "747bb1824275e5622bfea32df90bed84887b2ea3a1707adac03bf46f54c66fb0",
-    "java-lsp-proxy-linux-aarch64.tar.gz": "a51974be1217cbcac932041158de4eb5913dcdc8bfe44b336a85cfd889bca2d2",
-    "java-lsp-proxy-linux-x86_64.tar.gz": "93e9b35f0700fcd55a71556247b78423b58ae9b0ba40017781950535c3a400b7",
-    "java-lsp-proxy-windows-aarch64.zip": "894be7a51d0483ace4d4b9b8f0ee2f6f043cb80d8797e40f4d913362cc4a2ed3",
-    "java-lsp-proxy-windows-x86_64.zip": "4b85884a584b5f9f6d723adddcb32e56d11f5f8d15ce941aa0d4316bb1371c62",
-    "gradle-lsp-bridge-darwin-aarch64.tar.gz": "b211726d148d2bf6ab345c9b388dc350da5c1c96eb257a61d47ebd9c414e3c60",
-    "gradle-lsp-bridge-darwin-x86_64.tar.gz": "365f190973682a36a7137d6ea70abf9ae333b5717ade0fca112f3fe3432131ac",
-    "gradle-lsp-bridge-linux-aarch64.tar.gz": "b037861170d787dc651a2150a07fccdf9d161d4e9a86c052bfd9bab074ee3aa8",
-    "gradle-lsp-bridge-linux-x86_64.tar.gz": "481ad5884e608d6b5a5e6f217202662ce076377394ea88fadf9e3dfa03346c17",
-    "gradle-lsp-bridge-windows-aarch64.zip": "5cd0aa59847b8216c1e9b6b8af8560b788ece021c5451376418e4129b2662394",
-    "gradle-lsp-bridge-windows-x86_64.zip": "7194c7d564e8c9dc012bd86fc7cfc64adcb48fca1c3bf2b7323aba47230a43e5"
+    "java-lsp-proxy-darwin-aarch64.tar.gz": "1c9c63197a14ee22c30a666bc46d01ed73f135fc3bf7e3f1b8aee2c285a17cbd",
+    "java-lsp-proxy-darwin-x86_64.tar.gz": "695c4e24f98ceaedbbe2e412fdee6282144ef81172cf9faf3f3ee6cf302d2e7b",
+    "java-lsp-proxy-linux-aarch64.tar.gz": "d2b412619553a9cb1879fc36418088dda3b129102cb7128bc38528a95b2ec4ac",
+    "java-lsp-proxy-linux-x86_64.tar.gz": "db3b41941b32783a1db091c71bb0a8c10b990ffa3cc1d597d5a4636267d7b093",
+    "java-lsp-proxy-windows-aarch64.zip": "856836902e96693de3887131c63ec3f07b21b1bbda2b38de5138b6e2275b3d30",
+    "java-lsp-proxy-windows-x86_64.zip": "23148f79afd7482e1c814dbc284a67f600a28aa5e9f8124b942605f10b8e8810",
+    "intellij-lsp-proxy-darwin-aarch64.tar.gz": "fcad2891eaa7d98bbcfe093dc973e59a16b76d39c9a5b5239f8f77feab07338b",
+    "intellij-lsp-proxy-darwin-x86_64.tar.gz": "77b61dca170ad312648003f64075ed5da5bd6a9f9a889785f3a9ec282828b5d8",
+    "intellij-lsp-proxy-linux-aarch64.tar.gz": "eafc41d1a0c715684cf6667c4121ab1faa6d6d2497e3938ff495a46cd3727454",
+    "intellij-lsp-proxy-linux-x86_64.tar.gz": "4785641ff1d2d0a5cb52d4efb300c48f1c38ab825735d9207f764309d1dce930",
+    "intellij-lsp-proxy-windows-aarch64.zip": "0279663ef390b9a9924d7e01d129b109533d5f6dcc83dcdc182a18e06de47896",
+    "intellij-lsp-proxy-windows-x86_64.zip": "543c0474d30b9dce3d2c28cf03ef403450b23d10f38648461dfc7b7f0d70af94",
+    "gradle-lsp-bridge-darwin-aarch64.tar.gz": "ac74915b167701a9a938e9298cba9cc5500cb275583e5d3b475b3926f98f1547",
+    "gradle-lsp-bridge-darwin-x86_64.tar.gz": "ab637f2ac8e4bf8ed1cddb45884e51fb4f82b196be2d06da81c4534b13633c47",
+    "gradle-lsp-bridge-linux-aarch64.tar.gz": "977c5f28c8b0a55500d35ca8da873867685c20ac5e61d11f730ef171a0fa174b",
+    "gradle-lsp-bridge-linux-x86_64.tar.gz": "a817c00fad98997413392ba7959ba0d684b910cd7b386034fa28818cbf4a277a",
+    "gradle-lsp-bridge-windows-aarch64.zip": "9f6339984633542ff25d5e6a20763def3555fbc1463b11926f9ded9fcb263a1e",
+    "gradle-lsp-bridge-windows-x86_64.zip": "18c6746cb83fca68834537da0fef78e46d86fa13556b2a04a388ab0d9a8e06ad"
   }
 }

@@ -1,6 +1,7 @@
 //! What the proxy adds in Java files: completion items
 //! ([`crate::spring_data`], [`crate::file_templates`], [`crate::javadoc`])
-//! and code actions ([`crate::code_generation`], [`crate::related_tests`]).
+//! and code actions ([`crate::code_generation`], [`crate::related_tests`],
+//! [`crate::implement_methods`]).
 //!
 //! Where one of them applies, the editor's request is not forwarded. The
 //! proxy sends the same request to the server itself, builds its own part
@@ -35,8 +36,9 @@ use crate::{
     code_generation,
     completions::demote_unlikely_types,
     documents::{document_uri, is_lifecycle_notification, track, Documents},
+    existing_parentheses::ExistingParentheses,
     file_templates::{new_file_at, NewFile},
-    http::LspChannel,
+    implement_methods::{self, ImplementMethods},
     incoming::Incoming,
     javadoc::{javadoc_at, Javadoc},
     output::Output,
@@ -44,6 +46,7 @@ use crate::{
     spring_data::{method_name_at, MethodName},
     todo_comments::{Tags, TodoDiagnostics},
 };
+use proxy_common::side_channel::LspChannel;
 
 /// Marks the proxy's items in `data`, so their `completionItem/resolve` is
 /// answered here: the server does not know them.
@@ -62,6 +65,7 @@ pub struct JavaFiles<W> {
     documents: Documents,
     symbols: SymbolCache,
     related_tests: RelatedTests,
+    implement_methods: ImplementMethods,
     todo: Option<TodoDiagnostics>,
 }
 
@@ -171,8 +175,15 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
             documents: Documents::default(),
             symbols: SymbolCache::default(),
             related_tests: RelatedTests::default(),
+            implement_methods: ImplementMethods::default(),
             todo: None,
         }
+    }
+
+    /// Takes the second pair of parentheses off the server's completions in
+    /// front of a `(`, which it finds in the text of the open Java files.
+    pub fn existing_parentheses(&self) -> ExistingParentheses {
+        ExistingParentheses::new(self.documents.clone())
     }
 
     /// Report the comment `tags` of open Java files as diagnostics. The
@@ -210,6 +221,7 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
             track(&mut self.documents.lock().unwrap(), uri, message);
             let closed = method == Some("textDocument/didClose");
             self.symbols.changed(uri, closed);
+            self.implement_methods.files_changed();
             if let Some(todo) = &self.todo {
                 todo.track(uri, message);
             }
@@ -290,7 +302,10 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
         let (Some(id), Some(params)) = (message.get("id"), message.get("params")) else {
             return false;
         };
-        if !code_generation::may_offer(params) && !related_tests::may_offer(params) {
+        if !code_generation::may_offer(params)
+            && !related_tests::may_offer(params)
+            && !implement_methods::may_offer(params)
+        {
             return false;
         }
         let Some(text) = self.documents.lock().unwrap().get(uri).cloned() else {
@@ -302,10 +317,19 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
         let (channel, uri, params) = (self.channel.clone(), uri.to_string(), params.clone());
         let symbols = self.symbols.clone();
         let related_tests = self.related_tests.clone();
+        let implement_methods = self.implement_methods.clone();
         self.output
             .respond_from_worker("java-code-actions", id.clone(), move || {
-                let (generated, mut response) = thread::scope(|scope| {
+                let (implemented, generated, mut response) = thread::scope(|scope| {
+                    let implemented = scope.spawn(|| {
+                        implement_methods.action(&channel, &text, &uri, revision, &params)
+                    });
                     let generated = scope.spawn(|| {
+                        if !code_generation::may_offer(&params)
+                            && !related_tests::may_offer(&params)
+                        {
+                            return Vec::new();
+                        }
                         let symbols = symbols.fetch(&channel, &uri, revision);
                         let mut actions = code_generation::actions(&text, &uri, &symbols, &params);
                         actions.extend(related_tests.actions(&channel, &uri, &symbols, &params));
@@ -316,9 +340,16 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
                         params.clone(),
                         FORWARD_TIMEOUT,
                     );
-                    (generated.join().unwrap_or_default(), response)
+                    (
+                        implemented.join().ok().flatten(),
+                        generated.join().unwrap_or_default(),
+                        response,
+                    )
                 });
-                with_actions(response["result"].take(), generated)
+                // The quick fix comes right after the server's, before the
+                // generated members.
+                let actions = implemented.into_iter().chain(generated).collect();
+                with_actions(response["result"].take(), actions)
             })
     }
 }
@@ -780,6 +811,229 @@ mod tests {
             session.editor_receives(),
             json!({ "jsonrpc": "2.0", "id": 8, "result": null })
         );
+    }
+
+    const TASK_URI: &str = "file:///p/Task.java";
+    const TASK: &str = "import java.util.concurrent.Callable;\n\n\
+        class Task implements Callable<List<String>> {\n\
+        }\n";
+
+    fn implement_request(only: Option<Value>) -> Value {
+        let name = json!({ "start": position(2, 6), "end": position(2, 10) });
+        let mut request = code_action_request(TASK_URI, only);
+        request["params"]["range"] = name.clone();
+        request["params"]["context"]["diagnostics"] = json!([{
+            "range": name,
+            "severity": 1,
+            "code": implement_methods::MISSING_METHOD,
+            "message": "Class 'Task' must either be declared abstract or implement abstract method 'call()' in 'Callable'"
+        }]);
+        request
+    }
+
+    /// What the server answers while the quick fix is built: completion at
+    /// the end of the class offers `call()` (to implement), `toString()`
+    /// (to override) and a type.
+    fn task_answer(request: &Value) -> Value {
+        match request["method"].as_str() {
+            Some("textDocument/codeAction") => json!([{ "title": "Make 'Task' abstract" }]),
+            Some("textDocument/documentSymbol") => json!([]),
+            Some("textDocument/completion") => {
+                assert_eq!(request["params"]["position"], position(3, 0));
+                json!({ "isIncomplete": true, "items": [
+                    { "label": "String", "kind": 7, "data": 1 },
+                    { "label": "public List<String> call() {...}", "kind": 2, "data": 2 },
+                    { "label": "public String toString() {...}", "kind": 2, "data": 3 }
+                ] })
+            }
+            Some("completionItem/resolve") => match request["params"]["data"].as_u64() {
+                Some(2) => json!({
+                    "label": "public List<String> call() {...}",
+                    "insertTextFormat": SNIPPET,
+                    "textEdit": {
+                        "range": { "start": position(3, 0), "end": position(3, 0) },
+                        "newText": "@Override\npublic List<String> call() throws Exception {\n    return List.of();$0\n}"
+                    },
+                    "additionalTextEdits": [{
+                        "range": { "start": position(0, 0), "end": position(0, 0) },
+                        "newText": "import java.util.List;\n"
+                    }]
+                }),
+                Some(3) => json!({
+                    "label": "public String toString() {...}",
+                    "insertText": "@Override\npublic String toString() {\n    return super.toString();\n}"
+                }),
+                other => panic!("unexpected resolve of {other:?}"),
+            },
+            other => panic!("unexpected request {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_methods_are_implemented_from_the_servers_completion() {
+        let mut session = Session::start();
+        session.open(TASK_URI, TASK);
+        // Only quick fixes: neither the symbols nor the tests are asked for.
+        let quick_fixes = Some(json!(["quickfix"]));
+        assert!(session.editor_sends(implement_request(quick_fixes.clone())));
+        let mut methods: Vec<String> = (0..4)
+            .map(|_| session.server_answers(task_answer))
+            .collect();
+        methods.sort();
+        assert_eq!(
+            methods,
+            [
+                "completionItem/resolve",
+                "completionItem/resolve",
+                "textDocument/codeAction",
+                "textDocument/completion"
+            ]
+        );
+        let response = session.editor_receives();
+        let actions = response["result"].as_array().unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0]["title"], json!("Make 'Task' abstract"));
+        assert_eq!(actions[1]["title"], json!("Add unimplemented methods"));
+        assert_eq!(actions[1]["kind"], json!("quickfix"));
+        let edits = actions[1]["edit"]["changes"][TASK_URI].as_array().unwrap();
+        assert_eq!(edits[0]["newText"], json!("import java.util.List;\n"));
+        assert_eq!(edits[0]["range"]["start"], position(0, 0));
+        assert_eq!(
+            edits[1]["newText"],
+            json!("    @Override\n    public List<String> call() throws Exception {\n        // TODO Auto-generated method stub\n        throw new UnsupportedOperationException(\"Unimplemented method 'call'\");\n    }\n")
+        );
+        assert_eq!(edits[1]["range"]["start"], position(3, 0));
+
+        // The cursor rests on the class again: the answer is kept.
+        assert!(session.editor_sends(implement_request(quick_fixes.clone())));
+        assert_eq!(
+            session.server_answers(task_answer),
+            "textDocument/codeAction"
+        );
+        let again = session.editor_receives();
+        assert_eq!(
+            again["result"][1]["title"],
+            json!("Add unimplemented methods")
+        );
+
+        // Another file changed, maybe the interface: the server is asked
+        // again.
+        session.open("file:///p/Other.java", "interface Other {}\n");
+        assert!(session.editor_sends(implement_request(quick_fixes)));
+        let asked = (0..4)
+            .map(|_| session.server_answers(task_answer))
+            .filter(|method| method == "textDocument/completion")
+            .count();
+        assert_eq!(asked, 1);
+        session.editor_receives();
+    }
+
+    #[test]
+    fn no_quick_fix_without_methods_to_implement() {
+        let mut session = Session::start();
+        session.open(TASK_URI, TASK);
+        assert!(session.editor_sends(implement_request(Some(json!(["quickfix"])))));
+        for _ in 0..2 {
+            session.server_answers(|request| match request["method"].as_str() {
+                Some("textDocument/completion") => json!([{ "label": "String" }]),
+                _ => json!([{ "title": "Make 'Task' abstract" }]),
+            });
+        }
+        let response = session.editor_receives();
+        assert_eq!(response["result"].as_array().unwrap().len(), 1);
+    }
+
+    /// The server's answers for a class offered `m0()` to `m{count - 1}()`;
+    /// the last item writes the same method as the first.
+    fn many_methods_answer(count: u64, failing: Option<u64>) -> impl Fn(&Value) -> Value {
+        move |request: &Value| match request["method"].as_str() {
+            Some("textDocument/completion") => {
+                let items: Vec<Value> = (0..count)
+                    .map(|i| json!({ "label": format!("public void m{i}() {{...}}"), "data": i }))
+                    .collect();
+                json!(items)
+            }
+            Some("completionItem/resolve") => {
+                let data = request["params"]["data"].as_u64().unwrap();
+                if Some(data) == failing {
+                    return json!("fail");
+                }
+                let name = if data == count - 1 { 0 } else { data };
+                json!({ "insertText": format!("@Override\npublic void m{name}() {{\n}}") })
+            }
+            _ => json!([]),
+        }
+    }
+
+    /// Answer the next request, or fail it with an error when `answer`
+    /// gives `"fail"`.
+    fn answer_or_fail(session: &mut Session, answer: &impl Fn(&Value) -> Value) -> String {
+        let frame = session.server.read_message().unwrap().unwrap();
+        let request = parse_lsp_content(&frame).unwrap();
+        let result = answer(&request);
+        let response = if result == json!("fail") {
+            json!({ "jsonrpc": "2.0", "id": request["id"], "error": { "code": -32603, "message": "x" } })
+        } else {
+            json!({ "jsonrpc": "2.0", "id": request["id"], "result": result })
+        };
+        assert!(session.pending.route(response).is_none());
+        request["method"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn many_methods_are_resolved_in_order_and_added_once() {
+        let mut session = Session::start();
+        session.open(TASK_URI, TASK);
+        let quick_fixes = Some(json!(["quickfix"]));
+        assert!(session.editor_sends(implement_request(quick_fixes)));
+        let answer = many_methods_answer(30, None);
+        // The code action, the completion and one resolve per item, all
+        // answered although only a few are open at a time.
+        for _ in 0..32 {
+            answer_or_fail(&mut session, &answer);
+        }
+        let response = session.editor_receives();
+        let action = &response["result"][0];
+        assert_eq!(action["title"], json!("Add unimplemented methods"));
+        let edits = action["edit"]["changes"][TASK_URI].as_array().unwrap();
+        let text = edits[0]["newText"].as_str().unwrap();
+        let names: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("public void "))
+            .collect();
+        let expected: Vec<String> = (0..29).map(|i| format!("m{i}() {{")).collect();
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn an_answer_with_a_failed_resolve_is_not_kept() {
+        let mut session = Session::start();
+        session.open(TASK_URI, TASK);
+        let quick_fixes = Some(json!(["quickfix"]));
+        let answer = many_methods_answer(3, Some(1));
+        for _ in 0..2 {
+            assert!(session.editor_sends(implement_request(quick_fixes.clone())));
+            let mut methods: Vec<String> = (0..5)
+                .map(|_| answer_or_fail(&mut session, &answer))
+                .collect();
+            methods.sort();
+            // Asked again the second time: the first answer missed `m1()`.
+            assert_eq!(
+                methods,
+                [
+                    "completionItem/resolve",
+                    "completionItem/resolve",
+                    "completionItem/resolve",
+                    "textDocument/codeAction",
+                    "textDocument/completion"
+                ]
+            );
+            let response = session.editor_receives();
+            assert_eq!(
+                response["result"][0]["title"],
+                json!("Add unimplemented methods")
+            );
+        }
     }
 
     #[test]

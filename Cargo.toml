@@ -31,13 +31,14 @@ resolver = "3"
 members = [
   ".",
   "crates/gradle-bridge",
+  "crates/intellij-proxy",
   "crates/proxy",
   "crates/proxy-common",
 ]
 default-members = ["."]
 
 [workspace.package]
-version = "6.8.31-intellij.12"
+version = "6.8.31-intellij.13"
 
 [workspace.dependencies]
 proxy-common = { path = "crates/proxy-common" }

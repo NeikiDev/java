@@ -75,8 +75,8 @@ pub fn relay(
 
 /// Two ends of a loopback connection, for tests that stand in for the
 /// editor or the server. Reads time out instead of hanging a failed test.
-#[cfg(test)]
-pub(crate) fn connected_streams() -> (TcpStream, TcpStream) {
+#[cfg(any(test, feature = "test-util"))]
+pub fn connected_streams() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (server, _) = listener.accept().unwrap();

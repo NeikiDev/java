@@ -16,6 +16,16 @@ Undo each "break it" edit after checking it. Items marked "known gap" are limits
 - [ ] Break it: change `:name` to `:nam` in the query, expect a parameter mismatch
 - [ ] Go to definition on `Customer` inside the JPQL string
 
+## Parameter names in completion (`CustomerController.java`)
+- [ ] In a method, type `service.reg` and pick `register`: `register(name, email)` is inserted, `name` is selected
+- [ ] Type over `name`, press `tab`: `email` is selected. Press `tab` again: the cursor is behind `)`
+- [ ] Type `service.activeC` and pick `activeCustomers`: `activeCustomers()` as before, no placeholder
+- [ ] Type `service::reg` and pick `register`: `service::register` without parentheses
+- [ ] Existing parentheses: write `service.activeCustomers();`, put the cursor behind `active`, delete `Customers`, type `C` and pick `activeCustomers` with `tab`: still `service.activeCustomers();`, no `()()`. Pick it again a few times: no new parentheses
+- [ ] Same with arguments: write `service.register("a", "b");`, change `register` to `reg` (cursor before `(`), pick `register`: `service.register("a", "b");`, no placeholders and no extra `()`
+- [ ] Cursor inside the name: in `service.activeCustomers();` put the cursor behind `activeC`, open completion (`ctrl-space`), pick `activeCustomers`: one `()` only
+- [ ] Set `"guess_method_arguments": "off"` in `lsp.intellij.settings`, restart the server: `register()` with empty parentheses. The proxy log shows `Arguments of completed methods: off` at startup
+
 ## JPA entities (`Customer.java`, `PurchaseOrder.java`)
 - [ ] Break it: change `mappedBy = "customer"` to `mappedBy = "owner"`, expect an error
 - [ ] Break it: remove `@Id` from `PurchaseOrder`, expect an entity error
@@ -26,6 +36,14 @@ Undo each "break it" edit after checking it. Items marked "known gap" are limits
 - [ ] "Generate equals() and hashCode()" is not offered here, because `Customer` is an `@Entity`
 - [ ] In `CustomerService.java` it is offered: it adds both methods at the end of the class and imports `java.util.Objects`
 - [ ] Undo, run "Generate setters" in `Customer.java`, open the menu again: "Generate setters" is no longer offered
+
+## Add unimplemented methods
+- [ ] Create `customer/CustomerByName.java` with `public class CustomerByName implements Comparator<Customer>, Supplier<List<Customer>> {}` (let completion import `Comparator`, `Supplier` and `List`): the class name gets the error "must either be declared abstract or implement abstract method"
+- [ ] Code actions (cmd-.) on the class name offer "Add unimplemented methods". It adds `compare(Customer o1, Customer o2)` and `get()` with `@Override`, inside the class, indented like the file. Each body is `// TODO Auto-generated method stub` and `throw new UnsupportedOperationException("Unimplemented method 'compare'");` (with the method's name). The error is gone
+- [ ] `toString()`, `equals()` and `hashCode()` are not added
+- [ ] Imports: write `public class CustomerSet implements java.util.function.Supplier<java.util.Set<Customer>> {}` without imports. "Add unimplemented methods" adds `get()`, and `Set` is either imported once or written as `java.util.Set`
+- [ ] Anonymous class: in a method write `Runnable r = new Runnable() {};`. On the error, "Add unimplemented methods" adds `run()` inside the braces
+- [ ] Delete the files again
 
 ## Spring beans
 - [ ] Break it: remove `@Service` from `CustomerService`, expect "no bean found" on the controller constructor
