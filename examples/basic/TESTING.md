@@ -11,6 +11,7 @@ Logs: `zed: open log` and, for the server, the language server log view
 - [ ] Completion on `greeter.` in `App.java` lists `greet`, `shout`
 - [ ] Pick `greet` from that list: `greet(person)` is inserted with `person` selected, type to replace it
 - [ ] Type `new Greet` and pick the constructor: `new Greeter(salutation)` with `salutation` selected
+- [ ] Type `new Perso` and pick the record's constructor (`Person dev.example.demo(String name, int age)`, listed once): `new Person(name, age)` with `name` selected, `tab` goes to `age`
 - [ ] Write `greeter.greet(person);`, change `greet` to `gre` (cursor right before `(`), press `tab` on `greet`: `greeter.greet(person);`, no `()()`
 - [ ] Type `new ArrayList` and pick the constructor with `int initialCapacity`: `new ArrayList<>(initialCapacity)` with `initialCapacity` selected (if the server inserts `<>`)
 - [ ] Hover on `Gson` shows Javadoc

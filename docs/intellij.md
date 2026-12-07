@@ -485,6 +485,7 @@ These are limits of the JetBrains server, not of Zed or this extension:
 - Completion of values in `application.properties` (the server knows a key's type and default, not its allowed values)
 - Anything else in `pom.xml`: hover, go to definition, diagnostics (use the XML extension's language server for element names and validation)
 - Method bodies of classes without sources (the server only produces signature stubs, it does not run a full decompiler)
+- Parameter names for a class with several constructors: the server lists them as one item without parameters, so `new Car(` gets empty parentheses (see [Parameter names in completion](#parameter-names-in-completion))
 
 If you miss one of these, ask JetBrains for it, since they want feedback on the extension.
 

@@ -20,7 +20,7 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | | |
 |---|---|
 | ✅ | Completion with auto import (`List (java.util)`) |
-| ✅ | Parameter names when a method is completed: `findByName(firstName, lastName)`, `tab` jumps to the next one, like JDTLS |
+| ✅ | Parameter names when a method or constructor is completed: `findByName(firstName, lastName)`, `new Person(name, age)`, `tab` jumps to the next one, like JDTLS |
 | ✅ | Snippets: `sout`, `fori`, `iter`, `psvm` and more, and `class`, `interface`, `record`, `enum` in a new file |
 | ✅ | Generate getters and setters, constructors (all fields, final fields, none), `equals()` and `hashCode()`, a builder, `toString()` from the code actions menu |
 | ✅ | "Add unimplemented methods": add the missing methods of an interface or abstract class from the code actions menu, as in JDTLS |
@@ -356,9 +356,9 @@ This fork is based on [zed-extensions/java](https://github.com/zed-extensions/ja
 
 - The opt-in `intellij` language server: download, license and privacy settings, configuration
 - IntelliJ debug adapters (`intellij_jvm`, `intellij_gradle`, `intellij_bazel`) and gutter debugging of mains and tests
-- A proxy of its own for IntelliJ (`intellij-lsp-proxy`, in `crates/intellij-proxy`), next to the JDTLS proxy, which stays close to upstream. Both share `crates/proxy-common`. The IntelliJ proxy adds: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion, templates for new Java files, code actions that generate getters, setters, constructors, `equals()` and `hashCode()` (leaving out what Lombok writes), Javadoc completion after `/**`
+- A proxy of its own for IntelliJ (`intellij-lsp-proxy`, in `crates/intellij-proxy`), next to the JDTLS proxy, which stays close to upstream. Both share `crates/proxy-common`. The IntelliJ proxy adds: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion, templates for new Java files, code actions that generate getters, setters, constructors, `equals()` and `hashCode()` (leaving out what Lombok writes), Javadoc completion after `/**`, "Add unimplemented methods", go to test, clickable stack traces in the debug console, and file renames when a class rename only changes case
 - Completion labels that show the package (`List (java.util)`), with rarely wanted types (`java.awt`, JDK internals) sorted last
-- Parameter names as placeholders in methods picked from the completion list, as JDTLS inserts them
+- Parameter names as placeholders in methods and constructors picked from the completion list, as JDTLS inserts them, and items the server lists twice shown once
 - Native binaries downloaded from this repository's releases and checked against SHA-256 checksums
 
 ## Credits
