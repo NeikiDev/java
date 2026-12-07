@@ -152,10 +152,13 @@ customers.findByNameAndEmail(name, email)
 - The first name is selected. Type to replace it, or press `tab` to keep it and go to the next one. After the last one, `tab` puts the cursor behind the closing parenthesis.
 - This works for methods and constructors (`new Customer(name, email)`).
 - Methods without parameters get empty parentheses as before.
-- Nothing changes where the server does not insert empty parentheses: a method reference (`Customer::getName`), an overriding method with its body, or a call whose parentheses are already in the file.
+- Nothing changes where the server does not insert empty parentheses: a method reference (`Customer::getName`) or an overriding method with its body.
+- If the call already has its parentheses, only the name is replaced. Rename `getVorname()` to `getNa`, pick `getName` and you get `getName()`, not `getName()()`. This works with `"guess_method_arguments": "off"` too.
 - When the server does not know the names (a library without sources or debug information shows `(String, int)`), the parentheses stay empty.
 
 The server inserts empty parentheses, but each method in its completion list carries the parameter names (`(String name, String email)`, shown next to the method in the list). The proxy turns the inserted text into a snippet with these names, in the list and again when Zed asks for an item's details (`completionItem/resolve`). If the server's answer to that request lacks the parameter names or the text, the proxy takes them from the item Zed asked about, so the placeholders are not lost when Zed replaces the item with the answer. Constructors with type arguments work too: `new ArrayList<>(initialCapacity)`.
+
+The server inserts its parentheses even when a `(` already follows the word at the cursor, and Zed replaces only the word, so the old parentheses stayed. JDTLS leaves the parentheses out in that case. The proxy does the same: it looks at its copy of the file, and when a `(` follows the word at the cursor, it takes the empty parentheses off the methods and constructors in the answer, before the parameter names would be added. Their ranges end at the `(`, so Zed does not replace the parentheses in the file either. Zed's resolve request carries the shortened text, and the server answers with parentheses again, so the proxy keeps the shortened text there too.
 
 To get empty parentheses back, set `"guess_method_arguments": "off"` in `lsp.intellij.settings` and restart the language server. JDTLS's third choice, `insertBestGuessedArguments` (local variables of a matching type instead of the names), is not offered: the proxy does not know which variables are in scope.
 

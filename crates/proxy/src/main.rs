@@ -7,6 +7,7 @@ mod dap_relay;
 mod decompile;
 mod document_symbols;
 mod documents;
+mod existing_parentheses;
 mod file_templates;
 mod http;
 mod import_progress;
@@ -37,6 +38,7 @@ use argument_placeholders::PendingResolves;
 use completion_triggers::AddedTriggers;
 use completions::{process_completions, sanitize_resolved_completion};
 use decompile::{DecompileCoordinator, Priority, RewriteJob, RewriteMode, SharedWriter};
+use existing_parentheses::ExistingParentheses;
 use http::{handle_http, LspChannel};
 use import_progress::ImportProgress;
 use java_files::JavaFiles;
@@ -160,6 +162,9 @@ struct StdinContext {
     /// IntelliJ mode with parameter names: the methods the editor asks to
     /// resolve.
     resolves: Option<PendingResolves>,
+    /// IntelliJ mode: the resolved methods that keep their text without
+    /// parentheses.
+    parentheses: Option<ExistingParentheses>,
 }
 
 struct StdoutContext {
@@ -187,6 +192,9 @@ struct StdoutContext {
     /// IntelliJ mode: the methods the editor asked to resolve, to complete
     /// the server's answers.
     resolves: PendingResolves,
+    /// IntelliJ mode: the answers whose methods lose their parentheses,
+    /// because the document has them already.
+    parentheses: ExistingParentheses,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -326,6 +334,10 @@ fn main() {
         );
     }
     let resolves = PendingResolves::default();
+    let parentheses = ExistingParentheses::default();
+    if let Some(java) = java.as_mut() {
+        java.watch_existing_parentheses(parentheses.clone());
+    }
     let todo = java.as_mut().and_then(|java| {
         let tags = todo_tags_from_env_value(env::var(TODO_TAGS_ENV).ok().as_deref());
         lsp_info!("TODO comments reported as diagnostics: {tags:?}");
@@ -356,6 +368,7 @@ fn main() {
         resolves: (server_mode() == ServerMode::Intellij
             && method_arguments == MethodArguments::ParameterNames)
             .then(|| resolves.clone()),
+        parentheses: (server_mode() == ServerMode::Intellij).then(|| parentheses.clone()),
     };
     // The stdio threads wake the main thread when they end, so it does not
     // have to poll the child to notice a closed transport.
@@ -383,6 +396,7 @@ fn main() {
             .then(|| ImportProgress::new(output.clone(), &owned_id_prefix)),
         method_arguments,
         resolves,
+        parentheses,
     };
     let waker = main_thread;
     let stdout_thread = thread::spawn(move || {
@@ -515,6 +529,9 @@ fn run_zed_input(context: StdinContext) {
             }
             if let Some(resolves) = &context.resolves {
                 resolves.remember(&raw);
+            }
+            if let Some(parentheses) = &context.parentheses {
+                parentheses.remember_resolve(&raw);
             }
             match route_intellij_input(raw) {
                 IntellijInput::Forward(raw) => {
@@ -922,6 +939,7 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     let adds_parameter_names = context.method_arguments == MethodArguments::ParameterNames;
     let mut has_parameter_names = adds_parameter_names && argument_placeholders::may_concern(&raw);
     let may_resolve = adds_parameter_names && context.resolves.may_answer(&raw);
+    let may_lose_parentheses = context.parentheses.may_answer(&raw);
     let declares_triggers = completion_triggers::may_declare(&raw);
     let declares_commands = related_tests::may_declare(&raw);
     let todo = context.todo.as_ref().filter(|todo| todo.may_concern(&raw));
@@ -930,7 +948,8 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
         && !has_nav_link
         && !has_completions
         && !has_parameter_names
-        && !may_resolve;
+        && !may_resolve
+        && !may_lose_parentheses;
     if is_plain && !declares_triggers && !declares_commands && todo.is_none() {
         return OutputRoute::Raw(raw);
     }
@@ -956,6 +975,9 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     changed |= declares_triggers && context.triggers.add_to(&mut message);
     changed |= declares_commands && related_tests::declare_command(&mut message);
     changed |= has_completions && completions::demote_unlikely_types(&mut message);
+    // Before the parameter names: a method that loses its parentheses gets
+    // none.
+    changed |= may_lose_parentheses && context.parentheses.remove_from(&mut message);
     changed |= has_parameter_names && argument_placeholders::add_to(&mut message);
     changed |= todo.is_some_and(|todo| todo.complete(&mut message));
     let raw = if changed {
@@ -1188,6 +1210,7 @@ mod tests {
         decompile: DecompileCoordinator,
         output: Output,
         resolves: PendingResolves,
+        parentheses: ExistingParentheses,
     }
 
     impl RoutingFixture {
@@ -1211,6 +1234,7 @@ mod tests {
                 decompile,
                 output: Output::start(),
                 resolves: PendingResolves::default(),
+                parentheses: ExistingParentheses::default(),
             }
         }
 
@@ -1230,6 +1254,7 @@ mod tests {
                 java: None,
                 triggers: AddedTriggers::default(),
                 resolves: Some(self.resolves.clone()),
+                parentheses: Some(self.parentheses.clone()),
             }
         }
 
@@ -1249,6 +1274,7 @@ mod tests {
                 import: None,
                 method_arguments: MethodArguments::default(),
                 resolves: self.resolves.clone(),
+                parentheses: self.parentheses.clone(),
             }
         }
     }
@@ -1541,6 +1567,37 @@ mod tests {
             route_intellij_output(&context, frame(&completion)),
             OutputRoute::Raw(frame(&completion))
         );
+    }
+
+    #[test]
+    fn intellij_output_router_keeps_parentheses_that_are_in_the_document() {
+        let fixture = RoutingFixture::new();
+        let context = fixture.stdout_context();
+        // `kunde.regis|();`
+        fixture.parentheses.completion_requested(
+            &json!(4),
+            "class A {\n  void a() { kunde.regis(); }\n}",
+            &json!({ "line": 1, "character": 24 }),
+        );
+        let completion = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "result": { "isIncomplete": false, "items": [{
+                "label": "register",
+                "kind": 2,
+                "labelDetails": { "detail": "(String name, String email)" },
+                "textEdit": {
+                    "range": { "start": { "line": 1, "character": 19 }, "end": { "line": 1, "character": 24 } },
+                    "newText": "register()"
+                }
+            }] }
+        });
+        let OutputRoute::Raw(raw) = route_intellij_output(&context, frame(&completion)) else {
+            panic!("a completion list is sent from the output thread");
+        };
+        let item = &parse_lsp_content(&raw).unwrap()["result"]["items"][0];
+        // No second pair, and no parameter names that would need one.
+        assert_eq!(item["textEdit"]["newText"], json!("register"));
     }
 
     #[test]

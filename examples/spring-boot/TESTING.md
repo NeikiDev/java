@@ -21,6 +21,9 @@ Undo each "break it" edit after checking it. Items marked "known gap" are limits
 - [ ] Type over `name`, press `tab`: `email` is selected. Press `tab` again: the cursor is behind `)`
 - [ ] Type `service.activeC` and pick `activeCustomers`: `activeCustomers()` as before, no placeholder
 - [ ] Type `service::reg` and pick `register`: `service::register` without parentheses
+- [ ] Existing parentheses: write `service.activeCustomers();`, put the cursor behind `active`, delete `Customers`, type `C` and pick `activeCustomers` with `tab`: still `service.activeCustomers();`, no `()()`. Pick it again a few times: no new parentheses
+- [ ] Same with arguments: write `service.register("a", "b");`, change `register` to `reg` (cursor before `(`), pick `register`: `service.register("a", "b");`, no placeholders and no extra `()`
+- [ ] Cursor inside the name: in `service.activeCustomers();` put the cursor behind `activeC`, open completion (`ctrl-space`), pick `activeCustomers`: one `()` only
 - [ ] Set `"guess_method_arguments": "off"` in `lsp.intellij.settings`, restart the server: `register()` with empty parentheses. The proxy log shows `Arguments of completed methods: off` at startup
 
 ## JPA entities (`Customer.java`, `PurchaseOrder.java`)
