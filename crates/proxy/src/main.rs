@@ -15,24 +15,23 @@ mod incoming;
 mod java_files;
 mod java_source;
 mod javadoc;
-mod json_walk;
 mod library_jobs;
 mod library_sources;
-mod log;
 mod maven_pom;
-mod navigation_cache;
 mod navigation_links;
-mod output;
-mod pending;
 mod query_methods;
 mod related_tests;
 mod spring_data;
 mod spring_properties;
 mod stack_trace_links;
-mod tcp;
 mod test_runner;
 mod todo_comments;
-mod user_temp;
+
+// The runtime shared with the other native binaries, under the paths the
+// modules here have always used (`crate::output`, `crate::lsp_warn!`, ...).
+use proxy_common::{json_walk, log, navigation_cache, output, pending, tcp, user_temp};
+#[allow(unused_imports)]
+use proxy_common::{lsp_debug, lsp_error, lsp_info, lsp_log, lsp_warn};
 
 use argument_placeholders::PendingResolves;
 use completion_triggers::AddedTriggers;

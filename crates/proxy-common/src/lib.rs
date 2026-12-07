@@ -1,6 +1,6 @@
 //! Primitives shared by the Zed Java extension's native binaries
-//! (`java-lsp-proxy` and `gradle-lsp-bridge`) and, except for [`platform`],
-//! the WASM extension itself:
+//! (`java-lsp-proxy` and `gradle-lsp-bridge`) and, except for [`platform`]
+//! and the `runtime` modules, the WASM extension itself:
 //!
 //! - [`contract`]: names the extension and the proxy must agree on.
 //! - [`fs`]: atomic file replacement.
@@ -9,6 +9,18 @@
 //! - [`platform`]: a parent-process monitor that terminates the spawned child
 //!   when the editor that launched us goes away.
 //! - [`uri`]: filesystem-path-to-`file://`-URI conversion.
+//!
+//! With the `runtime` feature, the parts the language server proxy runs on,
+//! whichever server it fronts:
+//!
+//! - `output`: the single writer of the editor's stdout.
+//! - `log`: `window/logMessage` notifications and the `lsp_*!` macros.
+//! - `pending`: responses to the proxy's own requests.
+//! - `tcp`: loopback helpers.
+//! - `json_walk`: rewriting strings inside JSON values.
+//! - `navigation_cache`: the files one server materializes for the editor,
+//!   kept away from the other server.
+//! - `user_temp`: per-user temp folders for those files.
 
 pub mod contract;
 pub mod fs;
@@ -18,6 +30,21 @@ pub mod platform;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod uri;
+
+#[cfg(feature = "runtime")]
+pub mod json_walk;
+#[cfg(feature = "runtime")]
+pub mod log;
+#[cfg(feature = "runtime")]
+pub mod navigation_cache;
+#[cfg(feature = "runtime")]
+pub mod output;
+#[cfg(feature = "runtime")]
+pub mod pending;
+#[cfg(feature = "runtime")]
+pub mod tcp;
+#[cfg(feature = "runtime")]
+pub mod user_temp;
 
 #[cfg(feature = "tokio")]
 pub use lsp::AsyncLspReader;

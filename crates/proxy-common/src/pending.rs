@@ -4,6 +4,10 @@ use std::{
     sync::{mpsc, Mutex},
 };
 
+/// Responses to the requests the proxy sends the server itself: their ids are
+/// registered here, and the server's answers go to the waiting caller instead
+/// of the editor.
+#[derive(Default)]
 pub struct PendingResponses {
     state: Mutex<State>,
 }
@@ -16,9 +20,7 @@ struct State {
 
 impl PendingResponses {
     pub fn new() -> Self {
-        Self {
-            state: Mutex::new(State::default()),
-        }
+        Self::default()
     }
 
     pub fn register(&self, id: Value) -> mpsc::Receiver<Value> {
