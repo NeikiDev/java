@@ -36,6 +36,7 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | ✅ | `pom.xml`: completion of `groupId`, `artifactId` and `version` from your local Maven repository, and of `${...}` properties |
 | ✅ | Clickable stack traces in the debug console: frames of your code link to the file and line |
 | ✅ | Go to test, and from a test to the class it tests, from the code actions menu |
+| ❌ | "Implement methods": add the missing methods of an interface or abstract class from the code actions menu, like JDTLS's "Add unimplemented methods" |
 | ❌ | Refactorings that ask for a choice or for options (Extract method, Change signature, which import), and the list of conflicts before a rename |
 | ❌ | Typing input (`System.in`) into a program started with the debugger |
 | ❌ | Reload the project or clear the caches without restarting the server, and build errors shown in the status bar |
@@ -273,6 +274,7 @@ In the order we want to build them:
 
 | Feature | What the server offers | Status |
 |---|---|---|
+| Implement methods | Completion in a class body already offers each missing method with its full signature (`public List<Order> findByCustomer(String firstName, String lastName) {...}`). The quick fix itself is missing, most likely because in IntelliJ it opens a dialog. Plan: build one code action from the completion items, see [docs/implement-methods.md](docs/implement-methods.md) | Seen in completion. Not tried as a code action yet |
 | Refactorings with choices and options | Messages to the editor: pick one action (`intellij/chooseAction`), fill in options (`intellij/editOptions`), show conflicts (`intellij/showConflicts`). The server sends them only to an editor that announces them as experimental capabilities. JetBrains' extension also asks for code actions to be computed lazily (`lazyIntentions`) | Seen. The proxy announces none of them yet, so the server may hold back some refactorings |
 | Checksum of the server download | A `.sha256` file next to every server archive on `download.jetbrains.com`. The hash in Open VSX's `server-bundle.json` is only right for macOS on Apple Silicon | Tried: the files exist for every platform and match JetBrains' extension |
 | Input for debugged programs | `intellij/processInput` sends typed text to the program's `System.in` | Seen |
