@@ -29,7 +29,7 @@ use crate::{
     documents::{document_uri, offset_at, position_at, Documents},
     incoming::Incoming,
     method_items::{
-        default_format, is_callable, is_identifier_char, is_snippet, resolve_request,
+        default_format, is_identifier_char, is_snippet, may_insert_parentheses, resolve_request,
         split_empty_parentheses, PendingRequests, TEXT_FIELDS,
     },
 };
@@ -180,7 +180,7 @@ fn remove_from_list(message: &mut Value, open: &Value) -> bool {
 }
 
 fn remove_from_item(item: &mut Value, default_format: Option<u64>, open: &Value) -> bool {
-    if !is_callable(item) {
+    if !may_insert_parentheses(item) {
         return false;
     }
     let is_snippet = is_snippet(item, default_format);
@@ -401,6 +401,18 @@ mod tests {
         let items = &message["result"]["items"];
         assert_eq!(items[0]["textEdit"]["newText"], json!("Kunde"));
         assert_eq!(items[1]["textEdit"]["newText"], json!("ArrayList<>"));
+    }
+
+    #[test]
+    fn classes_offered_for_their_constructors_lose_their_parentheses_too() {
+        let mut item = method("Auto(${0})");
+        item["kind"] = json!(7);
+        item["insertTextFormat"] = json!(2);
+        let message = answer("new Au();", 6, vec![item]);
+        assert_eq!(
+            message["result"]["items"][0]["textEdit"]["newText"],
+            json!("Auto")
+        );
     }
 
     #[test]

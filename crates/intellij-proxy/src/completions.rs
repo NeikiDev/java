@@ -1,7 +1,14 @@
 //! IntelliJ completion lists: types from desktop toolkits and JDK internals
-//! go last.
+//! go last, an item the server lists twice is shown once, and a class whose
+//! constructors are offered without parameters is marked `(…)`.
+
+use std::collections::{hash_map::Entry, HashMap};
 
 use serde_json::Value;
+
+use crate::method_items::{
+    default_format, is_class, is_snippet, split_empty_parentheses, TEXT_FIELDS,
+};
 
 /// The items of a completion response (a plain array or a `CompletionList`).
 pub fn completion_items(msg: &mut Value) -> Option<&mut Vec<Value>> {
@@ -51,6 +58,98 @@ pub fn demote_unlikely_types(msg: &mut Value) -> bool {
         item["sortText"] = format!("{rank}{sort_text}").into();
     }
     true
+}
+
+/// Drop the items that repeat an earlier one in everything but their
+/// `sortText`: the server lists a record's constructor twice, for one. The
+/// item that stays gets the earliest `sortText` of its repeats.
+/// Returns whether anything changed.
+pub fn remove_repeated_items(msg: &mut Value) -> bool {
+    let Some(items) = completion_items(msg) else {
+        return false;
+    };
+    let count = items.len();
+    let mut kept: Vec<Value> = Vec::with_capacity(count);
+    let mut positions = HashMap::new();
+    for mut item in items.drain(..) {
+        let sort_text = take_sort_text(&mut item);
+        let key = item.to_string();
+        restore_sort_text(&mut item, sort_text);
+        match positions.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(kept.len());
+                kept.push(item);
+            }
+            Entry::Occupied(entry) => keep_earlier_sort_text(&mut kept[*entry.get()], &item),
+        }
+    }
+    *items = kept;
+    items.len() != count
+}
+
+fn take_sort_text(item: &mut Value) -> Option<Value> {
+    item.as_object_mut()?.remove("sortText")
+}
+
+fn restore_sort_text(item: &mut Value, sort_text: Option<Value>) {
+    if let Some(sort_text) = sort_text {
+        item["sortText"] = sort_text;
+    }
+}
+
+fn keep_earlier_sort_text(kept: &mut Value, repeated: &Value) {
+    let Some(earlier) = sort_text(repeated) else {
+        return;
+    };
+    if sort_text(kept).is_some_and(|current| earlier < current) {
+        kept["sortText"] = earlier.into();
+    }
+}
+
+fn sort_text(item: &Value) -> Option<&str> {
+    item.get("sortText").and_then(Value::as_str)
+}
+
+/// The server offers a class with several constructors as one class item
+/// that inserts `Auto(${0})`, with the same label and detail as the plain
+/// type `Auto`. Its detail gets `(…)`, so the two can be told apart, in a
+/// completion list and in a resolved item.
+/// Returns whether anything changed.
+pub fn mark_overloaded_constructors(msg: &mut Value) -> bool {
+    if msg.pointer("/result/label").is_some() {
+        return mark_overloaded_constructor(&mut msg["result"], None);
+    }
+    let default_format = default_format(msg);
+    let Some(items) = completion_items(msg) else {
+        return false;
+    };
+    let mut changed = false;
+    for item in items {
+        changed |= mark_overloaded_constructor(item, default_format);
+    }
+    changed
+}
+
+fn mark_overloaded_constructor(item: &mut Value, default_format: Option<u64>) -> bool {
+    if !is_overloaded_constructor(item, default_format) {
+        return false;
+    }
+    let Some(detail) = item.pointer_mut("/labelDetails/detail") else {
+        return false;
+    };
+    *detail = format!("{}(…)", detail.as_str().unwrap_or_default()).into();
+    true
+}
+
+fn is_overloaded_constructor(item: &Value, default_format: Option<u64>) -> bool {
+    let detail = item.pointer("/labelDetails/detail").and_then(Value::as_str);
+    let is_snippet = is_snippet(item, default_format);
+    let inserts_parentheses = TEXT_FIELDS.iter().any(|pointer| {
+        item.pointer(pointer)
+            .and_then(Value::as_str)
+            .is_some_and(|text| split_empty_parentheses(text, is_snippet).is_some())
+    });
+    is_class(item) && detail.is_some_and(|detail| !detail.contains('(')) && inserts_parentheses
 }
 
 /// The server puts a type's package at the end of `labelDetails.detail`
@@ -122,6 +221,79 @@ mod tests {
                 "<A> com.sun.tools.javac.util",
                 "sun.util.calendar.BaseCalendar"
             ]
+        );
+    }
+
+    #[test]
+    fn repeated_items_are_listed_once() {
+        let constructor = item("Person", " dev.example.demo(String name, int age)", 4, "1");
+        let mut repeated = constructor.clone();
+        repeated["sortText"] = json!("0");
+        let type_item = item("Person", " dev.example.demo", 7, "2");
+        let mut list = json!({ "id": 1, "result": { "items": [
+            constructor, repeated.clone(), type_item.clone()
+        ] } });
+        assert!(remove_repeated_items(&mut list));
+        assert_eq!(list["result"]["items"], json!([repeated, type_item]));
+
+        let before = list.clone();
+        assert!(!remove_repeated_items(&mut list));
+        assert_eq!(list, before);
+    }
+
+    #[test]
+    fn classes_that_insert_parentheses_are_marked() {
+        let with_text = |field: &str, new_text: &str| {
+            let mut item = item("Auto", " dev.example.demo", 7, "0");
+            item["insertTextFormat"] = json!(2);
+            item[field] = json!(new_text);
+            item
+        };
+        let mut plain = with_text("insertText", "Auto(${0})");
+        plain["insertTextFormat"] = json!(1);
+        let mut list = json!({ "id": 1, "result": [
+            with_text("insertText", "Auto(${0})"),
+            with_text("textEditText", "Auto()"),
+            with_text("insertText", "Auto"),
+            plain,
+        ] });
+        assert!(mark_overloaded_constructors(&mut list));
+        let details: Vec<&Value> = list["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| &item["labelDetails"]["detail"])
+            .collect();
+        assert_eq!(
+            details,
+            [
+                " dev.example.demo(…)",
+                " dev.example.demo(…)",
+                " dev.example.demo",
+                " dev.example.demo"
+            ]
+        );
+
+        let before = list.clone();
+        assert!(!mark_overloaded_constructors(&mut list));
+        assert_eq!(list, before);
+    }
+
+    #[test]
+    fn the_format_of_the_list_and_resolved_classes_are_read() {
+        let mut class = item("Auto", " dev.example.demo", 7, "0");
+        class["textEdit"] = json!({ "newText": "Auto(${0})" });
+        let mut list = json!({ "id": 1, "result": {
+            "itemDefaults": { "insertTextFormat": 2 }, "items": [class.clone()]
+        } });
+        assert!(mark_overloaded_constructors(&mut list));
+
+        class["insertTextFormat"] = json!(2);
+        let mut resolved = json!({ "id": 2, "result": class });
+        assert!(mark_overloaded_constructors(&mut resolved));
+        assert_eq!(
+            resolved["result"]["labelDetails"]["detail"],
+            json!(" dev.example.demo(…)")
         );
     }
 

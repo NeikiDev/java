@@ -431,7 +431,9 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     }
     changed |= declares_triggers && context.triggers.add_to(&mut message);
     changed |= declares_commands && related_tests::declare_command(&mut message);
+    changed |= has_completions && completions::remove_repeated_items(&mut message);
     changed |= has_completions && completions::demote_unlikely_types(&mut message);
+    changed |= has_completions && completions::mark_overloaded_constructors(&mut message);
     // Before the parameter names: a method that loses its parentheses gets
     // none.
     changed |= may_lose_parentheses && context.parentheses.remove_from(&mut message);

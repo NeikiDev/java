@@ -6,6 +6,8 @@ use crate::incoming::Incoming;
 
 /// LSP `CompletionItemKind`s of callables: method, function, constructor.
 const CALLABLE_KINDS: [u64; 3] = [2, 3, 4];
+/// LSP `CompletionItemKind.Class`.
+const CLASS: u64 = 7;
 /// LSP `InsertTextFormat.Snippet`.
 pub const SNIPPET: u64 = 2;
 /// The fields that hold the inserted text, in the order editors use them.
@@ -26,6 +28,16 @@ pub fn is_callable(item: &Value) -> bool {
     item.get("kind")
         .and_then(Value::as_u64)
         .is_some_and(|kind| CALLABLE_KINDS.contains(&kind))
+}
+
+pub fn is_class(item: &Value) -> bool {
+    item.get("kind").and_then(Value::as_u64) == Some(CLASS)
+}
+
+/// Whether the item's text may end in empty parentheses: a callable, or a
+/// class the server offers in place of its overloaded constructors.
+pub fn may_insert_parentheses(item: &Value) -> bool {
+    is_callable(item) || is_class(item)
 }
 
 pub fn is_identifier_char(ch: char) -> bool {
@@ -66,7 +78,9 @@ pub fn resolve_request<'a>(incoming: &'a Incoming) -> Option<(&'a Value, &'a Val
     if message.get("method").and_then(Value::as_str) != Some("completionItem/resolve") {
         return None;
     }
-    let item = message.get("params").filter(|item| is_callable(item))?;
+    let item = message
+        .get("params")
+        .filter(|item| may_insert_parentheses(item))?;
     Some((message.get("id")?, item))
 }
 
@@ -121,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn only_resolve_requests_for_methods_are_read() {
+    fn only_resolve_requests_for_methods_and_classes_are_read() {
         let request = |method: &str, kind: u64| {
             encode_lsp(&json!({
                 "jsonrpc": "2.0",
@@ -134,6 +148,8 @@ mod tests {
         let incoming = Incoming::new(raw.as_bytes());
         let (id, item) = resolve_request(&incoming).unwrap();
         assert_eq!((id, &item["label"]), (&json!(3), &json!("find")));
+        let raw = request("completionItem/resolve", 7);
+        assert!(resolve_request(&Incoming::new(raw.as_bytes())).is_some());
 
         for raw in [
             request("completionItem/resolve", 5),

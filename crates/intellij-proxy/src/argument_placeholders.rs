@@ -206,11 +206,16 @@ fn add_to_item(item: &mut Value, default_format: Option<u64>) -> bool {
 
 /// The parameter names in a method's `labelDetails.detail`:
 /// `(String firstName, List<Map<K, V>> rows)` gives `firstName` and `rows`.
-/// `None` for no parameters, and when a parameter has no name, as in
-/// `(String, int)`. A receiver parameter (`Customer this`) is not an
-/// argument and is left out.
+/// A constructor's detail starts with its package
+/// (` dev.example(String name)`). `None` for no parameters, and when a
+/// parameter has no name, as in `(String, int)`. A receiver parameter
+/// (`Customer this`) is not an argument and is left out.
 fn parameter_names(detail: &str) -> Option<Vec<String>> {
-    let inner = detail.trim_start().strip_prefix('(')?;
+    let (before, inner) = detail.split_once('(')?;
+    // A space before the `(` is no package: `Foo (default package)`.
+    if before.ends_with(char::is_whitespace) && !before.trim().is_empty() {
+        return None;
+    }
     let mut parameters = Vec::new();
     let mut depth = 0usize;
     let mut start = 0;
@@ -483,7 +488,13 @@ mod tests {
             names("(Function<? super T, ? extends R> mapper) in Stream"),
             Some(vec!["mapper".to_string()])
         );
+        assert_eq!(
+            names("<E> java.util(Collection<? extends E> c)"),
+            Some(vec!["c".to_string()])
+        );
         assert_eq!(names("()"), None);
+        assert_eq!(names(" sun.nio.cs.ext()"), None);
+        assert_eq!(names("Foo (default package)"), None);
         assert_eq!(names("(String, int)"), None);
         assert_eq!(names("(int a[])"), None);
         assert_eq!(names(" (java.util)"), None);
@@ -559,6 +570,23 @@ mod tests {
         assert_eq!(
             first_item(&message)["textEdit"]["newText"],
             json!("put(${1:\\$key}, ${2:value})")
+        );
+    }
+
+    #[test]
+    fn constructors_after_their_package_get_the_parameter_names() {
+        let mut item = method(
+            "Person",
+            " dev.example.demo(String name, int age)",
+            "Person(${0})",
+        );
+        item["kind"] = json!(4);
+        item["insertTextFormat"] = json!(SNIPPET);
+        let mut message = list(vec![item]);
+        assert!(add_to(&mut message));
+        assert_eq!(
+            first_item(&message)["textEdit"]["newText"],
+            json!("Person(${1:name}, ${2:age})")
         );
     }
 

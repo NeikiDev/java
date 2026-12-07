@@ -152,6 +152,7 @@ customers.findByNameAndEmail(name, email)
 
 - The first name is selected. Type to replace it, or press `tab` to keep it and go to the next one. After the last one, `tab` puts the cursor behind the closing parenthesis.
 - This works for methods and constructors (`new Customer(name, email)`).
+- An overloaded constructor (`Car(int age)` and `Car(String name)`) gets empty parentheses: the server lists it once, without parameter names. It is shown as `Car dev.example(…)`, next to the plain type `Car dev.example`.
 - Methods without parameters get empty parentheses as before.
 - Nothing changes where the server does not insert empty parentheses: a method reference (`Customer::getName`) or an overriding method with its body.
 - If the call already has its parentheses, only the name is replaced. Rename `getVorname()` to `getNa`, pick `getName` and you get `getName()`, not `getName()()`. This works with `"guess_method_arguments": "off"` too.
@@ -454,7 +455,7 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 
 **Works**
 
-- Completion, including auto import with the package shown (`List (java.util)`), and parameter names as placeholders in a completed method (see [Parameter names in completion](#parameter-names-in-completion)). Types from `java.awt`, `com.sun`, `sun`, `jdk`, `org.graalvm` and `io.micrometer.shaded` are sorted to the end of the list, so `java.util.List` comes before `java.awt.List`. They can still be picked.
+- Completion, including auto import with the package shown (`List (java.util)`), and parameter names as placeholders in a completed method (see [Parameter names in completion](#parameter-names-in-completion)). Types from `java.awt`, `com.sun`, `sun`, `jdk`, `org.graalvm` and `io.micrometer.shaded` are sorted to the end of the list, so `java.util.List` comes before `java.awt.List`. They can still be picked. An item the server lists twice (a record's constructor) is shown once.
 - Diagnostics and IntelliJ inspections, for example raw types and unused variables
 - `TODO`, `FIXME` and `XXX` comments as diagnostics, like with JDTLS (see [TODO comments](#todo-comments))
 - Quick fixes and code actions
