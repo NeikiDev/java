@@ -116,7 +116,7 @@ pub fn actions(text: &str, uri: &str, symbols: &Value, params: &Value) -> Vec<Va
 
 /// `context.only` lists kinds by prefix: `source` asks for
 /// `source.generate.accessors` too. Without it every kind is wanted.
-fn is_requested(kind: &str, params: &Value) -> bool {
+pub fn is_requested(kind: &str, params: &Value) -> bool {
     let Some(only) = params.pointer("/context/only").and_then(Value::as_array) else {
         return true;
     };
@@ -130,7 +130,7 @@ fn is_requested(kind: &str, params: &Value) -> bool {
 // --- The class the cursor is in ---
 
 /// A generated member: its lines, each with its depth inside the member.
-type Member = Vec<(usize, String)>;
+pub type Member = Vec<(usize, String)>;
 
 struct Field<'a> {
     name: &'a str,
@@ -184,8 +184,9 @@ struct Class<'a> {
 }
 
 /// Where generated members go and how they are indented.
-struct Layout {
-    offset: usize,
+pub struct Layout {
+    /// Where the members are inserted.
+    pub offset: usize,
     /// Text put before and after the members.
     before: &'static str,
     after: String,
@@ -563,12 +564,39 @@ impl Layout {
     fn of(text: &str, class: &Value) -> Option<Self> {
         let start = offset_at(text, class.pointer("/range/start")?)?;
         let end = offset_at(text, class.pointer("/range/end")?)?;
-        let brace = end.checked_sub(1)?;
+        let class_indent = indent_at(text, start);
+        let unit = indent_unit(text, class, class_indent);
+        Self::before_brace(text, end.checked_sub(1)?, class_indent, unit)
+    }
+
+    /// The layout of a class body that ends with the `}` at `brace` and is
+    /// indented like the line of its opening brace, `open_brace`. One level
+    /// of indentation is what the body's first indented line has more, or
+    /// `fallback_unit` in an empty body.
+    pub fn of_body(
+        text: &str,
+        open_brace: usize,
+        brace: usize,
+        fallback_unit: Option<&str>,
+    ) -> Option<Self> {
+        let class_indent = indent_at(text, open_brace);
+        let body = text.get(open_brace + 1..brace)?;
+        let shown = body.lines().skip(1).find_map(|line| {
+            let code = line.trim_start_matches([' ', '\t']);
+            let indent = &line[..line.len() - code.len()];
+            let unit = indent.strip_prefix(class_indent)?;
+            (!code.is_empty() && !unit.is_empty()).then(|| unit.to_string())
+        });
+        let unit = shown
+            .or_else(|| fallback_unit.map(str::to_string))
+            .unwrap_or_else(|| DEFAULT_INDENT.to_string());
+        Self::before_brace(text, brace, class_indent, unit)
+    }
+
+    fn before_brace(text: &str, brace: usize, class_indent: &str, unit: String) -> Option<Self> {
         if text.as_bytes().get(brace) != Some(&b'}') {
             return None;
         }
-        let class_indent = indent_at(text, start);
-        let unit = indent_unit(text, class, class_indent);
         let brace_line = line_start(text, brace);
         let stands_alone = text[brace_line..brace].trim().is_empty();
         let (offset, before, after) = if stands_alone {
@@ -588,6 +616,21 @@ impl Layout {
             member_indent: format!("{class_indent}{unit}"),
             unit,
         })
+    }
+
+    /// The members as text, a blank line between them.
+    pub fn rendered(&self, members: &[Member]) -> String {
+        let line = |(depth, code): &(usize, String)| {
+            if code.is_empty() {
+                return "\n".to_string();
+            }
+            format!("{}{}{code}\n", self.member_indent, self.unit.repeat(*depth))
+        };
+        let members: Vec<String> = members
+            .iter()
+            .map(|member| member.iter().map(line).collect())
+            .collect();
+        format!("{}{}{}", self.before, members.join("\n"), self.after)
     }
 }
 
@@ -1006,7 +1049,7 @@ impl Class<'_> {
         let position = position_at(self.text, self.layout.offset);
         let insertion = json!({
             "range": { "start": position, "end": position },
-            "newText": self.rendered(members),
+            "newText": self.layout.rendered(members),
         });
         let edits: Vec<Value> = imports_edit(self.text, imports)
             .into_iter()
@@ -1014,26 +1057,6 @@ impl Class<'_> {
             .collect();
         let uri = self.uri;
         json!({ "title": title, "kind": kind, "edit": { "changes": { uri: edits } } })
-    }
-
-    /// The members as text, a blank line between them.
-    fn rendered(&self, members: &[Member]) -> String {
-        let layout = &self.layout;
-        let line = |(depth, code): &(usize, String)| {
-            if code.is_empty() {
-                return "\n".to_string();
-            }
-            format!(
-                "{}{}{code}\n",
-                layout.member_indent,
-                layout.unit.repeat(*depth)
-            )
-        };
-        let members: Vec<String> = members
-            .iter()
-            .map(|member| member.iter().map(line).collect())
-            .collect();
-        format!("{}{}{}", layout.before, members.join("\n"), layout.after)
     }
 }
 

@@ -9,6 +9,7 @@ mod documents;
 mod existing_parentheses;
 mod file_templates;
 mod http;
+mod implement_methods;
 mod import_progress;
 mod incoming;
 mod java_files;
