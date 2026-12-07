@@ -19,95 +19,106 @@
 //! Runs before [`crate::argument_placeholders`], which then finds no empty
 //! parentheses to fill.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use proxy_common::{contains_subslice, parse_lsp_content, raw_has_id};
+use proxy_common::raw_has_id;
 use serde_json::Value;
 
-use crate::documents::{offset_at, position_at};
+use crate::{
+    completions::completion_items,
+    documents::{document_uri, offset_at, position_at, Documents},
+    incoming::Incoming,
+    method_items::{
+        default_format, is_callable, is_identifier_char, is_snippet, resolve_request,
+        split_empty_parentheses, PendingRequests, TEXT_FIELDS,
+    },
+};
 
-/// LSP `CompletionItemKind`s of callables: method, function, constructor.
-const CALLABLE_KINDS: [u64; 3] = [2, 3, 4];
-/// LSP `InsertTextFormat.Snippet`.
-const SNIPPET: u64 = 2;
-/// The fields that hold the inserted text.
-const TEXT_FIELDS: [&str; 3] = ["/textEdit/newText", "/textEditText", "/insertText"];
 /// The ends of a completion item's ranges.
 const RANGE_ENDS: [&str; 3] = [
     "/textEdit/range/end",
     "/textEdit/insert/end",
     "/textEdit/replace/end",
 ];
-/// What may stand between the parentheses the server inserts in a snippet.
-const SNIPPET_CURSORS: [&str; 5] = ["", "$0", "${0}", "$1", "${1}"];
-/// What may follow the closing parenthesis in a snippet.
-const SNIPPET_TAILS: [&str; 6] = ["", ";", "$0", ";$0", "${0}", ";${0}"];
-/// What may follow the closing parenthesis in plain text.
-const PLAIN_TAILS: [&str; 2] = ["", ";"];
-/// Requests kept at most, each kind. The server answers every request, so
-/// this only matters if it does not: then the oldest are dropped.
-const MAX_PENDING: usize = 64;
 
 #[derive(Default)]
 struct Pending {
     /// Completion request id → position of the `(` after the cursor's word.
-    completions: HashMap<Value, Value>,
+    completions: PendingRequests,
     /// Resolve request id → the item the editor asked to resolve.
-    resolves: HashMap<Value, Value>,
+    resolves: PendingRequests,
 }
 
 /// The completion and resolve requests whose answers lose their
 /// parentheses, by request id, until the server answers them.
 #[derive(Clone, Default)]
-pub struct ExistingParentheses(Arc<Mutex<Pending>>);
+pub struct ExistingParentheses {
+    /// The mirrored text of open Java files ([`crate::java_files`]).
+    documents: Documents,
+    pending: Arc<Mutex<Pending>>,
+}
 
 impl ExistingParentheses {
-    fn pending(&self) -> std::sync::MutexGuard<'_, Pending> {
-        self.0
+    pub fn new(documents: Documents) -> Self {
+        Self {
+            documents,
+            pending: Arc::default(),
+        }
+    }
+
+    fn pending(&self) -> MutexGuard<'_, Pending> {
+        self.pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Editor → server: keep a request the server answers, if its answer
+    /// may lose parentheses. Not for requests the proxy answers itself:
+    /// their entries would never be taken out again.
+    pub fn remember(&self, incoming: &Incoming) {
+        self.remember_completion(incoming);
+        self.remember_resolve(incoming);
+    }
+
+    fn remember_completion(&self, incoming: &Incoming) {
+        if !incoming.mentions(b"\"textDocument/completion\"") {
+            return;
+        }
+        let Some(message) = incoming.message() else {
+            return;
+        };
+        if message.get("method").and_then(Value::as_str) != Some("textDocument/completion") {
+            return;
+        }
+        let (Some(id), Some(uri), Some(position)) = (
+            message.get("id"),
+            document_uri(message),
+            message.pointer("/params/position"),
+        ) else {
+            return;
+        };
+        if let Some(text) = self.documents.lock().unwrap().get(uri) {
+            self.completion_requested(id, text, position);
+        }
     }
 
     /// Editor → server: a completion request at `position` in `text`. Kept
     /// when a `(` follows the word at the cursor.
     pub fn completion_requested(&self, id: &Value, text: &str, position: &Value) {
-        let Some(open) = parenthesis_after_word(text, position) else {
-            return;
-        };
-        let mut pending = self.pending();
-        if pending.completions.len() >= MAX_PENDING {
-            pending.completions.clear();
+        if let Some(open) = parenthesis_after_word(text, position) {
+            self.pending().completions.insert(id, open);
         }
-        pending.completions.insert(id.clone(), open);
     }
 
     /// Editor → server: keep a resolve request for a method whose text has
     /// no parentheses.
-    pub fn remember_resolve(&self, raw: &[u8]) {
-        if !contains_subslice(raw, b"\"completionItem/resolve\"") {
-            return;
-        }
-        let Some(mut message) = parse_lsp_content(raw) else {
+    fn remember_resolve(&self, incoming: &Incoming) {
+        let Some((id, item)) = resolve_request(incoming) else {
             return;
         };
-        if message.get("method").and_then(Value::as_str) != Some("completionItem/resolve") {
-            return;
+        if lacks_parentheses(item) {
+            self.pending().resolves.insert(id, item.clone());
         }
-        let (Some(id), Some(item)) = (message.get("id").cloned(), message.get_mut("params")) else {
-            return;
-        };
-        if !is_callable(item) || !has_bare_name(item) {
-            return;
-        }
-        let item = item.take();
-        let mut pending = self.pending();
-        if pending.resolves.len() >= MAX_PENDING {
-            pending.resolves.clear();
-        }
-        pending.resolves.insert(id, item);
     }
 
     /// Whether a raw server message may answer a kept request. Checked
@@ -126,25 +137,19 @@ impl ExistingParentheses {
         if message.get("method").is_some() {
             return false;
         }
-        let Some(id) = message.get("id").cloned() else {
+        let Some(id) = message.get("id") else {
             return false;
         };
         let (open, requested) = {
             let mut pending = self.pending();
-            (
-                pending.completions.remove(&id),
-                pending.resolves.remove(&id),
-            )
-        };
-        let Some(result) = message.get_mut("result") else {
-            return false;
+            (pending.completions.remove(id), pending.resolves.remove(id))
         };
         if let Some(open) = open {
-            return remove_from_list(result, &open);
+            return remove_from_list(message, &open);
         }
-        match requested {
-            Some(requested) => keep_requested_text(result, &requested),
-            None => false,
+        match (requested, message.get_mut("result")) {
+            (Some(requested), Some(result)) => keep_requested_text(result, &requested),
+            _ => false,
         }
     }
 }
@@ -162,20 +167,10 @@ fn parenthesis_after_word(text: &str, position: &Value) -> Option<Value> {
         .then(|| position_at(text, word_end))
 }
 
-fn is_identifier_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_' || ch == '$'
-}
-
-fn remove_from_list(result: &mut Value, open: &Value) -> bool {
-    let default_format = result
-        .pointer("/itemDefaults/insertTextFormat")
-        .and_then(Value::as_u64);
-    let items = match result {
-        Value::Array(items) => items,
-        result => match result.get_mut("items").and_then(Value::as_array_mut) {
-            Some(items) => items,
-            None => return false,
-        },
+fn remove_from_list(message: &mut Value, open: &Value) -> bool {
+    let default_format = default_format(message);
+    let Some(items) = completion_items(message) else {
+        return false;
     };
     let mut changed = false;
     for item in items {
@@ -188,11 +183,7 @@ fn remove_from_item(item: &mut Value, default_format: Option<u64>, open: &Value)
     if !is_callable(item) {
         return false;
     }
-    let is_snippet = item
-        .get("insertTextFormat")
-        .and_then(Value::as_u64)
-        .or(default_format)
-        == Some(SNIPPET);
+    let is_snippet = is_snippet(item, default_format);
     let mut changed = false;
     for pointer in TEXT_FIELDS {
         let Some(field) = item.pointer_mut(pointer) else {
@@ -226,11 +217,8 @@ fn keep_requested_text(result: &mut Value, requested: &Value) -> bool {
     if !result.is_object() {
         return false;
     }
-    let is_snippet = result
-        .get("insertTextFormat")
-        .or_else(|| requested.get("insertTextFormat"))
-        .and_then(Value::as_u64)
-        == Some(SNIPPET);
+    let requested_format = requested.get("insertTextFormat").and_then(Value::as_u64);
+    let is_snippet = is_snippet(result, requested_format);
     let mut changed = false;
     for pointer in TEXT_FIELDS {
         let Some(text) = result.pointer(pointer).and_then(Value::as_str) else {
@@ -265,40 +253,19 @@ fn keep_requested_text(result: &mut Value, requested: &Value) -> bool {
 /// `text` up to its empty parentheses, if it ends in
 /// `<name>(<cursor>)<tail>`.
 fn without_empty_parentheses(text: &str, is_snippet: bool) -> Option<&str> {
-    let open = text.rfind('(')?;
-    let head = &text[..open];
-    let (inside, tail) = text[open + 1..].split_once(')')?;
-    let (cursors, tails): (&[&str], &[&str]) = if is_snippet {
-        (&SNIPPET_CURSORS, &SNIPPET_TAILS)
-    } else {
-        (&[""], &PLAIN_TAILS)
-    };
-    let ends_in_name = head
-        .chars()
-        .last()
-        .is_some_and(|last| is_identifier_char(last) || last == '>');
-    (ends_in_name && cursors.contains(&inside) && tails.contains(&tail)).then_some(head)
+    let (head, _) = split_empty_parentheses(text, is_snippet)?;
+    head.ends_with(|last| is_identifier_char(last) || last == '>')
+        .then_some(head)
 }
 
-/// Whether the item's text is a name without parentheses (`getName`,
-/// `ArrayList<>`).
-fn has_bare_name(item: &Value) -> bool {
+/// Whether the item's text has no parentheses (`getName`, `ArrayList<>`,
+/// `new HashMap<K, V>`).
+fn lacks_parentheses(item: &Value) -> bool {
     TEXT_FIELDS.iter().any(|pointer| {
         item.pointer(pointer)
             .and_then(Value::as_str)
-            .is_some_and(|text| {
-                !text.is_empty()
-                    && text
-                        .chars()
-                        .all(|ch| is_identifier_char(ch) || ch == '<' || ch == '>')
-            })
+            .is_some_and(|text| !text.is_empty() && !text.contains(['(', ')']))
     })
-}
-
-fn is_callable(item: &Value) -> bool {
-    item.get("kind")
-        .and_then(Value::as_u64)
-        .is_some_and(|kind| CALLABLE_KINDS.contains(&kind))
 }
 
 /// Whether LSP position `a` comes after `b`.
@@ -472,18 +439,105 @@ mod tests {
         assert!(!parentheses.remove_from(&mut again));
     }
 
+    fn frame(message: &Value) -> Vec<u8> {
+        proxy_common::encode_lsp(message).into_bytes()
+    }
+
     fn resolve_request(item: &Value) -> Vec<u8> {
-        proxy_common::encode_lsp(&json!({
+        frame(&json!({
             "jsonrpc": "2.0", "id": 12, "method": "completionItem/resolve", "params": item
         }))
-        .into_bytes()
+    }
+
+    fn remember(parentheses: &ExistingParentheses, raw: &[u8]) {
+        parentheses.remember(&Incoming::new(raw));
+    }
+
+    const URI: &str = "file:///p/A.java";
+
+    fn completion_request(uri: &str, cursor: u64) -> Vec<u8> {
+        frame(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "textDocument/completion",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": 0, "character": cursor }
+            }
+        }))
+    }
+
+    #[test]
+    fn completion_requests_are_checked_against_the_open_file() {
+        let documents = Documents::default();
+        documents
+            .lock()
+            .unwrap()
+            .insert(URI.to_string(), "dto.getVorn();".to_string());
+        let parentheses = ExistingParentheses::new(documents);
+        let answer = frame(&json!({ "jsonrpc": "2.0", "id": 7, "result": [] }));
+
+        remember(&parentheses, &completion_request("file:///p/B.java", 11));
+        remember(&parentheses, &completion_request(URI, 3));
+        assert!(!parentheses.may_answer(&answer));
+
+        remember(&parentheses, &completion_request(URI, 11));
+        assert!(parentheses.may_answer(&answer));
+        let mut message = json!({ "jsonrpc": "2.0", "id": 7, "result": [method("getVorname()")] });
+        assert!(parentheses.remove_from(&mut message));
+        assert_eq!(
+            message["result"][0]["textEdit"]["newText"],
+            json!("getVorname")
+        );
+        assert!(!parentheses.may_answer(&answer));
+    }
+
+    #[test]
+    fn answers_without_a_result_end_the_request() {
+        let parentheses = ExistingParentheses::default();
+        let position = json!({ "line": 0, "character": 11 });
+        parentheses.completion_requested(&json!(7), "dto.getVorn();", &position);
+        let mut error = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "error": { "code": -32800, "message": "Request cancelled" }
+        });
+        assert!(!parentheses.remove_from(&mut error));
+        assert!(!parentheses.may_answer(&frame(&error)));
+    }
+
+    #[test]
+    fn resolved_constructors_with_type_arguments_keep_their_text() {
+        for (listed_text, resolved_text) in [
+            (
+                "new HashMap<String, Integer>",
+                "new HashMap<String, Integer>()",
+            ),
+            ("Collections.emptyList", "Collections.emptyList()"),
+        ] {
+            let parentheses = ExistingParentheses::default();
+            remember(&parentheses, &resolve_request(&method(listed_text)));
+            let mut message = json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "result": {
+                    "label": "getVorname",
+                    "textEdit": { "range": range(4, 13), "newText": resolved_text }
+                }
+            });
+            assert!(parentheses.remove_from(&mut message), "{listed_text}");
+            assert_eq!(
+                message["result"]["textEdit"],
+                json!({ "range": range(4, 11), "newText": listed_text })
+            );
+        }
     }
 
     #[test]
     fn resolved_methods_keep_the_text_without_parentheses() {
         let parentheses = ExistingParentheses::default();
         let listed = method("getVorname");
-        parentheses.remember_resolve(&resolve_request(&listed));
+        remember(&parentheses, &resolve_request(&listed));
         assert!(parentheses.may_answer(&resolve_request(&json!({}))));
         let mut message = json!({
             "jsonrpc": "2.0",
@@ -506,7 +560,7 @@ mod tests {
     #[test]
     fn resolved_methods_with_parentheses_are_not_kept() {
         let parentheses = ExistingParentheses::default();
-        parentheses.remember_resolve(&resolve_request(&method("getVorname()")));
+        remember(&parentheses, &resolve_request(&method("getVorname()")));
         assert!(!parentheses.may_answer(&resolve_request(&json!({}))));
     }
 }

@@ -17,6 +17,7 @@ mod javadoc;
 mod library_jobs;
 mod library_sources;
 mod maven_pom;
+mod method_items;
 mod navigation_links;
 mod proxy;
 mod query_methods;

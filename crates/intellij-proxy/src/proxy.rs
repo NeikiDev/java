@@ -6,6 +6,7 @@ use crate::argument_placeholders::{self, PendingResolves};
 use crate::completion_triggers::{self, AddedTriggers};
 use crate::existing_parentheses::ExistingParentheses;
 use crate::import_progress::ImportProgress;
+use crate::incoming::Incoming;
 use crate::java_files::JavaFiles;
 use crate::library_jobs::{Finished, Job, LibraryJobs};
 use crate::maven_pom::MavenPom;
@@ -15,8 +16,7 @@ use crate::pending::PendingResponses;
 use crate::spring_properties::SpringProperties;
 use crate::todo_comments::TodoDiagnostics;
 use crate::{
-    completions, dap_relay, http, incoming, library_sources, lsp_info, navigation_links,
-    related_tests,
+    completions, dap_relay, http, library_sources, lsp_info, navigation_links, related_tests,
 };
 use proxy_common::contract::{
     todo_tags_from_env_value, MethodArguments, ServerMode, DECOMPILED_DIR, LIBRARY_SOURCES_DIR,
@@ -71,7 +71,7 @@ struct StdinContext {
     triggers: AddedTriggers,
     /// With parameter names: the methods the editor asks to resolve.
     resolves: Option<PendingResolves>,
-    /// The resolved methods that keep their text without parentheses.
+    /// The completion and resolve requests in front of a `(`.
     parentheses: ExistingParentheses,
 }
 
@@ -146,8 +146,7 @@ pub fn run(launch: Launch, output: Output) {
         method_arguments.setting_value()
     );
     let resolves = PendingResolves::default();
-    let parentheses = ExistingParentheses::default();
-    java.watch_existing_parentheses(parentheses.clone());
+    let parentheses = java.existing_parentheses();
     let todo = {
         let tags = todo_tags_from_env_value(env::var(TODO_TAGS_ENV).ok().as_deref());
         lsp_info!("TODO comments reported as diagnostics: {tags:?}");
@@ -270,13 +269,9 @@ fn handle_editor_message(context: &StdinContext, raw: Vec<u8>) -> bool {
         // the programs they launched stop too.
         dap_relay::end_all_sessions(DEBUG_SHUTDOWN_REQUEST_TIMEOUT);
     }
-    if answers_proxy_request(&raw) || answered_by_proxy(context, &raw) {
+    if kept_from_server(context, &raw) {
         return true;
     }
-    if let Some(resolves) = &context.resolves {
-        resolves.remember(&raw);
-    }
-    context.parentheses.remember_resolve(&raw);
     match route_intellij_input(raw) {
         IntellijInput::Forward(raw) => write_to_server(&context.writer, &raw),
         IntellijInput::Respond(response) => {
@@ -299,22 +294,39 @@ fn answers_proxy_request(raw: &[u8]) -> bool {
         })
 }
 
+/// Whether an editor message ends in the proxy, so the server must not see
+/// it. Of a request the server answers, the proxy keeps what it rewrites
+/// the answer with.
+fn kept_from_server(context: &StdinContext, raw: &[u8]) -> bool {
+    if answers_proxy_request(raw) {
+        return true;
+    }
+    // Parsed at most once, by the first feature that needs the JSON.
+    let incoming = Incoming::new(raw);
+    if answered_by_proxy(context, &incoming) {
+        return true;
+    }
+    if let Some(resolves) = &context.resolves {
+        resolves.remember(&incoming);
+    }
+    context.parentheses.remember(&incoming);
+    false
+}
+
 /// Whether one of the proxy's own completion providers
 /// answers this editor message, so the server must not see it. Java files
 /// come first: their Javadoc completion starts at a trigger character only
 /// the proxy asked for, which is otherwise answered with nothing.
-fn answered_by_proxy(context: &StdinContext, raw: &[u8]) -> bool {
-    // Parsed at most once, by the first feature that needs the JSON.
-    let incoming = incoming::Incoming::new(raw);
+fn answered_by_proxy(context: &StdinContext, incoming: &Incoming) -> bool {
     let spring = context.spring.as_ref();
     let maven = context.maven.as_ref();
     let java = context.java.as_ref();
-    java.is_some_and(|java| java.handle(&incoming))
+    java.is_some_and(|java| java.handle(incoming))
         || context
             .triggers
-            .answer_unrequested(&incoming, &context.output)
-        || spring.is_some_and(|spring| spring.handle(&incoming))
-        || maven.is_some_and(|maven| maven.handle(&incoming))
+            .answer_unrequested(incoming, &context.output)
+        || spring.is_some_and(|spring| spring.handle(incoming))
+        || maven.is_some_and(|maven| maven.handle(incoming))
 }
 
 /// What to do with an editor message.
@@ -488,6 +500,7 @@ mod tests {
     use crate::{documents, todo_comments};
     use serde_json::json;
     use std::path::Path;
+    use std::sync::Mutex;
     #[cfg(unix)]
     use std::{
         io::BufReader,
@@ -495,6 +508,7 @@ mod tests {
     };
 
     struct RoutingFixture {
+        writer: SharedWriter,
         pending: Arc<PendingResponses>,
         output: Output,
         resolves: PendingResolves,
@@ -504,10 +518,24 @@ mod tests {
     impl RoutingFixture {
         fn new() -> Self {
             Self {
+                writer: Arc::new(Mutex::new(Box::new(Vec::new()))),
                 pending: Arc::new(PendingResponses::new()),
                 output: Output::start(),
                 resolves: PendingResolves::default(),
                 parentheses: ExistingParentheses::default(),
+            }
+        }
+
+        fn stdin_context(&self) -> StdinContext {
+            StdinContext {
+                writer: Arc::clone(&self.writer),
+                output: self.output.clone(),
+                spring: None,
+                maven: None,
+                java: None,
+                triggers: AddedTriggers::default(),
+                resolves: Some(self.resolves.clone()),
+                parentheses: self.parentheses.clone(),
             }
         }
 
@@ -739,12 +767,13 @@ mod tests {
             "insertTextFormat": 2,
             "textEdit": { "range": range, "newText": "register(${1:name}, ${2:email})" }
         });
-        fixture.resolves.remember(&frame(&json!({
+        let request = frame(&json!({
             "jsonrpc": "2.0",
             "id": 12,
             "method": "completionItem/resolve",
             "params": listed
-        })));
+        }));
+        assert!(!kept_from_server(&fixture.stdin_context(), &request));
         // The answer has neither `labelDetails` nor `kind`.
         let answer = json!({
             "jsonrpc": "2.0",
@@ -770,6 +799,63 @@ mod tests {
             route_intellij_output(&context, frame(&answer)),
             OutputRoute::Raw(frame(&answer))
         );
+    }
+
+    #[test]
+    fn intellij_input_keeps_only_completion_requests_the_server_answers() {
+        let fixture = RoutingFixture::new();
+        let java = JavaFiles::new(
+            LspChannel {
+                writer: Arc::clone(&fixture.writer),
+                pending: Arc::clone(&fixture.pending),
+                counter: Arc::new(AtomicU64::new(1)),
+                owned_id_prefix: "routing-test-".into(),
+            },
+            fixture.output.clone(),
+        );
+        let parentheses = java.existing_parentheses();
+        let triggers = AddedTriggers::default();
+        triggers.add_to(&mut json!({
+            "id": 1,
+            "result": { "capabilities": { "completionProvider": {} } }
+        }));
+        let context = StdinContext {
+            java: Some(java),
+            triggers,
+            parentheses: parentheses.clone(),
+            ..fixture.stdin_context()
+        };
+        let uri = "file:///p/A.java";
+        let opened = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "text": "int x = a *(b);" } }
+        });
+        assert!(!kept_from_server(&context, &frame(&opened)));
+        // The cursor behind `*`, in front of `(`.
+        let completion = |id: u64, trigger: Value| {
+            frame(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/completion",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": { "line": 0, "character": 11 },
+                    "context": trigger
+                }
+            }))
+        };
+        let answer = frame(&json!({ "jsonrpc": "2.0", "id": 2, "result": [] }));
+
+        // Started by the proxy's `*`: answered with nothing, the server
+        // never sees it, so nothing waits for its answer.
+        let typed = json!({ "triggerKind": 2, "triggerCharacter": "*" });
+        assert!(kept_from_server(&context, &completion(2, typed)));
+        assert!(!parentheses.may_answer(&answer));
+
+        let invoked = json!({ "triggerKind": 1 });
+        assert!(!kept_from_server(&context, &completion(3, invoked)));
+        assert!(parentheses.may_answer(&answer));
     }
 
     #[test]
