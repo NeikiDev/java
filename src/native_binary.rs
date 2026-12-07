@@ -26,7 +26,8 @@ const GITHUB_REPO: &str = "NeikiDev/java";
 const RELEASE_CHECKSUMS: &str = include_str!("../release-checksums.json");
 
 /// A native helper binary published with each extension release
-/// (`java-lsp-proxy`, `gradle-lsp-bridge`): an explicit setting wins, then a
+/// (`java-lsp-proxy`, `intellij-lsp-proxy`, `gradle-lsp-bridge`): an explicit
+/// setting wins, then a
 /// locally built copy, else the release asset, checked against
 /// [`RELEASE_CHECKSUMS`].
 pub struct NativeBinary {
@@ -35,9 +36,17 @@ pub struct NativeBinary {
 }
 
 impl NativeBinary {
-    /// The proxy every Java language server is launched through.
+    /// The proxy JDTLS is launched through.
     pub const PROXY: Self = Self {
         name: "java-lsp-proxy",
+        configured_path: get_lsp_proxy_path,
+    };
+
+    /// The proxy the IntelliJ server is launched through. Its path setting
+    /// has the same name as the JDTLS proxy's (`lsp_proxy_path`), in the
+    /// IntelliJ server's settings.
+    pub const INTELLIJ_PROXY: Self = Self {
+        name: "intellij-lsp-proxy",
         configured_path: get_lsp_proxy_path,
     };
 
@@ -153,7 +162,13 @@ mod tests {
         assert!(!checksums.sha256.is_empty());
         for (asset, hash) in &checksums.sha256 {
             assert!(
-                asset.starts_with("java-lsp-proxy-") || asset.starts_with("gradle-lsp-bridge-"),
+                [
+                    "java-lsp-proxy-",
+                    "intellij-lsp-proxy-",
+                    "gradle-lsp-bridge-"
+                ]
+                .iter()
+                .any(|program| asset.starts_with(program)),
                 "{asset}"
             );
             assert!(is_sha256_hex(hash), "{asset}: {hash}");

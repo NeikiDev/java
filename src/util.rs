@@ -291,7 +291,7 @@ pub fn platform_exec_name(binary: &str) -> String {
 }
 
 /// The release-asset name and archive type for a downloaded native binary on the
-/// current platform, e.g. `java-lsp-proxy-darwin-aarch64.tar.gz`. The proxy and
+/// current platform, e.g. `java-lsp-proxy-darwin-aarch64.tar.gz`. The proxies and
 /// the bridge ship per-platform assets under the same release with this naming;
 /// only `binary` differs.
 ///

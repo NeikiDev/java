@@ -60,7 +60,7 @@ impl IntellijServer {
     pub fn new() -> Self {
         Self {
             intellij: Intellij,
-            proxy: NativeBinary::PROXY,
+            proxy: NativeBinary::INTELLIJ_PROXY,
         }
     }
 }
@@ -145,8 +145,8 @@ impl LanguageServer for IntellijServer {
         let license_file = configured_path(&configuration, worktree, "/license_file");
 
         let mut env = launch_env(&configuration, inherited_java_options, license_file)?;
-        // IntelliJ mode: `jar:` library-source materialization, no
-        // JDTLS-specific rewriting.
+        // intellij-lsp-proxy needs no mode. It tells java-lsp-proxy, should
+        // `lsp_proxy_path` still name that one, to stop with a clear message.
         env.push((
             SERVER_MODE_ENV.to_string(),
             ServerMode::Intellij.env_value().to_string(),

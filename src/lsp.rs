@@ -13,8 +13,9 @@ use zed_extension_api::{
 };
 
 /*
-`java-lsp-proxy` starts an HTTP server and writes its port to
-`${workdir}/proxy/${hex(project_root)}`.
+`java-lsp-proxy` and `intellij-lsp-proxy` start an HTTP server and write its
+port to `${workdir}/proxy/${hex(project_root)}` (with `-intellij` appended
+for the IntelliJ proxy, see `ServerMode::port_file_name`).
 
 This allows us to send LSP requests directly from the Java extension.
 It's  a temporary workaround until `zed_extension_api`
