@@ -35,8 +35,10 @@ use serde_json::{json, Value};
 
 use crate::{
     code_generation::{is_requested, Layout, Member},
+    completions::completion_items,
     documents::{offset_at, position_at},
     java_source::{code_only, hidden_regions, imports_edit},
+    method_items::{SNIPPET, TEXT_FIELDS},
 };
 use proxy_common::side_channel::LspChannel;
 
@@ -60,10 +62,6 @@ const PARALLEL_RESOLVES: usize = 8;
 /// How long all resolves together may take, so the code actions menu does
 /// not wait for hundreds of slow answers one after the other.
 const RESOLVE_BUDGET: Duration = Duration::from_secs(6);
-/// LSP `InsertTextFormat.Snippet`.
-const SNIPPET: u64 = 2;
-/// The fields that hold the text an item inserts.
-const TEXT_FIELDS: [&str; 2] = ["/textEdit/newText", "/insertText"];
 
 /// Whether a `textDocument/codeAction` request is about a class that lacks
 /// methods, and quick fixes are wanted.
@@ -215,13 +213,9 @@ impl<'a> ClassBody<'a> {
             }),
             COMPLETION_TIMEOUT,
         );
-        let items = match response.get_mut("result").map(Value::take)? {
-            Value::Array(items) => items,
-            Value::Object(mut list) => match list.remove("items") {
-                Some(Value::Array(items)) => items,
-                _ => Vec::new(),
-            },
-            _ => return response.get("error").is_none().then(|| (Vec::new(), true)),
+        response.get("result")?;
+        let Some(items) = completion_items(&mut response).map(std::mem::take) else {
+            return Some((Vec::new(), true));
         };
         let candidates: Vec<Value> = items.into_iter().filter(adds_a_method).collect();
         let (resolved, complete) = resolve_all(channel, candidates);
