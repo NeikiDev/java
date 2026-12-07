@@ -31,6 +31,7 @@ resolver = "3"
 members = [
   ".",
   "crates/gradle-bridge",
+  "crates/intellij-proxy",
   "crates/proxy",
   "crates/proxy-common",
 ]

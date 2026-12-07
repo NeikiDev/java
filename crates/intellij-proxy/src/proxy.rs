@@ -15,8 +15,8 @@ use crate::pending::PendingResponses;
 use crate::spring_properties::SpringProperties;
 use crate::todo_comments::TodoDiagnostics;
 use crate::{
-    completions, dap_relay, incoming, intellij_http, library_sources, lsp_info, lsp_warn,
-    navigation_links, related_tests,
+    completions, dap_relay, http, incoming, library_sources, lsp_info, lsp_warn, navigation_links,
+    related_tests,
 };
 use proxy_common::contract::{
     todo_tags_from_env_value, MethodArguments, ServerMode, DECOMPILED_DIR, LIBRARY_SOURCES_DIR,
@@ -205,7 +205,7 @@ pub fn run(launch: Launch, output: Output) {
     // --- Thread 3: HTTP server for extension requests ---
     serve_side_channel(listener, Arc::clone(&alive), move |stream| {
         let channel = http_channel.clone();
-        handle_http(stream, |request| intellij_http::answer(request, channel));
+        handle_http(stream, |request| http::answer(request, channel));
     });
 
     // --- Thread 4: Parent process monitor ---
@@ -316,8 +316,6 @@ fn answered_by_proxy(context: &StdinContext, raw: &[u8]) -> bool {
         || spring.is_some_and(|spring| spring.handle(&incoming))
         || maven.is_some_and(|maven| maven.handle(&incoming))
 }
-
-// --- IntelliJ mode ---
 
 /// What to do with an editor message.
 #[derive(Debug, PartialEq)]
