@@ -19,76 +19,50 @@
 //! so [`PendingResolves`] keeps the item the editor asked to resolve and
 //! fills those gaps from it.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use proxy_common::{contains_subslice, parse_lsp_content, raw_has_id};
+use proxy_common::{contains_subslice, raw_has_id};
 use serde_json::Value;
 
-/// LSP `CompletionItemKind`s of callables: method, function, constructor.
-const CALLABLE_KINDS: [u64; 3] = [2, 3, 4];
-/// LSP `InsertTextFormat.Snippet`.
-const SNIPPET: u64 = 2;
-/// The fields that hold the inserted text, in the order editors use them.
-const TEXT_FIELDS: [&str; 3] = ["/textEdit/newText", "/textEditText", "/insertText"];
-/// What may stand between the parentheses the server inserts: nothing or
-/// the cursor.
-const SNIPPET_CURSORS: [&str; 5] = ["", "$0", "${0}", "$1", "${1}"];
-/// What may follow the closing parenthesis in a snippet.
-const SNIPPET_TAILS: [&str; 6] = ["", ";", "$0", ";$0", "${0}", ";${0}"];
-/// What may follow the closing parenthesis in plain text.
-const PLAIN_TAILS: [&str; 2] = ["", ";"];
+use crate::{
+    completions::completion_items,
+    incoming::Incoming,
+    method_items::{
+        default_format, is_callable, is_identifier_char, is_snippet, resolve_request,
+        split_empty_parentheses, PendingRequests, SNIPPET, TEXT_FIELDS,
+    },
+};
+
 /// The fields of a resolved item that belong together: its text and how to
 /// read it.
 const TEXT_KEYS: [&str; 4] = ["textEdit", "textEditText", "insertText", "insertTextFormat"];
-/// Resolve requests kept at most. The server answers every request, even a
-/// cancelled one, so this only matters if it does not: then the oldest are
-/// dropped instead of piling up.
-const MAX_PENDING_RESOLVES: usize = 64;
 
 /// Editor → server `completionItem/resolve` requests for methods, by
 /// request id, until the server answers them.
 #[derive(Clone, Default)]
-pub struct PendingResolves(Arc<Mutex<HashMap<Value, Value>>>);
+pub struct PendingResolves(Arc<Mutex<PendingRequests>>);
 
 impl PendingResolves {
-    /// Editor → server: keep the item of a resolve request for a method.
-    pub fn remember(&self, raw: &[u8]) {
-        if !contains_subslice(raw, b"\"completionItem/resolve\"") {
-            return;
-        }
-        let Some(mut message) = parse_lsp_content(raw) else {
-            return;
-        };
-        if message.get("method").and_then(Value::as_str) != Some("completionItem/resolve") {
-            return;
-        }
-        let (Some(id), Some(item)) = (message.get("id").cloned(), message.get_mut("params")) else {
-            return;
-        };
-        if !is_callable(item) || item.get("labelDetails").is_none() {
-            return;
-        }
-        let item = item.take();
-        let mut pending = self
-            .0
+    fn pending(&self) -> MutexGuard<'_, PendingRequests> {
+        self.0
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if pending.len() >= MAX_PENDING_RESOLVES {
-            pending.clear();
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Editor → server: keep the item of a resolve request for a method.
+    pub fn remember(&self, incoming: &Incoming) {
+        let Some((id, item)) = resolve_request(incoming) else {
+            return;
+        };
+        if item.get("labelDetails").is_some() {
+            self.pending().insert(id, item.clone());
         }
-        pending.insert(id, item);
     }
 
     /// Whether a raw server message may answer a kept request. Checked
     /// before parsing.
     pub fn may_answer(&self, raw: &[u8]) -> bool {
-        raw_has_id(raw)
-            && !self
-                .0
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_empty()
+        raw_has_id(raw) && !self.pending().is_empty()
     }
 
     /// The item of the request a server response answers, if it was kept.
@@ -97,11 +71,7 @@ impl PendingResolves {
         if message.get("method").is_some() {
             return None;
         }
-        let id = message.get("id")?;
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(id)
+        self.pending().remove(message.get("id")?)
     }
 }
 
@@ -171,21 +141,12 @@ pub fn add_to(message: &mut Value) -> bool {
     if message.get("method").is_some() {
         return false;
     }
-    let Some(result) = message.get_mut("result") else {
-        return false;
-    };
-    let default_format = result
-        .pointer("/itemDefaults/insertTextFormat")
-        .and_then(Value::as_u64);
-    if result.get("label").is_some() {
-        return add_to_item(result, None);
+    if message.pointer("/result/label").is_some() {
+        return add_to_item(&mut message["result"], None);
     }
-    let items = match result {
-        Value::Array(items) => items,
-        result => match result.get_mut("items").and_then(Value::as_array_mut) {
-            Some(items) => items,
-            None => return false,
-        },
+    let default_format = default_format(message);
+    let Some(items) = completion_items(message) else {
+        return false;
     };
     // Every item, not only up to the first one that changes.
     let mut changed = false;
@@ -193,12 +154,6 @@ pub fn add_to(message: &mut Value) -> bool {
         changed |= add_to_item(item, default_format);
     }
     changed
-}
-
-fn is_callable(item: &Value) -> bool {
-    item.get("kind")
-        .and_then(Value::as_u64)
-        .is_some_and(|kind| CALLABLE_KINDS.contains(&kind))
 }
 
 fn add_to_item(item: &mut Value, default_format: Option<u64>) -> bool {
@@ -219,11 +174,7 @@ fn add_to_item(item: &mut Value, default_format: Option<u64>) -> bool {
     else {
         return false;
     };
-    let is_snippet = item
-        .get("insertTextFormat")
-        .and_then(Value::as_u64)
-        .or(default_format)
-        == Some(SNIPPET);
+    let is_snippet = is_snippet(item, default_format);
 
     let mut replacements = Vec::new();
     let mut rewritten = false;
@@ -314,24 +265,10 @@ fn is_identifier(word: &str) -> bool {
         && chars.all(is_identifier_char)
 }
 
-fn is_identifier_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_' || ch == '$'
-}
-
 /// `text` with `names` as placeholders between the parentheses after
 /// `name`, if `text` ends in `name(<cursor>)<tail>`.
 fn with_placeholders(text: &str, name: &str, names: &[String], is_snippet: bool) -> Option<String> {
-    let open = text.rfind('(')?;
-    let head = &text[..open];
-    let (inside, tail) = text[open + 1..].split_once(')')?;
-    let (cursors, tails): (&[&str], &[&str]) = if is_snippet {
-        (&SNIPPET_CURSORS, &SNIPPET_TAILS)
-    } else {
-        (&[""], &PLAIN_TAILS)
-    };
-    if !cursors.contains(&inside) || !tails.contains(&tail) {
-        return None;
-    }
+    let (head, tail) = split_empty_parentheses(text, is_snippet)?;
     // `new ArrayList<>()`, `new HashMap<String, Integer>()`.
     let before_name = without_type_arguments(head).strip_suffix(name)?;
     if before_name
@@ -667,14 +604,13 @@ mod tests {
         assert_eq!(parameter_names("(Customer this)"), None);
     }
 
-    fn resolve_request(id: u64, item: &Value) -> Vec<u8> {
-        proxy_common::encode_lsp(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "completionItem/resolve",
-            "params": item
-        }))
-        .into_bytes()
+    fn remember(resolves: &PendingResolves, message: Value) {
+        let raw = proxy_common::encode_lsp(&message);
+        resolves.remember(&Incoming::new(raw.as_bytes()));
+    }
+
+    fn resolve(id: u64, item: &Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "completionItem/resolve", "params": item })
     }
 
     /// The item the editor got from the list, after [`add_to`].
@@ -746,15 +682,15 @@ mod tests {
     fn resolve_requests_are_kept_until_answered() {
         let resolves = PendingResolves::default();
         let item = listed_item();
-        resolves.remember(&resolve_request(1, &item));
+        remember(&resolves, resolve(1, &item));
         // Not a method.
         let mut field = item.clone();
         field["kind"] = json!(5);
-        resolves.remember(&resolve_request(2, &field));
+        remember(&resolves, resolve(2, &field));
         // Not a resolve request.
-        resolves.remember(
-            proxy_common::encode_lsp(&json!({ "id": 3, "method": "textDocument/hover" }))
-                .as_bytes(),
+        remember(
+            &resolves,
+            json!({ "id": 3, "method": "textDocument/hover" }),
         );
 
         let answer_frame = proxy_common::encode_lsp(&json!({ "id": 1, "result": null }));
@@ -770,16 +706,6 @@ mod tests {
         );
         assert_eq!(resolves.take(&json!({ "id": 1, "result": null })), None);
         assert!(!resolves.may_answer(answer_frame.as_bytes()));
-    }
-
-    #[test]
-    fn unanswered_resolve_requests_do_not_pile_up() {
-        let resolves = PendingResolves::default();
-        let item = listed_item();
-        for id in 0..(MAX_PENDING_RESOLVES as u64 + 10) {
-            resolves.remember(&resolve_request(id, &item));
-        }
-        assert!(resolves.0.lock().unwrap().len() <= MAX_PENDING_RESOLVES);
     }
 
     #[test]

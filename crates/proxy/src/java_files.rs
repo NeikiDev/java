@@ -64,7 +64,6 @@ pub struct JavaFiles<W> {
     symbols: SymbolCache,
     related_tests: RelatedTests,
     todo: Option<TodoDiagnostics>,
-    parentheses: Option<ExistingParentheses>,
 }
 
 /// The server's `documentSymbol` result of each open Java file, kept until
@@ -174,14 +173,13 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
             symbols: SymbolCache::default(),
             related_tests: RelatedTests::default(),
             todo: None,
-            parentheses: None,
         }
     }
 
-    /// Tell `parentheses` about completion requests in front of a `(`, so
-    /// the server's answers lose their second pair of parentheses.
-    pub fn watch_existing_parentheses(&mut self, parentheses: ExistingParentheses) {
-        self.parentheses = Some(parentheses);
+    /// Takes the second pair of parentheses off the server's completions in
+    /// front of a `(`, which it finds in the text of the open Java files.
+    pub fn existing_parentheses(&self) -> ExistingParentheses {
+        ExistingParentheses::new(self.documents.clone())
     }
 
     /// Report the comment `tags` of open Java files as diagnostics. The
@@ -260,16 +258,9 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
         };
         let own = {
             let documents = self.documents.lock().unwrap();
-            let text = documents.get(uri);
-            let own = text.and_then(|text| Own::at(text, params.get("position")?));
-            // The server answers alone: its methods may need their
-            // parentheses taken off.
-            if let (None, Some(text), Some(parentheses), Some(position)) =
-                (&own, text, &self.parentheses, params.get("position"))
-            {
-                parentheses.completion_requested(id, text, position);
-            }
-            own
+            documents
+                .get(uri)
+                .and_then(|text| Own::at(text, params.get("position")?))
         };
         let Some(own) = own else {
             return false;
