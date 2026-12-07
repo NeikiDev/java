@@ -15,6 +15,8 @@
 //!
 //! - `output`: the single writer of the editor's stdout.
 //! - `log`: `window/logMessage` notifications and the `lsp_*!` macros.
+//! - `server`: starting the server, the stdio threads, stopping it.
+//! - `side_channel`: the extension's requests over loopback HTTP.
 //! - `pending`: responses to the proxy's own requests.
 //! - `tcp`: loopback helpers.
 //! - `json_walk`: rewriting strings inside JSON values.
@@ -41,6 +43,10 @@ pub mod navigation_cache;
 pub mod output;
 #[cfg(feature = "runtime")]
 pub mod pending;
+#[cfg(feature = "runtime")]
+pub mod server;
+#[cfg(feature = "runtime")]
+pub mod side_channel;
 #[cfg(feature = "runtime")]
 pub mod tcp;
 #[cfg(feature = "runtime")]

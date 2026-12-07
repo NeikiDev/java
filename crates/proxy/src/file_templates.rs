@@ -14,11 +14,11 @@ use serde_json::{json, Value};
 
 use crate::{
     documents::{offset_at, TypedRange},
-    http::LspChannel,
     java_files::{own_item, SNIPPET},
     java_source::{code_only, has_code, hidden_regions, is_hidden_at, trailing_identifier},
     lsp_warn,
 };
+use proxy_common::side_channel::LspChannel;
 
 const TEMPLATE_COMMAND: &str = "interpolateFileTemplate";
 const TEMPLATE_TIMEOUT: Duration = Duration::from_secs(2);

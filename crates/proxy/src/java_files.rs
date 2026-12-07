@@ -37,7 +37,6 @@ use crate::{
     documents::{document_uri, is_lifecycle_notification, track, Documents},
     existing_parentheses::ExistingParentheses,
     file_templates::{new_file_at, NewFile},
-    http::LspChannel,
     incoming::Incoming,
     javadoc::{javadoc_at, Javadoc},
     output::Output,
@@ -45,6 +44,7 @@ use crate::{
     spring_data::{method_name_at, MethodName},
     todo_comments::{Tags, TodoDiagnostics},
 };
+use proxy_common::side_channel::LspChannel;
 
 /// Marks the proxy's items in `data`, so their `completionItem/resolve` is
 /// answered here: the server does not know them.

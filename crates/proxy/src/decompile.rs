@@ -9,7 +9,6 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     env, fs,
-    io::Write,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -25,7 +24,7 @@ const MAX_QUEUED_JOBS: usize = 64;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(2);
 
-pub type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+pub use proxy_common::server::SharedWriter;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RewriteMode {
@@ -161,21 +160,6 @@ impl DecompileCoordinator {
             owned_id_prefix,
             FETCH_WORKERS,
             JOB_WORKERS,
-        )
-    }
-
-    /// A coordinator without workers, for servers that never issue `jdt://`
-    /// URIs (the IntelliJ server). Nothing may be submitted to it.
-    pub fn inactive(
-        writer: SharedWriter,
-        pending: Arc<PendingResponses>,
-        owned_id_prefix: String,
-    ) -> Self {
-        Self::with_fetcher(
-            Arc::new(JdtlsFetcher { writer, pending }),
-            owned_id_prefix,
-            0,
-            0,
         )
     }
 
