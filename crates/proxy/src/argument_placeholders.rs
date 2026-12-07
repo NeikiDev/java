@@ -13,8 +13,16 @@
 //! rewritten (`find()`, `find($0);`, `new Customer()`). Anything else (a
 //! method reference, an overriding method with its body, a call whose
 //! parentheses are already in the document) is left as the server sent it.
+//!
+//! A resolved item may lack what the list item had (its `labelDetails`, its
+//! text, its `insertTextFormat`). The editor replaces the list item with it,
+//! so [`PendingResolves`] keeps the item the editor asked to resolve and
+//! fills those gaps from it.
 
-use proxy_common::contains_subslice;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use proxy_common::{contains_subslice, parse_lsp_content, raw_has_id};
 use serde_json::Value;
 
 /// LSP `CompletionItemKind`s of callables: method, function, constructor.
@@ -30,6 +38,125 @@ const SNIPPET_CURSORS: [&str; 5] = ["", "$0", "${0}", "$1", "${1}"];
 const SNIPPET_TAILS: [&str; 6] = ["", ";", "$0", ";$0", "${0}", ";${0}"];
 /// What may follow the closing parenthesis in plain text.
 const PLAIN_TAILS: [&str; 2] = ["", ";"];
+/// The fields of a resolved item that belong together: its text and how to
+/// read it.
+const TEXT_KEYS: [&str; 4] = ["textEdit", "textEditText", "insertText", "insertTextFormat"];
+/// Resolve requests kept at most. The server answers every request, even a
+/// cancelled one, so this only matters if it does not: then the oldest are
+/// dropped instead of piling up.
+const MAX_PENDING_RESOLVES: usize = 64;
+
+/// Editor → server `completionItem/resolve` requests for methods, by
+/// request id, until the server answers them.
+#[derive(Clone, Default)]
+pub struct PendingResolves(Arc<Mutex<HashMap<Value, Value>>>);
+
+impl PendingResolves {
+    /// Editor → server: keep the item of a resolve request for a method.
+    pub fn remember(&self, raw: &[u8]) {
+        if !contains_subslice(raw, b"\"completionItem/resolve\"") {
+            return;
+        }
+        let Some(mut message) = parse_lsp_content(raw) else {
+            return;
+        };
+        if message.get("method").and_then(Value::as_str) != Some("completionItem/resolve") {
+            return;
+        }
+        let (Some(id), Some(item)) = (message.get("id").cloned(), message.get_mut("params")) else {
+            return;
+        };
+        if !is_callable(item) || item.get("labelDetails").is_none() {
+            return;
+        }
+        let item = item.take();
+        let mut pending = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pending.len() >= MAX_PENDING_RESOLVES {
+            pending.clear();
+        }
+        pending.insert(id, item);
+    }
+
+    /// Whether a raw server message may answer a kept request. Checked
+    /// before parsing.
+    pub fn may_answer(&self, raw: &[u8]) -> bool {
+        raw_has_id(raw)
+            && !self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+    }
+
+    /// The item of the request a server response answers, if it was kept.
+    /// It is kept no longer.
+    pub fn take(&self, message: &Value) -> Option<Value> {
+        if message.get("method").is_some() {
+            return None;
+        }
+        let id = message.get("id")?;
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(id)
+    }
+}
+
+/// Server → editor: fill what a resolved item lacks from the item the
+/// editor asked to resolve, so [`add_to`] can rewrite it like the list item
+/// and the editor does not read a snippet as plain text. Returns whether
+/// anything changed.
+pub fn complete_resolved(message: &mut Value, requested: &Value) -> bool {
+    let Some(result) = message
+        .get_mut("result")
+        .filter(|result| result.is_object())
+    else {
+        return false;
+    };
+    let mut changed = false;
+    for key in ["labelDetails", "kind"] {
+        if result.get(key).is_none() {
+            if let Some(value) = requested.get(key) {
+                result[key] = value.clone();
+                changed = true;
+            }
+        }
+    }
+    let has_text = TEXT_FIELDS
+        .iter()
+        .any(|pointer| result.pointer(pointer).is_some());
+    // No text of its own: the editor keeps the text it has, so it must keep
+    // reading it the same way. Text sent back unchanged goes with the
+    // format the editor had too.
+    let keys: &[&str] = if !has_text {
+        &TEXT_KEYS
+    } else if TEXT_FIELDS.iter().any(|pointer| {
+        requested
+            .pointer(pointer)
+            .is_some_and(|text| result.pointer(pointer) == Some(text))
+    }) {
+        &["insertTextFormat"]
+    } else {
+        &[]
+    };
+    let Some(result) = result.as_object_mut() else {
+        return changed;
+    };
+    for &key in keys {
+        match requested.get(key) {
+            Some(value) if result.get(key) != Some(value) => {
+                result.insert(key.to_string(), value.clone());
+                changed = true;
+            }
+            Some(_) => {}
+            None => changed |= result.remove(key).is_some(),
+        }
+    }
+    changed
+}
 
 /// Whether a raw server message may hold completion items with parameter
 /// names. Checked before parsing, since most messages do not.
@@ -68,12 +195,14 @@ pub fn add_to(message: &mut Value) -> bool {
     changed
 }
 
-fn add_to_item(item: &mut Value, default_format: Option<u64>) -> bool {
-    let is_callable = item
-        .get("kind")
+fn is_callable(item: &Value) -> bool {
+    item.get("kind")
         .and_then(Value::as_u64)
-        .is_some_and(|kind| CALLABLE_KINDS.contains(&kind));
-    if !is_callable {
+        .is_some_and(|kind| CALLABLE_KINDS.contains(&kind))
+}
+
+fn add_to_item(item: &mut Value, default_format: Option<u64>) -> bool {
+    if !is_callable(item) {
         return false;
     }
     let Some(names) = item
@@ -96,25 +225,26 @@ fn add_to_item(item: &mut Value, default_format: Option<u64>) -> bool {
         .or(default_format)
         == Some(SNIPPET);
 
-    let texts: Vec<(&str, String)> = TEXT_FIELDS
-        .iter()
-        .filter_map(|&pointer| Some((pointer, item.pointer(pointer)?.as_str()?.to_string())))
-        .collect();
-    let rewritten: Vec<(&str, Option<String>)> = texts
-        .iter()
-        .map(|(pointer, text)| (*pointer, with_placeholders(text, name, &names, is_snippet)))
-        .collect();
-    if rewritten.iter().all(|(_, text)| text.is_none()) {
+    let mut replacements = Vec::new();
+    let mut rewritten = false;
+    for pointer in TEXT_FIELDS {
+        let Some(text) = item.pointer(pointer).and_then(Value::as_str) else {
+            continue;
+        };
+        match with_placeholders(text, name, &names, is_snippet) {
+            Some(new_text) => {
+                rewritten = true;
+                replacements.push((pointer, new_text));
+            }
+            None if is_snippet => {}
+            // Read as a snippet from now on, so it must be escaped.
+            None => replacements.push((pointer, escape(text))),
+        }
+    }
+    if !rewritten {
         return false;
     }
-    // From here on every text is read as a snippet, so plain text that is
-    // not rewritten must be escaped.
-    for ((pointer, text), (_, new_text)) in texts.iter().zip(rewritten) {
-        let new_text = match new_text {
-            Some(new_text) => new_text,
-            None if is_snippet => continue,
-            None => escape(text),
-        };
+    for (pointer, new_text) in replacements {
         if let Some(field) = item.pointer_mut(pointer) {
             *field = Value::String(new_text);
         }
@@ -126,7 +256,8 @@ fn add_to_item(item: &mut Value, default_format: Option<u64>) -> bool {
 /// The parameter names in a method's `labelDetails.detail`:
 /// `(String firstName, List<Map<K, V>> rows)` gives `firstName` and `rows`.
 /// `None` for no parameters, and when a parameter has no name, as in
-/// `(String, int)`.
+/// `(String, int)`. A receiver parameter (`Customer this`) is not an
+/// argument and is left out.
 fn parameter_names(detail: &str) -> Option<Vec<String>> {
     let inner = detail.trim_start().strip_prefix('(')?;
     let mut parameters = Vec::new();
@@ -152,16 +283,21 @@ fn parameter_names(detail: &str) -> Option<Vec<String>> {
     if parameters.len() == 1 && parameters[0].trim().is_empty() {
         return None;
     }
-    parameters
-        .into_iter()
-        .map(|parameter| {
-            let mut words = parameter.split_whitespace();
-            let name = words.next_back()?;
-            // A type before the name; a lone word is a type without a name.
-            words.next_back()?;
-            is_identifier(name).then(|| name.to_string())
-        })
-        .collect()
+    let mut names = Vec::new();
+    for parameter in parameters {
+        let mut words = parameter.split_whitespace();
+        let name = words.next_back()?;
+        // A type before the name; a lone word is a type without a name.
+        words.next_back()?;
+        if name == "this" || name.ends_with(".this") {
+            continue;
+        }
+        if !is_identifier(name) {
+            return None;
+        }
+        names.push(name.to_string());
+    }
+    (!names.is_empty()).then_some(names)
 }
 
 /// The method's name in its label: the label up to a `(` or `<`.
@@ -196,7 +332,8 @@ fn with_placeholders(text: &str, name: &str, names: &[String], is_snippet: bool)
     if !cursors.contains(&inside) || !tails.contains(&tail) {
         return None;
     }
-    let before_name = head.strip_suffix(name)?;
+    // `new ArrayList<>()`, `new HashMap<String, Integer>()`.
+    let before_name = without_type_arguments(head).strip_suffix(name)?;
     if before_name
         .chars()
         .next_back()
@@ -219,6 +356,28 @@ fn with_placeholders(text: &str, name: &str, names: &[String], is_snippet: bool)
         .map(|(index, name)| format!("${{{}:{}}}", index + 1, escape(name)))
         .collect();
     Some(format!("{head}({}){tail}", placeholders.join(", ")))
+}
+
+/// `head` without the type arguments at its end: `new ArrayList` for
+/// `new ArrayList<>`. `head` itself when it ends in none.
+fn without_type_arguments(head: &str) -> &str {
+    if !head.ends_with('>') {
+        return head;
+    }
+    let mut depth = 0usize;
+    for (index, ch) in head.char_indices().rev() {
+        match ch {
+            '>' => depth += 1,
+            '<' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &head[..index];
+                }
+            }
+            _ => {}
+        }
+    }
+    head
 }
 
 /// Plain text as snippet text that inserts it unchanged.
@@ -464,6 +623,163 @@ mod tests {
             first_item(&message)["textEdit"]["newText"],
             json!("put(${1:\\$key}, ${2:value})")
         );
+    }
+
+    #[test]
+    fn constructors_with_type_arguments_get_the_parameter_names() {
+        for (label, new_text, expected) in [
+            (
+                "ArrayList",
+                "new ArrayList<>()",
+                "new ArrayList<>(${1:initialCapacity})",
+            ),
+            (
+                "HashMap<K, V>",
+                "new HashMap<String, List<Integer>>()",
+                "new HashMap<String, List<Integer>>(${1:initialCapacity})",
+            ),
+        ] {
+            let mut item = method(label, "(int initialCapacity)", new_text);
+            item["kind"] = json!(4);
+            let mut message = list(vec![item]);
+            assert!(add_to(&mut message), "{new_text}");
+            assert_eq!(
+                first_item(&message)["textEdit"]["newText"],
+                json!(expected),
+                "{new_text}"
+            );
+        }
+        // Type arguments after another name.
+        let mut message = list(vec![method("List", "(int size)", "new ArrayList<>()")]);
+        assert!(!add_to(&mut message));
+    }
+
+    #[test]
+    fn receiver_parameters_are_not_arguments() {
+        assert_eq!(
+            parameter_names("(Customer this, int count)"),
+            Some(vec!["count".to_string()])
+        );
+        assert_eq!(
+            parameter_names("(Outer.Inner Outer.this, int count)"),
+            Some(vec!["count".to_string()])
+        );
+        assert_eq!(parameter_names("(Customer this)"), None);
+    }
+
+    fn resolve_request(id: u64, item: &Value) -> Vec<u8> {
+        proxy_common::encode_lsp(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "completionItem/resolve",
+            "params": item
+        }))
+        .into_bytes()
+    }
+
+    /// The item the editor got from the list, after [`add_to`].
+    fn listed_item() -> Value {
+        let mut message = list(vec![method("find", "(long id)", "find()")]);
+        assert!(add_to(&mut message));
+        first_item(&message).clone()
+    }
+
+    fn resolved(requested: &Value, result: Value) -> Value {
+        let mut message = json!({ "jsonrpc": "2.0", "id": 9, "result": result });
+        complete_resolved(&mut message, requested);
+        add_to(&mut message);
+        message["result"].take()
+    }
+
+    #[test]
+    fn resolved_items_without_label_details_get_the_parameter_names() {
+        let requested = listed_item();
+        // The server's own text, without `labelDetails` and `kind`.
+        let item = resolved(
+            &requested,
+            json!({
+                "label": "find",
+                "textEdit": { "range": requested["textEdit"]["range"].clone(), "newText": "find()" },
+                "documentation": "Finds one."
+            }),
+        );
+        assert_eq!(item["textEdit"]["newText"], json!("find(${1:id})"));
+        assert_eq!(item["insertTextFormat"], json!(SNIPPET));
+        assert_eq!(item["documentation"], json!("Finds one."));
+    }
+
+    #[test]
+    fn resolved_items_that_echo_the_snippet_keep_its_format() {
+        let requested = listed_item();
+        let mut echoed = requested.clone();
+        echoed.as_object_mut().unwrap().remove("insertTextFormat");
+        let item = resolved(&requested, echoed);
+        assert_eq!(item["textEdit"]["newText"], json!("find(${1:id})"));
+        assert_eq!(item["insertTextFormat"], json!(SNIPPET));
+    }
+
+    #[test]
+    fn resolved_items_without_text_keep_the_editors_text() {
+        let requested = listed_item();
+        let item = resolved(
+            &requested,
+            json!({ "label": "find", "insertTextFormat": 1, "documentation": "Finds one." }),
+        );
+        assert_eq!(item["textEdit"], requested["textEdit"]);
+        assert_eq!(item["insertTextFormat"], json!(SNIPPET));
+    }
+
+    #[test]
+    fn resolved_items_with_their_own_text_keep_their_format() {
+        let requested = listed_item();
+        let mut message = json!({ "id": 9, "result": {
+            "label": "find",
+            "insertTextFormat": 1,
+            "textEdit": { "range": requested["textEdit"]["range"].clone(), "newText": "x.find(1)" }
+        } });
+        assert!(complete_resolved(&mut message, &requested));
+        assert_eq!(message["result"]["insertTextFormat"], json!(1));
+        assert_eq!(message["result"]["labelDetails"], requested["labelDetails"]);
+    }
+
+    #[test]
+    fn resolve_requests_are_kept_until_answered() {
+        let resolves = PendingResolves::default();
+        let item = listed_item();
+        resolves.remember(&resolve_request(1, &item));
+        // Not a method.
+        let mut field = item.clone();
+        field["kind"] = json!(5);
+        resolves.remember(&resolve_request(2, &field));
+        // Not a resolve request.
+        resolves.remember(
+            proxy_common::encode_lsp(&json!({ "id": 3, "method": "textDocument/hover" }))
+                .as_bytes(),
+        );
+
+        let answer_frame = proxy_common::encode_lsp(&json!({ "id": 1, "result": null }));
+        assert!(resolves.may_answer(answer_frame.as_bytes()));
+        assert_eq!(resolves.take(&json!({ "id": 2, "result": null })), None);
+        assert_eq!(
+            resolves.take(&json!({ "id": 1, "method": "x", "params": {} })),
+            None
+        );
+        assert_eq!(
+            resolves.take(&json!({ "id": 1, "result": null })),
+            Some(item)
+        );
+        assert_eq!(resolves.take(&json!({ "id": 1, "result": null })), None);
+        assert!(!resolves.may_answer(answer_frame.as_bytes()));
+    }
+
+    #[test]
+    fn unanswered_resolve_requests_do_not_pile_up() {
+        let resolves = PendingResolves::default();
+        let item = listed_item();
+        for id in 0..(MAX_PENDING_RESOLVES as u64 + 10) {
+            resolves.remember(&resolve_request(id, &item));
+        }
+        assert!(resolves.0.lock().unwrap().len() <= MAX_PENDING_RESOLVES);
     }
 
     #[test]

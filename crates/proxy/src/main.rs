@@ -33,6 +33,7 @@ mod test_runner;
 mod todo_comments;
 mod user_temp;
 
+use argument_placeholders::PendingResolves;
 use completion_triggers::AddedTriggers;
 use completions::{process_completions, sanitize_resolved_completion};
 use decompile::{DecompileCoordinator, Priority, RewriteJob, RewriteMode, SharedWriter};
@@ -156,6 +157,9 @@ struct StdinContext {
     /// IntelliJ mode: the characters the proxy added to those that start
     /// completion.
     triggers: AddedTriggers,
+    /// IntelliJ mode with parameter names: the methods the editor asks to
+    /// resolve.
+    resolves: Option<PendingResolves>,
 }
 
 struct StdoutContext {
@@ -180,6 +184,9 @@ struct StdoutContext {
     /// IntelliJ mode: what goes between the parentheses of a completed
     /// method.
     method_arguments: MethodArguments,
+    /// IntelliJ mode: the methods the editor asked to resolve, to complete
+    /// the server's answers.
+    resolves: PendingResolves,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,6 +325,7 @@ fn main() {
             method_arguments.setting_value()
         );
     }
+    let resolves = PendingResolves::default();
     let todo = java.as_mut().and_then(|java| {
         let tags = todo_tags_from_env_value(env::var(TODO_TAGS_ENV).ok().as_deref());
         lsp_info!("TODO comments reported as diagnostics: {tags:?}");
@@ -345,6 +353,9 @@ fn main() {
         maven: (server_mode() == ServerMode::Intellij).then(|| MavenPom::new(output.clone())),
         java,
         triggers: triggers.clone(),
+        resolves: (server_mode() == ServerMode::Intellij
+            && method_arguments == MethodArguments::ParameterNames)
+            .then(|| resolves.clone()),
     };
     // The stdio threads wake the main thread when they end, so it does not
     // have to poll the child to notice a closed transport.
@@ -371,6 +382,7 @@ fn main() {
         import: (server_mode() == ServerMode::Intellij)
             .then(|| ImportProgress::new(output.clone(), &owned_id_prefix)),
         method_arguments,
+        resolves,
     };
     let waker = main_thread;
     let stdout_thread = thread::spawn(move || {
@@ -500,6 +512,9 @@ fn run_zed_input(context: StdinContext) {
             }
             if answers_proxy_request(&raw) || answered_by_proxy(&context, &raw) {
                 continue;
+            }
+            if let Some(resolves) = &context.resolves {
+                resolves.remember(&raw);
             }
             match route_intellij_input(raw) {
                 IntellijInput::Forward(raw) => {
@@ -904,13 +919,18 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     let has_jar_uri = contains_subslice(&raw, b"\"jar:") || contains_subslice(&raw, b"\"jrt:");
     let has_nav_link = navigation_links::may_contain_links(&raw);
     let has_completions = completions::may_be_completions(&raw);
-    let has_parameter_names = context.method_arguments == MethodArguments::ParameterNames
-        && argument_placeholders::may_concern(&raw);
+    let adds_parameter_names = context.method_arguments == MethodArguments::ParameterNames;
+    let mut has_parameter_names = adds_parameter_names && argument_placeholders::may_concern(&raw);
+    let may_resolve = adds_parameter_names && context.resolves.may_answer(&raw);
     let declares_triggers = completion_triggers::may_declare(&raw);
     let declares_commands = related_tests::may_declare(&raw);
     let todo = context.todo.as_ref().filter(|todo| todo.may_concern(&raw));
-    let is_plain =
-        !has_id && !has_jar_uri && !has_nav_link && !has_completions && !has_parameter_names;
+    let is_plain = !has_id
+        && !has_jar_uri
+        && !has_nav_link
+        && !has_completions
+        && !has_parameter_names
+        && !may_resolve;
     if is_plain && !declares_triggers && !declares_commands && todo.is_none() {
         return OutputRoute::Raw(raw);
     }
@@ -925,7 +945,15 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     } else {
         message
     };
-    let mut changed = declares_triggers && context.triggers.add_to(&mut message);
+    let mut changed = false;
+    if let Some(requested) = may_resolve
+        .then(|| context.resolves.take(&message))
+        .flatten()
+    {
+        changed |= argument_placeholders::complete_resolved(&mut message, &requested);
+        has_parameter_names = true;
+    }
+    changed |= declares_triggers && context.triggers.add_to(&mut message);
     changed |= declares_commands && related_tests::declare_command(&mut message);
     changed |= has_completions && completions::demote_unlikely_types(&mut message);
     changed |= has_parameter_names && argument_placeholders::add_to(&mut message);
@@ -1159,6 +1187,7 @@ mod tests {
         latest_workspace: LatestWorkspaceJob,
         decompile: DecompileCoordinator,
         output: Output,
+        resolves: PendingResolves,
     }
 
     impl RoutingFixture {
@@ -1181,6 +1210,7 @@ mod tests {
                 latest_workspace: Arc::new(Mutex::new(None)),
                 decompile,
                 output: Output::start(),
+                resolves: PendingResolves::default(),
             }
         }
 
@@ -1199,6 +1229,7 @@ mod tests {
                 maven: None,
                 java: None,
                 triggers: AddedTriggers::default(),
+                resolves: Some(self.resolves.clone()),
             }
         }
 
@@ -1217,6 +1248,7 @@ mod tests {
                 todo: None,
                 import: None,
                 method_arguments: MethodArguments::default(),
+                resolves: self.resolves.clone(),
             }
         }
     }
@@ -1508,6 +1540,51 @@ mod tests {
         assert_eq!(
             route_intellij_output(&context, frame(&completion)),
             OutputRoute::Raw(frame(&completion))
+        );
+    }
+
+    #[test]
+    fn intellij_output_router_completes_resolved_methods_from_the_request() {
+        let fixture = RoutingFixture::new();
+        let context = fixture.stdout_context();
+        let range = json!({ "start": { "line": 1, "character": 8 }, "end": { "line": 1, "character": 11 } });
+        let listed = json!({
+            "label": "register",
+            "kind": 2,
+            "labelDetails": { "detail": "(String name, String email)" },
+            "insertTextFormat": 2,
+            "textEdit": { "range": range, "newText": "register(${1:name}, ${2:email})" }
+        });
+        fixture.resolves.remember(&frame(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "completionItem/resolve",
+            "params": listed
+        })));
+        // The answer has neither `labelDetails` nor `kind`.
+        let answer = json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "result": {
+                "label": "register",
+                "documentation": "Registers a customer.",
+                "textEdit": { "range": range, "newText": "register()" }
+            }
+        });
+        let OutputRoute::Raw(raw) = route_intellij_output(&context, frame(&answer)) else {
+            panic!("a resolved item is sent from the output thread");
+        };
+        let item = &parse_lsp_content(&raw).unwrap()["result"];
+        assert_eq!(
+            item["textEdit"]["newText"],
+            json!("register(${1:name}, ${2:email})")
+        );
+        assert_eq!(item["insertTextFormat"], json!(2));
+        assert_eq!(item["documentation"], json!("Registers a customer."));
+        // Answered: a later message with the same id is left alone.
+        assert_eq!(
+            route_intellij_output(&context, frame(&answer)),
+            OutputRoute::Raw(frame(&answer))
         );
     }
 

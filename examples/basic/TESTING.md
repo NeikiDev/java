@@ -11,6 +11,7 @@ Logs: `zed: open log` and, for the server, the language server log view
 - [ ] Completion on `greeter.` in `App.java` lists `greet`, `shout`
 - [ ] Pick `greet` from that list: `greet(person)` is inserted with `person` selected, type to replace it
 - [ ] Type `new Greet` and pick the constructor: `new Greeter(salutation)` with `salutation` selected
+- [ ] Type `new ArrayList` and pick the constructor with `int initialCapacity`: `new ArrayList<>(initialCapacity)` with `initialCapacity` selected (if the server inserts `<>`)
 - [ ] Hover on `Gson` shows Javadoc
 - [ ] `int unused = 42;` shows an "unused" inspection warning
 - [ ] Code action (cmd-.) on `unused` offers a quick fix

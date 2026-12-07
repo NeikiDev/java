@@ -155,7 +155,7 @@ customers.findByNameAndEmail(name, email)
 - Nothing changes where the server does not insert empty parentheses: a method reference (`Customer::getName`), an overriding method with its body, or a call whose parentheses are already in the file.
 - When the server does not know the names (a library without sources or debug information shows `(String, int)`), the parentheses stay empty.
 
-The server inserts empty parentheses, but each method in its completion list carries the parameter names (`(String name, String email)`, shown next to the method in the list). The proxy turns the inserted text into a snippet with these names, in the list and again when Zed asks for an item's details (`completionItem/resolve`).
+The server inserts empty parentheses, but each method in its completion list carries the parameter names (`(String name, String email)`, shown next to the method in the list). The proxy turns the inserted text into a snippet with these names, in the list and again when Zed asks for an item's details (`completionItem/resolve`). If the server's answer to that request lacks the parameter names or the text, the proxy takes them from the item Zed asked about, so the placeholders are not lost when Zed replaces the item with the answer. Constructors with type arguments work too: `new ArrayList<>(initialCapacity)`.
 
 To get empty parentheses back, set `"guess_method_arguments": "off"` in `lsp.intellij.settings` and restart the language server. JDTLS's third choice, `insertBestGuessedArguments` (local variables of a matching type instead of the names), is not offered: the proxy does not know which variables are in scope.
 
