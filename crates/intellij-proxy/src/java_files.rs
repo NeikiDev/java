@@ -940,6 +940,96 @@ mod tests {
         assert_eq!(response["result"].as_array().unwrap().len(), 1);
     }
 
+    /// The server's answers for a class offered `m0()` to `m{count - 1}()`;
+    /// the last item writes the same method as the first.
+    fn many_methods_answer(count: u64, failing: Option<u64>) -> impl Fn(&Value) -> Value {
+        move |request: &Value| match request["method"].as_str() {
+            Some("textDocument/completion") => {
+                let items: Vec<Value> = (0..count)
+                    .map(|i| json!({ "label": format!("public void m{i}() {{...}}"), "data": i }))
+                    .collect();
+                json!(items)
+            }
+            Some("completionItem/resolve") => {
+                let data = request["params"]["data"].as_u64().unwrap();
+                if Some(data) == failing {
+                    return json!("fail");
+                }
+                let name = if data == count - 1 { 0 } else { data };
+                json!({ "insertText": format!("@Override\npublic void m{name}() {{\n}}") })
+            }
+            _ => json!([]),
+        }
+    }
+
+    /// Answer the next request, or fail it with an error when `answer`
+    /// gives `"fail"`.
+    fn answer_or_fail(session: &mut Session, answer: &impl Fn(&Value) -> Value) -> String {
+        let frame = session.server.read_message().unwrap().unwrap();
+        let request = parse_lsp_content(&frame).unwrap();
+        let result = answer(&request);
+        let response = if result == json!("fail") {
+            json!({ "jsonrpc": "2.0", "id": request["id"], "error": { "code": -32603, "message": "x" } })
+        } else {
+            json!({ "jsonrpc": "2.0", "id": request["id"], "result": result })
+        };
+        assert!(session.pending.route(response).is_none());
+        request["method"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn many_methods_are_resolved_in_order_and_added_once() {
+        let mut session = Session::start();
+        session.open(TASK_URI, TASK);
+        let quick_fixes = Some(json!(["quickfix"]));
+        assert!(session.editor_sends(implement_request(quick_fixes)));
+        let answer = many_methods_answer(30, None);
+        // The code action, the completion and one resolve per item, all
+        // answered although only a few are open at a time.
+        for _ in 0..32 {
+            answer_or_fail(&mut session, &answer);
+        }
+        let response = session.editor_receives();
+        let action = &response["result"][0];
+        assert_eq!(action["title"], json!("Implement methods"));
+        let edits = action["edit"]["changes"][TASK_URI].as_array().unwrap();
+        let text = edits[0]["newText"].as_str().unwrap();
+        let names: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("public void "))
+            .collect();
+        let expected: Vec<String> = (0..29).map(|i| format!("m{i}() {{")).collect();
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn an_answer_with_a_failed_resolve_is_not_kept() {
+        let mut session = Session::start();
+        session.open(TASK_URI, TASK);
+        let quick_fixes = Some(json!(["quickfix"]));
+        let answer = many_methods_answer(3, Some(1));
+        for _ in 0..2 {
+            assert!(session.editor_sends(implement_request(quick_fixes.clone())));
+            let mut methods: Vec<String> = (0..5)
+                .map(|_| answer_or_fail(&mut session, &answer))
+                .collect();
+            methods.sort();
+            // Asked again the second time: the first answer missed `m1()`.
+            assert_eq!(
+                methods,
+                [
+                    "completionItem/resolve",
+                    "completionItem/resolve",
+                    "completionItem/resolve",
+                    "textDocument/codeAction",
+                    "textDocument/completion"
+                ]
+            );
+            let response = session.editor_receives();
+            assert_eq!(response["result"][0]["title"], json!("Implement methods"));
+        }
+    }
+
     #[test]
     fn symbols_of_a_changed_or_closed_file_are_not_kept() {
         let cache = SymbolCache::default();

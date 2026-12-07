@@ -23,9 +23,12 @@
 use std::{
     collections::HashMap,
     io::Write,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{json, Value};
@@ -49,6 +52,14 @@ const GENERATED_MEMBER: &str = "{...}";
 /// than a lookup.
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How many items are resolved at the same time. A class that extends a
+/// large class (a Swing component, `AbstractList`) is offered hundreds of
+/// methods to override: one thread and one open request each would flood
+/// the proxy and the server.
+const PARALLEL_RESOLVES: usize = 8;
+/// How long all resolves together may take, so the code actions menu does
+/// not wait for hundreds of slow answers one after the other.
+const RESOLVE_BUDGET: Duration = Duration::from_secs(6);
 /// LSP `InsertTextFormat.Snippet`.
 const SNIPPET: u64 = 2;
 /// The fields that hold the text an item inserts.
@@ -104,8 +115,13 @@ impl ImplementMethods {
             }
         }
         let body = ClassBody::at(text, class)?;
-        let methods = body.methods(channel, uri)?;
+        let (methods, complete) = body.methods(channel, uri)?;
         let action = body.action(uri, diagnostic, &methods);
+        // An answer that misses items (a resolve failed or the budget ran
+        // out) is not kept, so the next request asks again.
+        if !complete {
+            return action;
+        }
         // One answer per file: a request for another revision or class
         // replaces it.
         self.cache.lock().unwrap().insert(
@@ -181,8 +197,13 @@ impl<'a> ClassBody<'a> {
     }
 
     /// The methods the class may implement, from the server's completion at
-    /// the place the new members go. `None` when the server did not answer.
-    fn methods<W: Write + Send>(&self, channel: &LspChannel<W>, uri: &str) -> Option<Vec<Method>> {
+    /// the place the new members go, and whether every item was resolved.
+    /// `None` when the server did not answer.
+    fn methods<W: Write + Send>(
+        &self,
+        channel: &LspChannel<W>,
+        uri: &str,
+    ) -> Option<(Vec<Method>, bool)> {
         let position = position_at(self.text, self.layout(None)?.offset);
         let mut response = channel.send_request(
             "textDocument/completion".into(),
@@ -200,27 +221,22 @@ impl<'a> ClassBody<'a> {
                 Some(Value::Array(items)) => items,
                 _ => Vec::new(),
             },
-            _ => return response.get("error").is_none().then(Vec::new),
+            _ => return response.get("error").is_none().then(|| (Vec::new(), true)),
         };
         let candidates: Vec<Value> = items.into_iter().filter(adds_a_method).collect();
-        // The items are resolved at the same time: each may take a while.
-        let resolved: Vec<Value> = thread::scope(|scope| {
-            let resolving: Vec<_> = candidates
-                .into_iter()
-                .map(|item| scope.spawn(move || resolve(channel, item)))
-                .collect();
-            resolving
-                .into_iter()
-                .filter_map(|resolving| resolving.join().ok())
-                .collect()
-        });
-        Some(
-            resolved
-                .iter()
-                .filter_map(|item| Method::from_item(item, self.text))
-                .filter(|method| method.implements())
-                .collect(),
-        )
+        let (resolved, complete) = resolve_all(channel, candidates);
+        let mut methods: Vec<Method> = Vec::new();
+        for method in resolved
+            .iter()
+            .filter_map(|item| Method::from_item(item, self.text))
+            .filter(Method::implements)
+        {
+            // Two interfaces may declare the same method: it is added once.
+            if !methods.iter().any(|known| known.lines == method.lines) {
+                methods.push(method);
+            }
+        }
+        Some((methods, complete))
     }
 
     /// One action that adds all `methods` at the end of the class, with
@@ -271,24 +287,62 @@ fn adds_a_method(item: &Value) -> bool {
     })
 }
 
-/// The item with what resolving it added. A resolved item that lacks a
-/// field of the listed one keeps that field; a failed resolve keeps the
-/// listed item.
-fn resolve<W: Write>(channel: &LspChannel<W>, item: Value) -> Value {
-    let mut response = channel.send_request(
-        "completionItem/resolve".into(),
-        item.clone(),
-        RESOLVE_TIMEOUT,
-    );
+/// The `items` resolved, in their order, and whether all of them were.
+/// At most [`PARALLEL_RESOLVES`] requests are open at a time, and none is
+/// sent once [`RESOLVE_BUDGET`] is spent: the items left keep their listed
+/// form.
+fn resolve_all<W: Write + Send>(channel: &LspChannel<W>, items: Vec<Value>) -> (Vec<Value>, bool) {
+    let deadline = Instant::now() + RESOLVE_BUDGET;
+    let workers = PARALLEL_RESOLVES.min(items.len());
+    let resolved = Mutex::new(Vec::with_capacity(items.len()));
+    let queue = Mutex::new(items.into_iter().enumerate());
+    let complete = AtomicBool::new(true);
+    thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| loop {
+                    let Some((index, item)) = queue.lock().unwrap().next() else {
+                        return;
+                    };
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let (item, done) = if left.is_zero() {
+                        (item, false)
+                    } else {
+                        resolve(channel, item, left.min(RESOLVE_TIMEOUT))
+                    };
+                    if !done {
+                        complete.store(false, Ordering::Relaxed);
+                    }
+                    resolved.lock().unwrap().push((index, item));
+                })
+            })
+            .collect();
+        for handle in handles {
+            if handle.join().is_err() {
+                complete.store(false, Ordering::Relaxed);
+            }
+        }
+    });
+    let mut resolved = resolved.into_inner().unwrap_or_else(|e| e.into_inner());
+    resolved.sort_unstable_by_key(|(index, _)| *index);
+    let items = resolved.into_iter().map(|(_, item)| item).collect();
+    (items, complete.into_inner())
+}
+
+/// The item with what resolving it added, and whether the server answered.
+/// A resolved item that lacks a field of the listed one keeps that field; a
+/// failed resolve keeps the listed item.
+fn resolve<W: Write>(channel: &LspChannel<W>, item: Value, timeout: Duration) -> (Value, bool) {
+    let mut response = channel.send_request("completionItem/resolve".into(), item.clone(), timeout);
     let Value::Object(mut resolved) = response["result"].take() else {
-        return item;
+        return (item, response.get("error").is_none());
     };
     if let Value::Object(listed) = item {
         for (key, value) in listed {
             resolved.entry(key).or_insert(value);
         }
     }
-    Value::Object(resolved)
+    (Value::Object(resolved), true)
 }
 
 /// A method the server would write: its lines with their indentation inside

@@ -208,6 +208,7 @@ public List<Order> findByCustomer(String firstName, String lastName) {
 - The action is only offered on the error, like JDTLS's "Add unimplemented methods". There is no dialog to pick some of the methods: it always adds all of them.
 - How it works: IntelliJ IDEA's own fix opens a dialog, so the server leaves it out. Its completion in a class body offers every method the class may implement or override (`public void run() {...}`). The proxy asks for that completion at the end of the class, without changing the file, and keeps the items that implement a method: they have `@Override` and do not call `super`, which an overriding method does. Methods that only override one with a body (`toString()`, `equals()`) are not added.
 - Turning off "Insert @Override annotation" in IntelliJ's code style hides the action, since the methods can no longer be told apart.
+- The completion items are resolved 8 at a time, and for at most 6 seconds in all, so a class that extends a large class (hundreds of methods to override) does not flood the server. If some items could not be resolved in time, the action holds the methods found so far, and the next request asks the server again.
 
 ## Go to test
 
