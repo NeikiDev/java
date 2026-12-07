@@ -487,9 +487,10 @@ mod tests {
     use super::*;
     use crate::{documents, todo_comments};
     use serde_json::json;
+    use std::path::Path;
+    #[cfg(unix)]
     use std::{
         io::BufReader,
-        path::Path,
         process::{Command, Stdio},
     };
 
