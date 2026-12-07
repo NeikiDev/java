@@ -23,6 +23,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest request body accepted (the extension's requests are a few KB).
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Room reserved for a request body before it arrives.
+const BODY_CAPACITY: usize = 64 * 1024;
 
 #[derive(Serialize)]
 struct LspRequest {
@@ -83,8 +85,13 @@ pub fn handle_http(mut stream: TcpStream, answer: impl FnOnce(ProxyRequest) -> V
         return;
     }
 
-    let mut body = vec![0u8; head.content_length];
-    if reader.read_exact(&mut body).is_err() {
+    // Grows with what arrives, so a large Content-Length alone reserves no
+    // memory.
+    let mut body = Vec::with_capacity(head.content_length.min(BODY_CAPACITY));
+    let read = (&mut reader)
+        .take(head.content_length as u64)
+        .read_to_end(&mut body);
+    if read.is_err() || body.len() != head.content_length {
         return;
     }
 
@@ -366,5 +373,48 @@ mod tests {
                 "{response}"
             );
         }
+    }
+
+    #[test]
+    fn bodies_are_read_whole_or_not_at_all() {
+        // Larger than the room reserved up front: still read completely.
+        let large = json!({ "method": "m", "params": { "text": "x".repeat(3 * BODY_CAPACITY) } })
+            .to_string();
+        let (mut client, server) = connected_streams();
+        let handler = thread::spawn(move || {
+            handle_http(server, |request| {
+                assert_eq!(
+                    request.params["text"].as_str().unwrap().len(),
+                    3 * BODY_CAPACITY
+                );
+                json!({ "result": true })
+            });
+        });
+        write!(
+            client,
+            "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n{large}",
+            large.len()
+        )
+        .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        handler.join().unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+
+        // Shorter than announced: the client went away, nothing is answered.
+        let (mut client, server) = connected_streams();
+        let handler = thread::spawn(move || {
+            handle_http(server, |_| panic!("a cut-off request must not be answered"));
+        });
+        write!(
+            client,
+            "POST / HTTP/1.1\r\nContent-Length: 1000\r\n\r\n{{}}"
+        )
+        .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        handler.join().unwrap();
+        assert!(response.is_empty(), "{response}");
     }
 }

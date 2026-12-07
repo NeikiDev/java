@@ -5,11 +5,11 @@
 use std::{
     fs,
     io::{self, BufReader, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{self, Child, Command, ExitStatus, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -18,7 +18,7 @@ use std::{
 
 use serde_json::Value;
 
-use crate::{contract::sha1_hex, lsp_error, lsp_info, output::Output, LspReader};
+use crate::{contract::sha1_hex, lsp_error, lsp_info, lsp_warn, output::Output, LspReader};
 
 /// The server's stdin, shared by the editor's thread and the proxy's own
 /// requests.
@@ -149,23 +149,79 @@ impl PortFile {
     }
 }
 
+/// Connections the side channel answers at the same time. The extension
+/// sends a few requests at once at most; the limit keeps any other local
+/// program from tying up a thread (and its request buffer) per connection.
+pub const MAX_SIDE_CHANNEL_CONNECTIONS: usize = 32;
+
+/// How long the side channel waits after a failed `accept` (for example
+/// when the process is out of file descriptors), instead of retrying in a
+/// busy loop.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
 /// Answer the extension's requests on `listener` until the proxy ends, one
-/// thread per connection.
+/// thread per connection, at most [`MAX_SIDE_CHANNEL_CONNECTIONS`] at once.
 pub fn serve_side_channel(
     listener: TcpListener,
     alive: Arc<AtomicBool>,
-    answer: impl Fn(std::net::TcpStream) + Clone + Send + 'static,
+    answer: impl Fn(TcpStream) + Clone + Send + 'static,
 ) {
     thread::spawn(move || {
+        let open = Arc::new(AtomicUsize::new(0));
+        let mut accept_failed = false;
         for stream in listener.incoming() {
             if !alive.load(Ordering::Relaxed) {
                 break;
             }
-            let Ok(stream) = stream else { continue };
+            let mut stream = match stream {
+                Ok(stream) => stream,
+                Err(error) => {
+                    if !accept_failed {
+                        lsp_warn!("The side channel cannot accept a connection: {error}");
+                        accept_failed = true;
+                    }
+                    thread::sleep(ACCEPT_RETRY_DELAY);
+                    continue;
+                }
+            };
+            accept_failed = false;
+            let Some(slot) = ConnectionSlot::take(&open) else {
+                let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\n\r\n");
+                continue;
+            };
             let answer = answer.clone();
-            thread::spawn(move || answer(stream));
+            let spawned = thread::Builder::new()
+                .name("side-channel".into())
+                .spawn(move || {
+                    let _slot = slot;
+                    answer(stream);
+                });
+            if let Err(error) = spawned {
+                lsp_warn!("The side channel cannot start a thread: {error}");
+            }
         }
     });
+}
+
+/// One of the side channel's [`MAX_SIDE_CHANNEL_CONNECTIONS`], given back
+/// when the connection's thread ends (also by a panic, or when the thread
+/// cannot be started).
+struct ConnectionSlot(Arc<AtomicUsize>);
+
+impl ConnectionSlot {
+    fn take(open: &Arc<AtomicUsize>) -> Option<Self> {
+        open.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < MAX_SIDE_CHANNEL_CONNECTIONS).then_some(count + 1)
+        })
+        .ok()
+        .map(|_| Self(Arc::clone(open)))
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Where a server message goes after the proxy looked at it.
@@ -259,6 +315,55 @@ pub fn kill_server(child: &mut Child) {
 mod tests {
     use super::*;
     use crate::contract::ServerMode;
+
+    #[test]
+    fn side_channel_answers_a_limited_number_of_connections_at_once() {
+        use std::io::Read;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (started, started_rx) = mpsc::channel::<()>();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        serve_side_channel(listener, Arc::new(AtomicBool::new(true)), {
+            move |mut stream: TcpStream| {
+                started.send(()).unwrap();
+                release_rx.lock().unwrap().recv().unwrap();
+                let _ = stream.write_all(b"done");
+            }
+        });
+
+        let busy: Vec<TcpStream> = (0..MAX_SIDE_CHANNEL_CONNECTIONS)
+            .map(|_| TcpStream::connect(address).unwrap())
+            .collect();
+        for _ in 0..MAX_SIDE_CHANNEL_CONNECTIONS {
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+
+        let mut refused = TcpStream::connect(address).unwrap();
+        let mut answer = String::new();
+        refused.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+
+        // A finished connection frees its slot for the next one.
+        release.send(()).unwrap();
+        let mut admitted = None;
+        for _ in 0..50 {
+            let mut next = TcpStream::connect(address).unwrap();
+            if started_rx.recv_timeout(Duration::from_millis(100)).is_ok() {
+                admitted = Some(next);
+                break;
+            }
+            let mut refused = String::new();
+            let _ = next.read_to_string(&mut refused);
+        }
+        assert!(admitted.is_some(), "no slot was given back");
+        for _ in 0..=MAX_SIDE_CHANNEL_CONNECTIONS {
+            let _ = release.send(());
+        }
+        drop(busy);
+    }
 
     #[test]
     fn proxy_port_file_works_for_long_workdir() {
