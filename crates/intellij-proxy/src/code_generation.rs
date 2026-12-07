@@ -569,18 +569,24 @@ impl Layout {
         Self::before_brace(text, end.checked_sub(1)?, class_indent, unit)
     }
 
-    /// The layout of a class body that ends with the `}` at `brace` and is
-    /// indented like the line of its opening brace, `open_brace`. One level
-    /// of indentation is what the body's first indented line has more, or
-    /// `fallback_unit` in an empty body.
+    /// The layout of a class body from the `{` at `open_brace` to the `}` at
+    /// `brace`. The class is indented like its closing brace where that
+    /// stands alone on its line, since the opening one may be on a wrapped
+    /// line of the header, and else like the line of the opening brace. One
+    /// level of indentation is what the body's first indented line has more,
+    /// or `fallback_unit` in an empty body.
     pub fn of_body(
         text: &str,
         open_brace: usize,
         brace: usize,
         fallback_unit: Option<&str>,
     ) -> Option<Self> {
-        let class_indent = indent_at(text, open_brace);
         let body = text.get(open_brace + 1..brace)?;
+        let class_indent = if stands_alone(text, brace) {
+            indent_at(text, brace)
+        } else {
+            indent_at(text, open_brace)
+        };
         let shown = body.lines().skip(1).find_map(|line| {
             let code = line.trim_start_matches([' ', '\t']);
             let indent = &line[..line.len() - code.len()];
@@ -598,8 +604,7 @@ impl Layout {
             return None;
         }
         let brace_line = line_start(text, brace);
-        let stands_alone = text[brace_line..brace].trim().is_empty();
-        let (offset, before, after) = if stands_alone {
+        let (offset, before, after) = if stands_alone(text, brace) {
             let separator = if needs_blank_line(&text[..brace_line]) {
                 "\n"
             } else {
@@ -632,6 +637,11 @@ impl Layout {
             .collect();
         format!("{}{}{}", self.before, members.join("\n"), self.after)
     }
+}
+
+/// Whether only white space precedes `offset` on its line.
+fn stands_alone(text: &str, offset: usize) -> bool {
+    text[line_start(text, offset)..offset].trim().is_empty()
 }
 
 fn line_start(text: &str, offset: usize) -> usize {
