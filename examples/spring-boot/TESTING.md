@@ -39,7 +39,7 @@ Undo each "break it" edit after checking it. Items marked "known gap" are limits
 
 ## Add unimplemented methods
 - [ ] Create `customer/CustomerByName.java` with `public class CustomerByName implements Comparator<Customer>, Supplier<List<Customer>> {}` (let completion import `Comparator`, `Supplier` and `List`): the class name gets the error "must either be declared abstract or implement abstract method"
-- [ ] Code actions (cmd-.) on the class name offer "Add unimplemented methods". It adds `compare(Customer o1, Customer o2)` and `get()` with `@Override`, inside the class, indented like the file. The error is gone
+- [ ] Code actions (cmd-.) on the class name offer "Add unimplemented methods". It adds `compare(Customer o1, Customer o2)` and `get()` with `@Override`, inside the class, indented like the file. Each body is `// TODO Auto-generated method stub` and `throw new UnsupportedOperationException("Unimplemented method 'compare'");` (with the method's name). The error is gone
 - [ ] `toString()`, `equals()` and `hashCode()` are not added
 - [ ] Imports: write `public class CustomerSet implements java.util.function.Supplier<java.util.Set<Customer>> {}` without imports. "Add unimplemented methods" adds `get()`, and `Set` is either imported once or written as `java.util.Set`
 - [ ] Anonymous class: in a method write `Runnable r = new Runnable() {};`. On the error, "Add unimplemented methods" adds `run()` inside the braces

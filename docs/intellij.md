@@ -199,11 +199,13 @@ A class that implements an interface (or extends an abstract class) but lacks so
 ```java
 @Override
 public List<Order> findByCustomer(String firstName, String lastName) {
-    return null;
+    // TODO Auto-generated method stub
+    throw new UnsupportedOperationException("Unimplemented method 'findByCustomer'");
 }
 ```
 
-- The methods are written by the server, as IntelliJ IDEA writes them: `@Override`, the parameter names of the interface, generic types filled in (`implements Comparator<Order>` gives `compare(Order o1, Order o2)`), the body from IntelliJ's "Implemented Method Body" template, and the imports they need.
+- The signatures are written by the server, as IntelliJ IDEA writes them: `@Override`, the parameter names of the interface, generic types filled in (`implements Comparator<Order>` gives `compare(Order o1, Order o2)`), and the imports they need.
+- The body is the one JDTLS writes: a `TODO` (shown as a diagnostic, see [TODO comments](#todo-comments)) and an exception that names the method. A method you forget fails when it is called, instead of quietly returning `0`, `""` or `null` as the server's own body (`return 0;`) would.
 - Also for anonymous classes (`new Runnable() { }`) and enum constants with a body.
 - The action is only offered on the error, as in JDTLS. There is no dialog to pick some of the methods: it always adds all of them.
 - How it works: IntelliJ IDEA's own fix opens a dialog, so the server leaves it out. Its completion in a class body offers every method the class may implement or override (`public void run() {...}`). The proxy asks for that completion at the end of the class, without changing the file, and keeps the items that implement a method: they have `@Override` and do not call `super`, which an overriding method does. Methods that only override one with a body (`toString()`, `equals()`) are not added.

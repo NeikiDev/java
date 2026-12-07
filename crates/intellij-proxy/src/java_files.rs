@@ -902,7 +902,7 @@ mod tests {
         assert_eq!(edits[0]["range"]["start"], position(0, 0));
         assert_eq!(
             edits[1]["newText"],
-            json!("    @Override\n    public List<String> call() throws Exception {\n        return List.of();\n    }\n")
+            json!("    @Override\n    public List<String> call() throws Exception {\n        // TODO Auto-generated method stub\n        throw new UnsupportedOperationException(\"Unimplemented method 'call'\");\n    }\n")
         );
         assert_eq!(edits[1]["range"]["start"], position(3, 0));
 

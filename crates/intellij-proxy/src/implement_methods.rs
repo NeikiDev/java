@@ -38,7 +38,7 @@ use crate::{
     completions::completion_items,
     documents::{offset_at, position_at},
     java_source::{code_only, hidden_regions, imports_edit},
-    method_items::{SNIPPET, TEXT_FIELDS},
+    method_items::{is_identifier_char, SNIPPET, TEXT_FIELDS},
 };
 use proxy_common::side_channel::LspChannel;
 
@@ -62,6 +62,8 @@ const PARALLEL_RESOLVES: usize = 8;
 /// How long all resolves together may take, so the code actions menu does
 /// not wait for hundreds of slow answers one after the other.
 const RESOLVE_BUDGET: Duration = Duration::from_secs(6);
+/// The first line of the body JDTLS writes (its `METHODBODY` template).
+const STUB_COMMENT: &str = "// TODO Auto-generated method stub";
 
 /// Whether a `textDocument/codeAction` request is about a class that lacks
 /// methods, and quick fixes are wanted.
@@ -154,22 +156,7 @@ impl<'a> ClassBody<'a> {
     /// an enum constant's name, so the body follows in each case.
     fn at(text: &'a str, start: usize) -> Option<Self> {
         let code = code_only(text, &hidden_regions(text));
-        let mut parentheses = 0usize;
-        let mut open_brace = None;
-        for (offset, character) in code.get(start..)?.char_indices() {
-            match character {
-                '(' => parentheses += 1,
-                ')' => parentheses = parentheses.saturating_sub(1),
-                // The declaration ended before a body started.
-                ';' if parentheses == 0 => return None,
-                '{' if parentheses == 0 => {
-                    open_brace = Some(start + offset);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        let open_brace = open_brace?;
+        let open_brace = start + body_brace(code.get(start..)?)?;
         let mut depth = 0usize;
         for (offset, character) in code[open_brace..].char_indices() {
             match character {
@@ -224,6 +211,7 @@ impl<'a> ClassBody<'a> {
             .iter()
             .filter_map(|item| Method::from_item(item, self.text))
             .filter(Method::implements)
+            .map(Method::with_stub_body)
         {
             // Two interfaces may declare the same method: it is added once.
             if !methods.iter().any(|known| known.lines == method.lines) {
@@ -379,11 +367,16 @@ impl Method {
         })
     }
 
+    /// The lines without their indentation, joined.
+    fn source(&self) -> String {
+        let lines: Vec<&str> = self.lines.iter().map(|(_, line)| line.as_str()).collect();
+        lines.join("\n")
+    }
+
     /// Whether the method implements an abstract one rather than override
     /// one with a body: it has `@Override` and does not call `super`.
     fn implements(&self) -> bool {
-        let source: Vec<&str> = self.lines.iter().map(|(_, line)| line.as_str()).collect();
-        let source = source.join("\n");
+        let source = self.source();
         let code = code_only(&source, &hidden_regions(&source));
         let annotated = code
             .split_whitespace()
@@ -391,9 +384,88 @@ impl Method {
         annotated && !code.contains("super.")
     }
 
+    /// The method with the body JDTLS writes instead of the server's
+    /// `return 0;`: a `TODO` and an exception that names the method, so a
+    /// method left as it is fails when called instead of returning a
+    /// default value. Unchanged when its name or body is not found.
+    fn with_stub_body(self) -> Self {
+        match self.stub_lines() {
+            Some(lines) => Self { lines, ..self },
+            None => self,
+        }
+    }
+
+    fn stub_lines(&self) -> Option<Vec<(usize, String)>> {
+        let source = self.source();
+        let code = code_only(&source, &hidden_regions(&source));
+        let open = body_brace(&code)?;
+        let name = method_name(&code[..open])?;
+        let open_line = source[..open].matches('\n').count();
+        let line_start = source[..open].rfind('\n').map_or(0, |index| index + 1);
+        let mut lines = self.lines[..open_line].to_vec();
+        lines.push((
+            self.lines[open_line].0,
+            source[line_start..=open].to_string(),
+        ));
+        lines.push((1, STUB_COMMENT.to_string()));
+        lines.push((
+            1,
+            format!("throw new UnsupportedOperationException(\"Unimplemented method '{name}'\");"),
+        ));
+        lines.push((0, "}".to_string()));
+        Some(lines)
+    }
+
     fn member(&self) -> Member {
         self.lines.clone()
     }
+}
+
+/// The first `{` in `code` outside parentheses (which skips `@A({1, 2})`),
+/// where a class or method body starts. `None` when a `;` ends the
+/// declaration first.
+fn body_brace(code: &str) -> Option<usize> {
+    let mut parentheses = 0usize;
+    for (offset, character) in code.char_indices() {
+        match character {
+            '(' => parentheses += 1,
+            ')' => parentheses = parentheses.saturating_sub(1),
+            ';' if parentheses == 0 => return None,
+            '{' if parentheses == 0 => return Some(offset),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The name of the method a `signature` declares: the word before its
+/// parameter list, the last parenthesized group (a `throws` clause has
+/// none).
+fn method_name(signature: &str) -> Option<&str> {
+    let close = signature.rfind(')')?;
+    let mut depth = 0usize;
+    let mut open = None;
+    for (offset, character) in signature[..=close].char_indices().rev() {
+        match character {
+            ')' => depth += 1,
+            '(' => {
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(offset);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let before = signature[..open?].trim_end();
+    let start = before
+        .char_indices()
+        .rev()
+        .find(|&(_, character)| !is_identifier_char(character))
+        .map_or(0, |(offset, character)| offset + character.len_utf8());
+    let name = &before[start..];
+    (!name.is_empty()).then_some(name)
 }
 
 /// Whether `source` is a method with its body: it ends with the `}` that
@@ -708,6 +780,72 @@ mod tests {
         assert!(!is_whole_method("void run() {"));
         assert!(!is_whole_method("void run() {} }"));
         assert!(!is_whole_method("}"));
+    }
+
+    fn stub(source: &str) -> Vec<(usize, String)> {
+        let (lines, indent_unit) = relative_lines(source);
+        let method = Method {
+            lines,
+            indent_unit,
+            imports: Vec::new(),
+        };
+        method.with_stub_body().lines
+    }
+
+    fn stub_body(name: &str) -> [(usize, String); 3] {
+        [
+            (1, STUB_COMMENT.to_string()),
+            (
+                1,
+                format!(
+                    "throw new UnsupportedOperationException(\"Unimplemented method '{name}'\");"
+                ),
+            ),
+            (0, "}".to_string()),
+        ]
+    }
+
+    #[test]
+    fn the_body_is_the_one_jdtls_writes() {
+        let lines = stub("@Override\npublic int compare(Order o1, Order o2) {\n    return 0;\n}");
+        assert_eq!(
+            lines[..2],
+            [
+                (0, "@Override".to_string()),
+                (0, "public int compare(Order o1, Order o2) {".to_string()),
+            ]
+        );
+        assert_eq!(lines[2..], stub_body("compare"));
+
+        // An empty `void` body, and a `throws` clause after the parameters.
+        let lines = stub("@Override\npublic void run() throws Exception {\n\n}");
+        assert_eq!(
+            lines[1],
+            (0, "public void run() throws Exception {".to_string())
+        );
+        assert_eq!(lines[2..], stub_body("run"));
+
+        // The signature over several lines, annotated parameters, and the
+        // body on the line of the brace.
+        let lines = stub(
+            "@Override\n@SuppressWarnings(\"unchecked\")\npublic <T> List<T> find(@Nullable String name,\n        int limit) { return List.of();\n}",
+        );
+        assert_eq!(lines[3].1, "int limit) {");
+        assert_eq!(lines[4..], stub_body("find"));
+    }
+
+    #[test]
+    fn a_method_without_a_name_keeps_its_body() {
+        let source = "@Override\n{\n    return 0;\n}";
+        let (lines, _) = relative_lines(source);
+        assert_eq!(stub(source), lines);
+        assert_eq!(
+            method_name("public int compare(Order o1, Order o2)"),
+            Some("compare")
+        );
+        assert_eq!(method_name("void run() throws IOException"), Some("run"));
+        assert_eq!(body_brace("@A({1}) void run() {"), Some(19));
+        assert_eq!(body_brace("void run();"), None);
     }
 
     #[test]
