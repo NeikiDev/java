@@ -37,12 +37,12 @@ Undo each "break it" edit after checking it. Items marked "known gap" are limits
 - [ ] In `CustomerService.java` it is offered: it adds both methods at the end of the class and imports `java.util.Objects`
 - [ ] Undo, run "Generate setters" in `Customer.java`, open the menu again: "Generate setters" is no longer offered
 
-## Implement methods
+## Add unimplemented methods
 - [ ] Create `customer/CustomerByName.java` with `public class CustomerByName implements Comparator<Customer>, Supplier<List<Customer>> {}` (let completion import `Comparator`, `Supplier` and `List`): the class name gets the error "must either be declared abstract or implement abstract method"
-- [ ] Code actions (cmd-.) on the class name offer "Implement methods". It adds `compare(Customer o1, Customer o2)` and `get()` with `@Override`, inside the class, indented like the file. The error is gone
+- [ ] Code actions (cmd-.) on the class name offer "Add unimplemented methods". It adds `compare(Customer o1, Customer o2)` and `get()` with `@Override`, inside the class, indented like the file. The error is gone
 - [ ] `toString()`, `equals()` and `hashCode()` are not added
-- [ ] Imports: write `public class CustomerSet implements java.util.function.Supplier<java.util.Set<Customer>> {}` without imports. "Implement methods" adds `get()`, and `Set` is either imported once or written as `java.util.Set`
-- [ ] Anonymous class: in a method write `Runnable r = new Runnable() {};`. On the error, "Implement methods" adds `run()` inside the braces
+- [ ] Imports: write `public class CustomerSet implements java.util.function.Supplier<java.util.Set<Customer>> {}` without imports. "Add unimplemented methods" adds `get()`, and `Set` is either imported once or written as `java.util.Set`
+- [ ] Anonymous class: in a method write `Runnable r = new Runnable() {};`. On the error, "Add unimplemented methods" adds `run()` inside the braces
 - [ ] Delete the files again
 
 ## Spring beans

@@ -895,7 +895,7 @@ mod tests {
         let actions = response["result"].as_array().unwrap();
         assert_eq!(actions.len(), 2);
         assert_eq!(actions[0]["title"], json!("Make 'Task' abstract"));
-        assert_eq!(actions[1]["title"], json!("Implement methods"));
+        assert_eq!(actions[1]["title"], json!("Add unimplemented methods"));
         assert_eq!(actions[1]["kind"], json!("quickfix"));
         let edits = actions[1]["edit"]["changes"][TASK_URI].as_array().unwrap();
         assert_eq!(edits[0]["newText"], json!("import java.util.List;\n"));
@@ -913,7 +913,10 @@ mod tests {
             "textDocument/codeAction"
         );
         let again = session.editor_receives();
-        assert_eq!(again["result"][1]["title"], json!("Implement methods"));
+        assert_eq!(
+            again["result"][1]["title"],
+            json!("Add unimplemented methods")
+        );
     }
 
     #[test]
@@ -982,7 +985,7 @@ mod tests {
         }
         let response = session.editor_receives();
         let action = &response["result"][0];
-        assert_eq!(action["title"], json!("Implement methods"));
+        assert_eq!(action["title"], json!("Add unimplemented methods"));
         let edits = action["edit"]["changes"][TASK_URI].as_array().unwrap();
         let text = edits[0]["newText"].as_str().unwrap();
         let names: Vec<&str> = text
@@ -1017,7 +1020,10 @@ mod tests {
                 ]
             );
             let response = session.editor_receives();
-            assert_eq!(response["result"][0]["title"], json!("Implement methods"));
+            assert_eq!(
+                response["result"][0]["title"],
+                json!("Add unimplemented methods")
+            );
         }
     }
 

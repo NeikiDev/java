@@ -177,7 +177,7 @@ Open the code actions menu (`cmd-.` on macOS, `ctrl-.` on Linux and Windows) any
 | Generate equals() and hashCode() | Both methods over the fields, with `java.util.Objects` |
 | Generate builder | `builder()`, a static nested `Builder` with one method per field and `build()`, and a private constructor that takes the builder: `Customer.builder().name("Ada").build()` |
 | Generate toString() | From the server itself |
-| Implement methods | The methods an interface or abstract class still needs, see [Implement methods](#implement-methods) |
+| Add unimplemented methods | The methods an interface or abstract class still needs, see [Add unimplemented methods](#add-unimplemented-methods) |
 
 The new members are added at the end of the class the cursor is in, indented like the rest of the file. An action is only offered when it has something to add:
 
@@ -192,9 +192,9 @@ The new members are added at the end of the class the cursor is in, indented lik
 
 The server offers only "Generate toString()". For the rest the proxy asks the server for the class's fields, methods and constructors and writes the members itself. They always cover all fields; there is no dialog to pick some of them. When the editor asks for one kind of action only (for example `source.organizeImports` on save), the generated ones are not added.
 
-### Implement methods
+### Add unimplemented methods
 
-A class that implements an interface (or extends an abstract class) but lacks some of its methods gets an error: "Class 'OrderServiceImpl' must either be declared abstract or implement abstract method ...". Open the code actions menu on that error and pick **Implement methods**. It adds all missing methods at once at the end of the class:
+A class that implements an interface (or extends an abstract class) but lacks some of its methods gets an error: "Class 'OrderServiceImpl' must either be declared abstract or implement abstract method ...". Open the code actions menu on that error and pick **Add unimplemented methods**. It adds all missing methods at once at the end of the class:
 
 ```java
 @Override
@@ -205,7 +205,7 @@ public List<Order> findByCustomer(String firstName, String lastName) {
 
 - The methods are written by the server, as IntelliJ IDEA writes them: `@Override`, the parameter names of the interface, generic types filled in (`implements Comparator<Order>` gives `compare(Order o1, Order o2)`), the body from IntelliJ's "Implemented Method Body" template, and the imports they need.
 - Also for anonymous classes (`new Runnable() { }`) and enum constants with a body.
-- The action is only offered on the error, like JDTLS's "Add unimplemented methods". There is no dialog to pick some of the methods: it always adds all of them.
+- The action is only offered on the error, as in JDTLS. There is no dialog to pick some of the methods: it always adds all of them.
 - How it works: IntelliJ IDEA's own fix opens a dialog, so the server leaves it out. Its completion in a class body offers every method the class may implement or override (`public void run() {...}`). The proxy asks for that completion at the end of the class, without changing the file, and keeps the items that implement a method: they have `@Override` and do not call `super`, which an overriding method does. Methods that only override one with a body (`toString()`, `equals()`) are not added.
 - Turning off "Insert @Override annotation" in IntelliJ's code style hides the action, since the methods can no longer be told apart.
 - The completion items are resolved 8 at a time, and for at most 6 seconds in all, so a class that extends a large class (hundreds of methods to override) does not flood the server. If some items could not be resolved in time, the action holds the methods found so far, and the next request asks the server again.
@@ -457,7 +457,7 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 - `TODO`, `FIXME` and `XXX` comments as diagnostics, like with JDTLS (see [TODO comments](#todo-comments))
 - Quick fixes and code actions
 - Snippets in code (`sout`, `fori`, `psvm`, ...) and templates for a new file (`class`, `record`, ...), see [Snippets and new files](#snippets-and-new-files)
-- Code actions that generate getters, setters, constructors, `equals()` and `hashCode()` and a builder, and "Implement methods", see [Generating code](#generating-code)
+- Code actions that generate getters, setters, constructors, `equals()` and `hashCode()` and a builder, and "Add unimplemented methods", see [Generating code](#generating-code)
 - Go to test and back to the tested class from the code actions menu, see [Go to test](#go-to-test)
 - Javadoc after `/**`, with `@param`, `@return` and `@throws`, see [Javadoc](#javadoc)
 - Hover documentation, go to definition, find references, rename, formatting, inlay hints

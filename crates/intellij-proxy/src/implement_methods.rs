@@ -1,5 +1,5 @@
-//! "Implement methods": a quick fix that adds the methods a class still has
-//! to implement, like JDTLS's "Add unimplemented methods".
+//! "Add unimplemented methods": a quick fix that adds the methods a class
+//! still has to implement, named as in JDTLS.
 //!
 //! The IntelliJ server reports such a class (`class.must.implement.method`)
 //! but leaves out IntelliJ IDEA's fix, which opens a dialog to pick the
@@ -47,7 +47,7 @@ use proxy_common::side_channel::LspChannel;
 /// IntelliJ's `JavaErrorKinds`).
 pub const MISSING_METHOD: &str = "class.must.implement.method";
 const QUICKFIX: &str = "quickfix";
-const TITLE: &str = "Implement methods";
+const TITLE: &str = "Add unimplemented methods";
 /// What the server shows after a method that completion would write out.
 const GENERATED_MEMBER: &str = "{...}";
 /// Completion in a class body lists every type too, so it may take longer
@@ -91,9 +91,9 @@ struct Cached {
 }
 
 impl ImplementMethods {
-    /// The "Implement methods" action for a `textDocument/codeAction`
-    /// request with `params` in the file `uri`, whose text is `text` at
-    /// `revision`.
+    /// The "Add unimplemented methods" action for a
+    /// `textDocument/codeAction` request with `params` in the file `uri`,
+    /// whose text is `text` at `revision`.
     pub fn action<W: Write + Send>(
         &self,
         channel: &LspChannel<W>,
@@ -809,7 +809,7 @@ mod tests {
         let action = body
             .action("file:///a/ByName.java", &diagnostic, &methods)
             .unwrap();
-        assert_eq!(action["title"], json!("Implement methods"));
+        assert_eq!(action["title"], json!("Add unimplemented methods"));
         assert_eq!(action["kind"], json!("quickfix"));
         assert_eq!(action["isPreferred"], json!(true));
         assert_eq!(action["diagnostics"], json!([diagnostic]));

@@ -23,7 +23,7 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | ✅ | Parameter names when a method is completed: `findByName(firstName, lastName)`, `tab` jumps to the next one, like JDTLS |
 | ✅ | Snippets: `sout`, `fori`, `iter`, `psvm` and more, and `class`, `interface`, `record`, `enum` in a new file |
 | ✅ | Generate getters and setters, constructors (all fields, final fields, none), `equals()` and `hashCode()`, a builder, `toString()` from the code actions menu |
-| ✅ | "Implement methods": add the missing methods of an interface or abstract class from the code actions menu, like JDTLS's "Add unimplemented methods" |
+| ✅ | "Add unimplemented methods": add the missing methods of an interface or abstract class from the code actions menu, as in JDTLS |
 | ✅ | Javadoc: type `/**` above a method and get `@param`, `@return` and `@throws` |
 | ✅ | IntelliJ inspections, quick fixes, rename, find references, formatting |
 | ✅ | `TODO`, `FIXME` and `XXX` comments in the diagnostics panel, like with JDTLS |
