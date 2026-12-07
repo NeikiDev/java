@@ -8,6 +8,8 @@ use std::ops::Range;
 
 use serde_json::{json, Value};
 
+const TEXT_BLOCK: &str = "\"\"\"";
+
 /// The comments and the string and character literals of `text`.
 pub fn hidden_regions(text: &str) -> Vec<Range<usize>> {
     let mut regions = Vec::new();
@@ -73,10 +75,31 @@ fn hidden_length(rest: &str) -> usize {
     if let Some(comment) = rest.strip_prefix("/*") {
         return comment.find("*/").map_or(rest.len(), |end| end + 4);
     }
+    if let Some(block) = text_block_length(rest) {
+        return block;
+    }
     match rest.chars().next() {
         Some(quote @ ('"' | '\'')) => literal_length(rest, quote),
         _ => 0,
     }
+}
+
+/// The length of the text block (`"""` to `"""`, over several lines) `rest`
+/// starts with. `None` for one that is not closed: it is read like a string,
+/// so the rest of the file stays code while the block is being typed.
+fn text_block_length(rest: &str) -> Option<usize> {
+    let content = rest.strip_prefix(TEXT_BLOCK)?;
+    let mut escaped = false;
+    for (index, character) in content.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if content[index..].starts_with(TEXT_BLOCK) {
+            return Some(index + 2 * TEXT_BLOCK.len());
+        }
+    }
+    None
 }
 
 /// The length of the literal `rest` starts with. A literal that is still
@@ -170,6 +193,17 @@ mod tests {
     }
 
     #[test]
+    fn text_blocks_are_blanked_over_their_lines() {
+        let text = "a \"\"\"\n  { \\\"\"\" \"x\" }\n  \"\"\" b \"\"\"\n{ c";
+        let code = code_only(text, &hidden_regions(text));
+        assert_eq!(code.len(), text.len());
+        assert_eq!(code.matches('\n').count(), 3);
+        // The second block is not closed: it ends with its line.
+        let words: Vec<&str> = code.split_whitespace().collect();
+        assert_eq!(words, ["a", "b", "{", "c"]);
+    }
+
+    #[test]
     fn has_code_agrees_with_the_whole_file_view() {
         let texts = [
             "package a;\n\nclass A {}\n",
@@ -178,6 +212,7 @@ mod tests {
             "x \"a}\" 'b' /* c */ // d\n  \t",
             "/* open comment",
             "a \"open literal\nb",
+            "a \"\"\"\n }\n\"\"\" b \"\"\"\nc",
             "\u{1F600} y /* \u{1F600} */",
             "",
         ];
