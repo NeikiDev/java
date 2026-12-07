@@ -15,7 +15,7 @@ use crate::pending::PendingResponses;
 use crate::spring_properties::SpringProperties;
 use crate::todo_comments::TodoDiagnostics;
 use crate::{
-    completions, dap_relay, http, incoming, library_sources, lsp_info, lsp_warn, navigation_links,
+    completions, dap_relay, http, incoming, library_sources, lsp_info, navigation_links,
     related_tests,
 };
 use proxy_common::contract::{
@@ -252,7 +252,7 @@ fn stop_process_group(group: u32) {
             return;
         }
     }
-    lsp_warn!("Processes the server left behind ignored SIGTERM; killing them");
+    crate::lsp_warn!("Processes the server left behind ignored SIGTERM; killing them");
     signal(libc::SIGKILL);
 }
 
