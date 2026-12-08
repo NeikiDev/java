@@ -26,7 +26,10 @@ use zed_extension_api::{
 use crate::{
     config::get_intellij_server_path,
     downloadable::Downloadable,
-    util::{create_path_if_not_exists, promote_staged, staging_path, with_download_status},
+    util::{
+        create_path_if_not_exists, is_valid_version, promote_staged, staging_path,
+        with_download_status,
+    },
 };
 
 const INSTALL_PATH: &str = "intellij";
@@ -242,15 +245,6 @@ fn prune_old_versions(install_path: &Path, current: &str, os: Os) {
             println!("Failed to remove old IntelliJ server {name}: {err}");
         }
     }
-}
-
-/// The version comes from Open VSX and becomes a directory name and part of
-/// the download URL, so it must be plain dotted segments (`271.3588.0`).
-fn is_valid_version(version: &str) -> bool {
-    let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_';
-    version
-        .split('.')
-        .all(|segment| !segment.is_empty() && segment.bytes().all(is_plain))
 }
 
 fn version_key(version: &str) -> Vec<u64> {

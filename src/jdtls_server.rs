@@ -278,12 +278,8 @@ impl LanguageServer for JdtlsServer {
                 let braces = " {}";
                 let code = format!("{keyword}{}{braces}", completion.label);
                 let namespace = completion.detail.and_then(|detail| {
-                    if detail.len() > completion.label.len() {
-                        let prefix_len = detail.len() - completion.label.len() - 1;
-                        Some(detail[..prefix_len].to_string())
-                    } else {
-                        None
-                    }
+                    let prefix_len = detail.len().checked_sub(completion.label.len() + 1)?;
+                    detail.get(..prefix_len).map(str::to_string)
                 });
                 let mut spans = vec![CodeLabelSpan::code_range(
                     keyword.len()..code.len() - braces.len(),

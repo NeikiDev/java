@@ -1,6 +1,6 @@
 //! What the Zed extension (WASM) and `java-lsp-proxy` must agree on: how the
-//! proxy is told which server it fronts, where its HTTP port is published,
-//! and the navigation-cache folders. Both sides use these definitions, so a
+//! proxy is told which server it fronts, where its HTTP port is published
+//! and how both sides prove who they are, and the navigation-cache folders. Both sides use these definitions, so a
 //! change cannot leave one side behind.
 
 use serde::{Deserialize, Serialize};
@@ -142,6 +142,41 @@ impl MethodArguments {
 pub struct ProxyRequest {
     pub method: String,
     pub params: Value,
+}
+
+/// Request header in which the extension repeats
+/// [`SideChannelEndpoint::request_token`].
+pub const REQUEST_TOKEN_HEADER: &str = "X-Java-Proxy-Token";
+/// Response header in which the proxy repeats
+/// [`SideChannelEndpoint::reply_token`].
+pub const REPLY_TOKEN_HEADER: &str = "X-Java-Proxy-Reply";
+
+/// Content of the port file (JSON): where the proxy's side channel listens,
+/// and the two secrets that tie the extension and the proxy to each other.
+/// Only who can read the file (the user running the editor) can use the
+/// side channel or answer in the proxy's place.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideChannelEndpoint {
+    pub port: u16,
+    /// Proves a request comes from the extension. Any other local program
+    /// could otherwise make the server run commands.
+    pub request_token: String,
+    /// Proves a response comes from the proxy that wrote the file, not from
+    /// a program that took the port over after the proxy was killed.
+    pub reply_token: String,
+}
+
+impl SideChannelEndpoint {
+    /// Whether `presented` is `expected`, compared without stopping at the
+    /// first difference.
+    pub fn same_token(expected: &str, presented: &str) -> bool {
+        expected.len() == presented.len()
+            && expected
+                .bytes()
+                .zip(presented.bytes())
+                .fold(0, |difference, (a, b)| difference | (a ^ b))
+                == 0
+    }
 }
 
 /// Folder the IntelliJ proxy extracts library sources into.

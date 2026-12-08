@@ -6,21 +6,27 @@
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::TcpStream,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use crate::{contract::ProxyRequest, pending::PendingResponses, send_cancel, send_lsp};
+use crate::{
+    contract::{ProxyRequest, SideChannelEndpoint, REPLY_TOKEN_HEADER, REQUEST_TOKEN_HEADER},
+    pending::PendingResponses,
+    send_cancel, send_lsp,
+};
 
 /// How long an ordinary request waits for the server.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a client may take to send its request.
-const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a client may take to send its whole request.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// Longest request line and headers together.
+const MAX_HEAD_BYTES: u64 = 16 * 1024;
 /// Largest request body accepted (the extension's requests are a few KB).
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Room reserved for a request body before it arrives.
@@ -54,14 +60,49 @@ impl<W> Clone for LspChannel<W> {
     }
 }
 
-/// Read one request from the extension, have `answer` produce the response,
-/// and send it back. Requests from anywhere but the extension, and oversized
-/// ones, never reach `answer`.
-pub fn handle_http(mut stream: TcpStream, answer: impl FnOnce(ProxyRequest) -> Value) {
-    if stream.set_read_timeout(Some(READ_TIMEOUT)).is_err() {
-        return;
+/// A stream that must deliver everything before `deadline`, however slowly
+/// the peer sends.
+struct DeadlineReader<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(remaining))?;
+        let mut stream = self.stream;
+        stream.read(buffer)
     }
-    let mut reader = BufReader::new(&stream);
+}
+
+/// Read one request from the extension, have `answer` produce the response,
+/// and send it back. Requests from anywhere but the extension (which knows
+/// `endpoint`'s request token), and oversized or slow ones, never reach
+/// `answer`.
+pub fn handle_http(
+    stream: TcpStream,
+    endpoint: &SideChannelEndpoint,
+    answer: impl FnOnce(ProxyRequest) -> Value,
+) {
+    let deadline = Instant::now() + REQUEST_DEADLINE;
+    handle_http_until(stream, endpoint, deadline, answer);
+}
+
+fn handle_http_until(
+    mut stream: TcpStream,
+    endpoint: &SideChannelEndpoint,
+    deadline: Instant,
+    answer: impl FnOnce(ProxyRequest) -> Value,
+) {
+    let source = DeadlineReader {
+        stream: &stream,
+        deadline,
+    };
+    let mut reader = BufReader::new(source).take(MAX_HEAD_BYTES);
 
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).is_err() {
@@ -73,10 +114,10 @@ pub fn handle_http(mut stream: TcpStream, answer: impl FnOnce(ProxyRequest) -> V
         return;
     }
 
-    let Some(head) = read_head(&mut reader) else {
+    let Some(head) = read_head(&mut reader, &endpoint.request_token) else {
         return;
     };
-    if head.untrusted {
+    if head.untrusted || !head.authorized {
         let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
         return;
     }
@@ -88,7 +129,8 @@ pub fn handle_http(mut stream: TcpStream, answer: impl FnOnce(ProxyRequest) -> V
     // Grows with what arrives, so a large Content-Length alone reserves no
     // memory.
     let mut body = Vec::with_capacity(head.content_length.min(BODY_CAPACITY));
-    let read = (&mut reader)
+    let read = reader
+        .into_inner()
         .take(head.content_length as u64)
         .read_to_end(&mut body);
     if read.is_err() || body.len() != head.content_length {
@@ -104,7 +146,7 @@ pub fn handle_http(mut stream: TcpStream, answer: impl FnOnce(ProxyRequest) -> V
     };
 
     let response = answer(req);
-    write_response(&mut stream, &response);
+    write_response(&mut stream, &endpoint.reply_token, &response);
 }
 
 /// What the side channel needs from a request's headers.
@@ -115,10 +157,13 @@ struct RequestHead {
     /// send `Origin` with every cross-site POST) or a DNS-rebound host name.
     /// Either could otherwise make the server run commands.
     untrusted: bool,
+    /// The request carries the token from the port file.
+    authorized: bool,
 }
 
-/// Read the header lines up to the blank line; `None` if the peer went away.
-fn read_head(reader: &mut impl BufRead) -> Option<RequestHead> {
+/// Read the header lines up to the blank line; `None` if the peer went away
+/// or sent more than a request head may hold.
+fn read_head(reader: &mut impl BufRead, request_token: &str) -> Option<RequestHead> {
     let mut head = RequestHead::default();
     loop {
         let mut line = String::new();
@@ -133,7 +178,12 @@ fn read_head(reader: &mut impl BufRead) -> Option<RequestHead> {
             continue;
         };
         let value = value.trim();
-        match name.trim().to_ascii_lowercase().as_str() {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case(REQUEST_TOKEN_HEADER) {
+            head.authorized = SideChannelEndpoint::same_token(request_token, value);
+            continue;
+        }
+        match name.to_ascii_lowercase().as_str() {
             "content-length" => head.content_length = value.parse().unwrap_or(0),
             "origin" => head.untrusted = true,
             "host" => head.untrusted |= !is_loopback_host(value),
@@ -204,10 +254,10 @@ impl<W: Write> LspChannel<W> {
     }
 }
 
-fn write_response(stream: &mut TcpStream, response: &Value) {
+fn write_response(stream: &mut TcpStream, reply_token: &str, response: &Value) {
     let resp_body = serde_json::to_vec(response).unwrap();
     let http_resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{REPLY_TOKEN_HEADER}: {reply_token}\r\nContent-Length: {}\r\n\r\n",
         resp_body.len()
     );
     let _ = stream.write_all(http_resp.as_bytes());
@@ -221,6 +271,23 @@ pub mod exchange {
     use super::*;
     use crate::{parse_lsp_content, tcp::connected_streams, LspReader};
     use std::thread::{self, JoinHandle};
+
+    /// The endpoint the stand-in extension and proxy share.
+    pub fn test_endpoint() -> SideChannelEndpoint {
+        SideChannelEndpoint {
+            port: 0,
+            request_token: "request-secret".into(),
+            reply_token: "reply-secret".into(),
+        }
+    }
+
+    /// The head of a request the extension would send, up to the body.
+    pub fn request_head(content_length: usize) -> String {
+        format!(
+            "POST / HTTP/1.1\r\n{REQUEST_TOKEN_HEADER}: {}\r\nContent-Length: {content_length}\r\n\r\n",
+            test_endpoint().request_token
+        )
+    }
 
     pub struct HttpExchange {
         client: TcpStream,
@@ -249,15 +316,10 @@ pub mod exchange {
                     counter: Arc::new(AtomicU64::new(1)),
                     owned_id_prefix: "test-".into(),
                 };
-                handle_http(server, |request| answer(request, channel));
+                handle_http(server, &test_endpoint(), |request| answer(request, channel));
             });
             let body = serde_json::json!({ "method": method, "params": params }).to_string();
-            write!(
-                client,
-                "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
+            write!(client, "{}{body}", request_head(body.len())).unwrap();
 
             Self {
                 client,
@@ -280,6 +342,10 @@ pub mod exchange {
             self.handler.join().unwrap();
             let (headers, body) = response.split_once("\r\n\r\n").unwrap();
             assert!(headers.starts_with("HTTP/1.1 200 OK"));
+            assert!(headers.contains(&format!(
+                "{REPLY_TOKEN_HEADER}: {}",
+                test_endpoint().reply_token
+            )));
             serde_json::from_str(body).unwrap()
         }
     }
@@ -287,7 +353,7 @@ pub mod exchange {
 
 #[cfg(test)]
 mod tests {
-    use super::exchange::HttpExchange;
+    use super::exchange::{request_head, test_endpoint, HttpExchange};
     use super::*;
     use crate::tcp::connected_streams;
     use serde_json::json;
@@ -317,8 +383,11 @@ mod tests {
         );
     }
 
+    const TOKEN: &str = "X-Java-Proxy-Token: request-secret\r\n";
+
     fn head_of(headers: &str) -> RequestHead {
-        read_head(&mut format!("{headers}\r\n").as_bytes()).unwrap()
+        let token = test_endpoint().request_token;
+        read_head(&mut format!("{headers}\r\n").as_bytes(), &token).unwrap()
     }
 
     #[test]
@@ -330,14 +399,29 @@ mod tests {
             "LOCALHOST",
         ] {
             assert_eq!(
-                head_of(&format!("Host: {host}\r\nContent-Length: 12\r\n")),
+                head_of(&format!("Host: {host}\r\n{TOKEN}Content-Length: 12\r\n")),
                 RequestHead {
                     content_length: 12,
-                    untrusted: false
+                    untrusted: false,
+                    authorized: true,
                 }
             );
         }
         assert!(!head_of("content-length:3\r\n").untrusted);
+        assert!(head_of("x-java-proxy-token:request-secret\r\n").authorized);
+    }
+
+    #[test]
+    fn requests_without_the_token_are_not_authorized() {
+        for headers in [
+            "Host: 127.0.0.1:4711\r\n",
+            "X-Java-Proxy-Token: request-secreT\r\n",
+            "X-Java-Proxy-Token: request-secret-and-more\r\n",
+            "X-Java-Proxy-Token:\r\n",
+            "X-Java-Proxy-Reply: request-secret\r\n",
+        ] {
+            assert!(!head_of(headers).authorized, "{headers}");
+        }
     }
 
     #[test]
@@ -352,17 +436,24 @@ mod tests {
     fn untrusted_and_oversized_requests_never_reach_the_server() {
         for (headers, status) in [
             (
-                "Origin: https://evil.example\r\nContent-Length: 2\r\n",
+                format!("{TOKEN}Origin: https://evil.example\r\nContent-Length: 2\r\n"),
+                "403",
+            ),
+            ("Content-Length: 2\r\n".to_string(), "403"),
+            (
+                "X-Java-Proxy-Token: guessed\r\nContent-Length: 2\r\n".to_string(),
                 "403",
             ),
             (
-                &format!("Content-Length: {}\r\n", MAX_BODY_BYTES + 1),
+                format!("{TOKEN}Content-Length: {}\r\n", MAX_BODY_BYTES + 1),
                 "413",
             ),
         ] {
             let (mut client, server) = connected_streams();
             let handler = thread::spawn(move || {
-                handle_http(server, |_| panic!("the request must not be answered"));
+                handle_http(server, &test_endpoint(), |_| {
+                    panic!("the request must not be answered")
+                });
             });
             write!(client, "POST / HTTP/1.1\r\n{headers}\r\n{{}}").unwrap();
             let mut response = String::new();
@@ -372,7 +463,48 @@ mod tests {
                 response.starts_with(&format!("HTTP/1.1 {status}")),
                 "{response}"
             );
+            assert!(!response.contains("reply-secret"), "{response}");
         }
+    }
+
+    #[test]
+    fn endless_heads_and_slow_requests_are_dropped() {
+        let unanswered = |request: Vec<u8>, deadline: Duration, pause: Duration| {
+            let (mut client, server) = connected_streams();
+            let handler = thread::spawn(move || {
+                handle_http_until(server, &test_endpoint(), Instant::now() + deadline, |_| {
+                    panic!("the request must not be answered")
+                });
+            });
+            for chunk in request.chunks(8 * 1024) {
+                if client.write_all(chunk).is_err() {
+                    break;
+                }
+                thread::sleep(pause);
+            }
+            handler.join().unwrap();
+            let mut response = String::new();
+            let _ = client.read_to_string(&mut response);
+            assert!(response.is_empty(), "{response}");
+        };
+
+        // A request line, or headers, that never end.
+        let long = Duration::from_secs(10);
+        let mut request_line = b"POST /".to_vec();
+        request_line.resize(64 * 1024, b'x');
+        unanswered(request_line, long, Duration::ZERO);
+        let mut headers = b"POST / HTTP/1.1\r\n".to_vec();
+        headers.extend(b"X-Padding: 0123456789\r\n".repeat(2000));
+        unanswered(headers, long, Duration::ZERO);
+
+        // A complete head whose body arrives too slowly: each read is quick,
+        // the request as a whole is not.
+        let slow = format!("{}{}", request_head(64 * 1024), "x".repeat(64 * 1024));
+        unanswered(
+            slow.into_bytes(),
+            Duration::from_millis(200),
+            Duration::from_millis(60),
+        );
     }
 
     #[test]
@@ -382,7 +514,7 @@ mod tests {
             .to_string();
         let (mut client, server) = connected_streams();
         let handler = thread::spawn(move || {
-            handle_http(server, |request| {
+            handle_http(server, &test_endpoint(), |request| {
                 assert_eq!(
                     request.params["text"].as_str().unwrap().len(),
                     3 * BODY_CAPACITY
@@ -390,12 +522,7 @@ mod tests {
                 json!({ "result": true })
             });
         });
-        write!(
-            client,
-            "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n{large}",
-            large.len()
-        )
-        .unwrap();
+        write!(client, "{}{large}", request_head(large.len())).unwrap();
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
         handler.join().unwrap();
@@ -404,13 +531,11 @@ mod tests {
         // Shorter than announced: the client went away, nothing is answered.
         let (mut client, server) = connected_streams();
         let handler = thread::spawn(move || {
-            handle_http(server, |_| panic!("a cut-off request must not be answered"));
+            handle_http(server, &test_endpoint(), |_| {
+                panic!("a cut-off request must not be answered")
+            });
         });
-        write!(
-            client,
-            "POST / HTTP/1.1\r\nContent-Length: 1000\r\n\r\n{{}}"
-        )
-        .unwrap();
+        write!(client, "{}{{}}", request_head(1000)).unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();

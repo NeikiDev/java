@@ -684,6 +684,7 @@ dependencies = [
 name = "proxy-common"
 version = "6.8.31-intellij.15"
 dependencies = [
+ "getrandom",
  "hex",
  "libc",
  "memchr",

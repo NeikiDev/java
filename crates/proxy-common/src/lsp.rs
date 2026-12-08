@@ -10,6 +10,43 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 pub const CONTENT_LENGTH: &str = "Content-Length";
 pub const HEADER_SEP: &[u8] = b"\r\n\r\n";
 
+/// Longest header block of a message. Real ones are under 100 bytes.
+pub const MAX_HEADER_BYTES: usize = 8 * 1024;
+/// Largest message body. Not every peer is the editor or the server (the
+/// debug relays read from loopback sockets), so the announced length is
+/// never trusted beyond this.
+pub const MAX_BODY_BYTES: usize = 1 << 30;
+/// Room reserved for a body before it arrives; a larger one grows with what
+/// is actually sent.
+const BODY_PREALLOCATION: usize = 16 * 1024 * 1024;
+
+fn invalid_frame(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason.to_string())
+}
+
+fn check_header_size(header: &[u8]) -> io::Result<()> {
+    if header.len() >= MAX_HEADER_BYTES {
+        return Err(invalid_frame("message header too long"));
+    }
+    Ok(())
+}
+
+/// The body length a complete header block announces.
+fn body_length(header: &[u8]) -> io::Result<usize> {
+    let content_length = parse_content_length(header);
+    if content_length > MAX_BODY_BYTES {
+        return Err(invalid_frame("message body too large"));
+    }
+    Ok(content_length)
+}
+
+fn check_body_complete(read: usize, content_length: usize) -> io::Result<()> {
+    if read != content_length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
+}
+
 pub struct LspReader<R> {
     reader: R,
 }
@@ -31,16 +68,19 @@ impl<R: Read> LspReader<R> {
             if header_buf.ends_with(HEADER_SEP) {
                 break;
             }
+            check_header_size(&header_buf)?;
         }
 
         // Read the body straight behind the header: one allocation and no
         // second copy, which matters for multi-megabyte `didOpen` texts and
         // completion lists.
-        let header_len = header_buf.len();
-        let content_length = parse_content_length(&header_buf);
+        let content_length = body_length(&header_buf)?;
         let mut message = header_buf;
-        message.resize(header_len + content_length, 0);
-        self.reader.read_exact(&mut message[header_len..])?;
+        message.reserve(content_length.min(BODY_PREALLOCATION));
+        let read = (&mut self.reader)
+            .take(content_length as u64)
+            .read_to_end(&mut message)?;
+        check_body_complete(read, content_length)?;
         Ok(Some(message))
     }
 }
@@ -68,13 +108,17 @@ impl<R: AsyncRead + Unpin> AsyncLspReader<R> {
             if header_buf.ends_with(HEADER_SEP) {
                 break;
             }
+            check_header_size(&header_buf)?;
         }
 
-        let header_len = header_buf.len();
-        let content_length = parse_content_length(&header_buf);
+        let content_length = body_length(&header_buf)?;
         let mut message = header_buf;
-        message.resize(header_len + content_length, 0);
-        self.reader.read_exact(&mut message[header_len..]).await?;
+        message.reserve(content_length.min(BODY_PREALLOCATION));
+        let read = (&mut self.reader)
+            .take(content_length as u64)
+            .read_to_end(&mut message)
+            .await?;
+        check_body_complete(read, content_length)?;
         Ok(Some(message))
     }
 }
@@ -103,6 +147,15 @@ pub fn parse_content_length(header: &[u8]) -> usize {
 pub fn lsp_body(raw: &[u8]) -> Option<&[u8]> {
     let sep_pos = raw.windows(4).position(|w| w == HEADER_SEP)?;
     Some(&raw[sep_pos + 4..])
+}
+
+/// DAP frames start with their `Content-Length` header. Anything else (for
+/// example an HTTP request a web page sent to a debug relay's port) must end
+/// the session instead of reaching the debugger, which can launch programs.
+pub fn is_dap_frame(raw: &[u8]) -> bool {
+    const HEADER: &[u8] = b"content-length:";
+    raw.get(..HEADER.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(HEADER))
 }
 
 /// Whether `needle` occurs anywhere in `haystack`.
@@ -156,6 +209,44 @@ mod tests {
         let msg = reader.read_message().unwrap().expect("a message");
         assert_eq!(lsp_body(&msg), Some(body.as_bytes()));
         assert!(reader.read_message().unwrap().is_none()); // EOF
+    }
+
+    #[test]
+    fn oversized_and_cut_off_frames_are_errors_without_allocating() {
+        use std::io::ErrorKind;
+
+        for length in [MAX_BODY_BYTES + 1, usize::MAX] {
+            let header = format!("Content-Length: {length}\r\n\r\n");
+            let mut reader = LspReader::new(std::io::Cursor::new(header.into_bytes()));
+            assert_eq!(
+                reader.read_message().unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+        }
+
+        let endless_header = vec![b'x'; 2 * MAX_HEADER_BYTES];
+        let mut reader = LspReader::new(std::io::Cursor::new(endless_header));
+        assert_eq!(
+            reader.read_message().unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+
+        let cut_off = format!("Content-Length: {MAX_BODY_BYTES}\r\n\r\n{{}}");
+        let mut reader = LspReader::new(std::io::Cursor::new(cut_off.into_bytes()));
+        assert_eq!(
+            reader.read_message().unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn http_requests_are_not_dap_frames() {
+        assert!(is_dap_frame(b"Content-Length: 2\r\n\r\n{}"));
+        assert!(is_dap_frame(b"content-length:2\r\n\r\n{}"));
+        assert!(!is_dap_frame(
+            b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}"
+        ));
+        assert!(!is_dap_frame(b""));
     }
 
     #[test]

@@ -9,7 +9,7 @@ publish = false
 [features]
 # What the language server proxies run on (threads, stdout, loopback TCP).
 # Off for the WASM extension.
-runtime = []
+runtime = ["dep:getrandom"]
 tokio = ["dep:tokio"]
 test-util = []
 
@@ -18,6 +18,7 @@ name = "proxy_common"
 path = "src/lib.rs"
 
 [dependencies]
+getrandom = { version = "0.4", optional = true }
 hex = "0.4"
 memchr = "2"
 percent-encoding = "2.3"

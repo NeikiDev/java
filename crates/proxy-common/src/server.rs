@@ -18,7 +18,13 @@ use std::{
 
 use serde_json::Value;
 
-use crate::{contract::sha1_hex, lsp_error, lsp_info, lsp_warn, output::Output, LspReader};
+use crate::{
+    contract::{sha1_hex, SideChannelEndpoint},
+    fs::{write_atomically, WriteOptions},
+    lsp_error, lsp_info, lsp_warn,
+    output::Output,
+    LspReader,
+};
 
 /// The server's stdin, shared by the editor's thread and the proxy's own
 /// requests.
@@ -132,21 +138,53 @@ pub fn write_to_server(writer: &SharedWriter, raw: &[u8]) -> bool {
 pub struct PortFile(PathBuf);
 
 impl PortFile {
-    /// Listen on a loopback port and publish it.
-    pub fn publish(workdir: &str, file_name: &str) -> (TcpListener, Self) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+    /// Listen on a loopback port and publish it, with the secrets the
+    /// extension and the proxy recognize each other by. Without a side
+    /// channel the proxy does not start.
+    pub fn publish(
+        workdir: &str,
+        file_name: &str,
+    ) -> (TcpListener, Self, Arc<SideChannelEndpoint>) {
+        Self::try_publish(workdir, file_name).unwrap_or_else(|error| {
+            eprintln!("Failed to open the side channel: {error}");
+            lsp_error!("Failed to open the side channel: {error}");
+            process::exit(1);
+        })
+    }
+
+    fn try_publish(
+        workdir: &str,
+        file_name: &str,
+    ) -> io::Result<(TcpListener, Self, Arc<SideChannelEndpoint>)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let endpoint = SideChannelEndpoint {
+            port: listener.local_addr()?.port(),
+            request_token: random_token()?,
+            reply_token: random_token()?,
+        };
         let path = Path::new(workdir).join("proxy").join(file_name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, port.to_string()).unwrap();
-        lsp_info!("HTTP server listening on 127.0.0.1:{port}");
-        (listener, Self(path))
+        // Replaced, not rewritten: a file left by an earlier proxy may be
+        // readable by others, and a rewrite would keep its permissions.
+        let private = WriteOptions {
+            private: true,
+            ..WriteOptions::default()
+        };
+        write_atomically(&path, &serde_json::to_vec(&endpoint)?, private)?;
+        lsp_info!("HTTP server listening on 127.0.0.1:{}", endpoint.port);
+        Ok((listener, Self(path), Arc::new(endpoint)))
     }
 
     /// Take the port back when the proxy ends.
     pub fn remove(self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+/// 256 random bits as hex, from the operating system.
+fn random_token() -> io::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    Ok(hex::encode(bytes))
 }
 
 /// Connections the side channel answers at the same time. The extension
@@ -366,6 +404,36 @@ mod tests {
     }
 
     #[test]
+    fn port_file_holds_the_endpoint_with_fresh_secrets() {
+        let workdir = crate::test_util::unique_temp_dir("proxy-port-file");
+        let workdir_text = workdir.to_string_lossy();
+        let path = workdir.join("proxy").join("worktree");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "4711").unwrap();
+
+        let (listener, port_file, endpoint) = PortFile::publish(&workdir_text, "worktree");
+        let published: SideChannelEndpoint =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(published, *endpoint);
+        assert_eq!(endpoint.port, listener.local_addr().unwrap().port());
+        assert_eq!(endpoint.request_token.len(), 64);
+        assert_ne!(endpoint.request_token, endpoint.reply_token);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let (_listener, second_file, second) = PortFile::publish(&workdir_text, "worktree");
+        assert_ne!(second.request_token, endpoint.request_token);
+        drop(port_file);
+        second_file.remove();
+        assert!(!path.exists());
+        fs::remove_dir_all(&workdir).unwrap();
+    }
+
+    #[test]
     fn proxy_port_file_works_for_long_workdir() {
         let temp = std::env::temp_dir().join("java-proxy-long-path-test");
         let _ = fs::remove_dir_all(&temp);
@@ -373,7 +441,7 @@ mod tests {
         fs::create_dir_all(&long_workspace).unwrap();
 
         let file_name = ServerMode::Intellij.port_file_name(&long_workspace.to_string_lossy());
-        let (_listener, port_file) =
+        let (_listener, port_file, _endpoint) =
             PortFile::publish(&long_workspace.to_string_lossy(), &file_name);
 
         assert!(port_file.0.file_name().unwrap().len() <= 255);

@@ -16,6 +16,9 @@ pub struct WriteOptions {
     pub read_only: bool,
     /// `fsync` before the rename, so a crash never leaves a partial file.
     pub sync: bool,
+    /// Only the owner may read the file (Unix mode `0600`). Elsewhere the
+    /// file is as private as its directory.
+    pub private: bool,
 }
 
 /// Replace `target` with `content`: write a uniquely named sibling, then
@@ -25,7 +28,7 @@ pub fn write_atomically(target: &Path, content: &[u8], options: WriteOptions) ->
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let (temporary, mut file) = create_temporary(target)?;
+    let (temporary, mut file) = create_temporary(target, options.private)?;
     let result = (|| {
         file.write_all(content)?;
         if options.sync {
@@ -47,7 +50,7 @@ pub fn write_atomically(target: &Path, content: &[u8], options: WriteOptions) ->
 }
 
 /// A new sibling of `target` no other writer (thread, process) uses.
-fn create_temporary(target: &Path) -> io::Result<(PathBuf, fs::File)> {
+fn create_temporary(target: &Path, private: bool) -> io::Result<(PathBuf, fs::File)> {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let name = target
         .file_name()
@@ -61,11 +64,7 @@ fn create_temporary(target: &Path) -> io::Result<(PathBuf, fs::File)> {
     loop {
         let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
         let temporary = target.with_file_name(format!("{name}.tmp-{nonce}-{sequence}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-        {
+        match new_file_options(private).open(&temporary) {
             Ok(file) => return Ok((temporary, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempts < 16 => {
                 attempts += 1;
@@ -73,6 +72,19 @@ fn create_temporary(target: &Path) -> io::Result<(PathBuf, fs::File)> {
             Err(error) => return Err(error),
         }
     }
+}
+
+/// How a temporary file is created: it must not exist yet.
+fn new_file_options(private: bool) -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    options
 }
 
 /// Move `temporary` over `target`. A Unix rename replaces the target
@@ -118,6 +130,7 @@ mod tests {
         let read_only = WriteOptions {
             read_only: true,
             sync: true,
+            private: false,
         };
         write_atomically(&target, b"two", read_only).unwrap();
         write_atomically(&target, b"three", read_only).unwrap();
@@ -125,6 +138,28 @@ mod tests {
         assert!(fs::metadata(&target).unwrap().permissions().readonly());
         assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
         make_writable(&target);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_files_replace_readable_ones_and_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_util::unique_temp_dir("proxy-common-fs-private");
+        let target = dir.join("secret");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let private = WriteOptions {
+            private: true,
+            ..WriteOptions::default()
+        };
+        write_atomically(&target, b"new", private).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }
