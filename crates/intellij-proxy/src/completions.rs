@@ -2,9 +2,9 @@
 //! go last, an item the server lists twice is shown once, and a class whose
 //! constructors are offered without parameters is marked `(…)`.
 
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::HashMap;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::method_items::{
     default_format, is_class, is_snippet, split_empty_parentheses, TEXT_FIELDS,
@@ -68,33 +68,57 @@ pub fn remove_repeated_items(msg: &mut Value) -> bool {
     let Some(items) = completion_items(msg) else {
         return false;
     };
-    let count = items.len();
-    let mut kept: Vec<Value> = Vec::with_capacity(count);
-    let mut positions = HashMap::new();
-    for mut item in items.drain(..) {
-        let sort_text = take_sort_text(&mut item);
-        let key = item.to_string();
-        restore_sort_text(&mut item, sort_text);
-        match positions.entry(key) {
-            Entry::Vacant(entry) => {
-                entry.insert(kept.len());
-                kept.push(item);
-            }
-            Entry::Occupied(entry) => keep_earlier_sort_text(&mut kept[*entry.get()], &item),
+    let repeats = repeated_items(items);
+    if repeats.is_empty() {
+        return false;
+    }
+    for &(repeat, first) in &repeats {
+        let (kept, repeated) = items.split_at_mut(repeat);
+        keep_earlier_sort_text(&mut kept[first], &repeated[0]);
+    }
+    let mut repeats = repeats.into_iter().map(|(repeat, _)| repeat).peekable();
+    let mut index = 0;
+    items.retain(|_| {
+        let is_repeat = repeats.next_if_eq(&index).is_some();
+        index += 1;
+        !is_repeat
+    });
+    true
+}
+
+/// The items that repeat an earlier one, in list order: each with the first
+/// item it repeats. Only items with the same label are compared, so a list
+/// without repeats (nearly every list) costs one lookup per item.
+fn repeated_items(items: &[Value]) -> Vec<(usize, usize)> {
+    let mut by_label: HashMap<&str, Vec<usize>> = HashMap::with_capacity(items.len());
+    let mut repeats = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let label = item
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let firsts = by_label.entry(label).or_default();
+        match firsts
+            .iter()
+            .find(|&&first| same_but_sort_text(&items[first], item))
+        {
+            Some(&first) => repeats.push((index, first)),
+            None => firsts.push(index),
         }
     }
-    *items = kept;
-    items.len() != count
+    repeats
 }
 
-fn take_sort_text(item: &mut Value) -> Option<Value> {
-    item.as_object_mut()?.remove("sortText")
+/// Whether two items are equal in everything but their `sortText`.
+fn same_but_sort_text(a: &Value, b: &Value) -> bool {
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
+        return a == b;
+    };
+    fields_but_sort_text(a).eq(fields_but_sort_text(b))
 }
 
-fn restore_sort_text(item: &mut Value, sort_text: Option<Value>) {
-    if let Some(sort_text) = sort_text {
-        item["sortText"] = sort_text;
-    }
+fn fields_but_sort_text(item: &Map<String, Value>) -> impl Iterator<Item = (&String, &Value)> {
+    item.iter().filter(|(key, _)| *key != "sortText")
 }
 
 fn keep_earlier_sort_text(kept: &mut Value, repeated: &Value) {
@@ -230,8 +254,10 @@ mod tests {
         let mut repeated = constructor.clone();
         repeated["sortText"] = json!("0");
         let type_item = item("Person", " dev.example.demo", 7, "2");
+        let mut later = constructor.clone();
+        later["sortText"] = json!("3");
         let mut list = json!({ "id": 1, "result": { "items": [
-            constructor, repeated.clone(), type_item.clone()
+            constructor, repeated.clone(), type_item.clone(), later
         ] } });
         assert!(remove_repeated_items(&mut list));
         assert_eq!(list["result"]["items"], json!([repeated, type_item]));

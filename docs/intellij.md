@@ -551,6 +551,9 @@ The XML extension must be installed, and the server must be listed for the `XML`
 **The first start takes long**
 The first start downloads about 390 MB and indexes the JDK and your dependencies. Later starts are much faster.
 
+**Completion shows up later than with other language servers (TypeScript, for example)**
+The time goes to the server, not to the proxy: the proxy adds about 1 ms for a list of 100 suggestions. The server marks every list as incomplete, so Zed asks it again on each key you type and cancels the request it was still waiting for. Each request runs IntelliJ's completion from the start, and the answer comes only when all of it is done. A server like TypeScript's answers once with the whole list, and Zed filters that list while you type. So while you type quickly, the list appears one server answer after your last key. Once it is open, Zed filters it at once and replaces it when the next answer arrives. To see how long the server takes, add `"log": { "lsp": "trace" }` to your Zed settings, type in a Java file and run `zed: open log`: the lines `Took … to receive response to "textDocument/completion"` show the time of each answered request. The times are higher right after the start, while the server still indexes.
+
 **High CPU or memory use**
 Right after opening a project the server indexes, which uses a lot of CPU for some minutes (see [Resource use](#resource-use)). If memory is the problem, lower the limit with `jvm_args`, for example `"jvm_args": ["-Xmx1g"]`, and restart the language server. Look for old server processes too (`ps aux | grep intellij-server`): each one keeps its memory until it ends.
 
