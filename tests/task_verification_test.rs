@@ -734,3 +734,39 @@ fn test_clear_cache_task_only_removes_default_jdtls_directories() {
     assert!(stdout.contains("Default JDTLS cache cleared"));
     assert!(stdout.contains("data_directory"));
 }
+
+#[test]
+fn task_commands_leave_no_value_for_zed_to_paste_into_the_shell() {
+    // Zed replaces `$ZED_...` in a command with the value as text before the
+    // shell parses it, so a package comment or a folder name would be run as
+    // shell code. The commands read the values from the environment instead.
+    let tasks_json = fs::read_to_string("languages/java/tasks.json").unwrap();
+    let tasks: Value = serde_json::from_str(&tasks_json).unwrap();
+    for task in tasks.as_array().unwrap() {
+        let command = task["command"].as_str().unwrap();
+        assert!(
+            !command.contains("$ZED_") && !command.contains("${ZED_"),
+            "{}",
+            task["label"]
+        );
+    }
+}
+
+#[test]
+fn values_with_shell_syntax_are_passed_on_as_text() {
+    let project = TestProject::new("maven_shell_syntax", "maven", None);
+    let marker = project.temp_dir.join("EXECUTED");
+    let hostile = format!("$(touch {})`touch {0}`", marker.display());
+
+    let stdout = project
+        .task("java-test-class")
+        .package(&format!("com./* {hostile} */example"))
+        .class("Money$Test")
+        .run();
+
+    assert!(!marker.exists(), "{stdout}");
+    assert!(
+        stdout.contains(&format!("-Dtest=com./* {hostile} */example.Money$Test")),
+        "{stdout}"
+    );
+}
