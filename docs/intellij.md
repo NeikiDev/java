@@ -432,6 +432,10 @@ Zed arranges the debug panel by itself, and remembers the arrangement **per debu
 
 The **Terminal** tab shows the `build` task of `.zed/debug.json`. Frames and Variables stay empty until the program stops at a breakpoint.
 
+While the program runs, the thread picker shows a single entry, **Running**: the server lists the real threads only while the program is stopped (the server itself calls this entry `dummy thread`).
+
+The **Console** tab may stay empty while the program runs until you move the mouse over the debug panel or click into it. This is a drawing problem in Zed: the output has already arrived and shows up as soon as Zed redraws the panel.
+
 ### Clickable stack traces
 
 Stack traces in the **Console** tab link to your code. Every line of a class from your project gets a dimmed link at its end:

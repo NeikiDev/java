@@ -16,7 +16,9 @@
 //! It also links the stack frames in `output` events to their files (see
 //! [`stack_trace_links`]) and colors the text of those events (see
 //! [`console_colors`]), which Zed would otherwise draw in the muted text
-//! color. Other messages without a `source` are forwarded byte for byte.
+//! color, and renames the placeholder thread the server lists while the
+//! program runs (see [`rename_placeholder_thread`]). Other messages without a
+//! `source` are forwarded byte for byte.
 
 use std::{
     io::{self, Write},
@@ -41,6 +43,12 @@ use crate::{
 /// How long the relay waits for the editor to connect, first and again after
 /// the last session ended (Zed restarts a session by reconnecting).
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The name of the one thread the server lists while no thread is suspended.
+const PLACEHOLDER_THREAD: &str = "dummy thread";
+
+/// What Zed's thread picker shows for that placeholder instead.
+const PLACEHOLDER_THREAD_LABEL: &str = "Running";
 
 /// Start a relay to the debug adapter on `adapter_port`; returns the port the
 /// editor should connect to.
@@ -453,9 +461,10 @@ fn rewrite_message(raw: Vec<u8>, direction: Direction, links: Option<&StackTrace
         ),
     };
     let has_sources = contains_subslice(&raw, marker);
-    let may_be_output =
-        matches!(direction, Direction::ToEditor) && contains_subslice(&raw, b"\"output\"");
-    if !has_sources && !may_be_output {
+    let to_editor = matches!(direction, Direction::ToEditor);
+    let may_be_output = to_editor && contains_subslice(&raw, b"\"output\"");
+    let may_be_placeholder = to_editor && contains_subslice(&raw, PLACEHOLDER_THREAD.as_bytes());
+    if !has_sources && !may_be_output && !may_be_placeholder {
         return raw;
     }
     let Some(mut message) = parse_lsp_content(&raw) else {
@@ -467,6 +476,9 @@ fn rewrite_message(raw: Vec<u8>, direction: Direction, links: Option<&StackTrace
             changed |= link_stack_frames(&mut message, links);
         }
         changed |= colorize_output(&mut message);
+    }
+    if may_be_placeholder {
+        changed |= rename_placeholder_thread(&mut message);
     }
     if has_sources {
         let root = library_sources::cache_root();
@@ -481,6 +493,30 @@ fn rewrite_message(raw: Vec<u8>, direction: Direction, links: Option<&StackTrace
 
 fn is_output_event(message: &Value) -> bool {
     message["type"] == "event" && message["event"] == "output"
+}
+
+/// While the program runs, the server answers `threads` with a single
+/// placeholder named `dummy thread` (the protocol asks for at least one
+/// thread). Zed shows that name in its thread picker, so give it a readable
+/// one. The id stays, so requests for it (such as `pause`) work as before.
+fn rename_placeholder_thread(message: &mut Value) -> bool {
+    if message["type"] != "response" || message["command"] != "threads" {
+        return false;
+    }
+    let Some(Value::Array(threads)) = message
+        .get_mut("body")
+        .and_then(|body| body.get_mut("threads"))
+    else {
+        return false;
+    };
+    let mut changed = false;
+    for thread in threads {
+        if thread["name"] == PLACEHOLDER_THREAD {
+            thread["name"] = Value::from(PLACEHOLDER_THREAD_LABEL);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Link the stack frames of an `output` event (see [`stack_trace_links`]).
@@ -648,6 +684,39 @@ mod tests {
             rewrite_message(raw.clone(), Direction::ToAdapter, None),
             raw
         );
+    }
+
+    #[test]
+    fn the_placeholder_thread_gets_a_readable_name() {
+        let threads = |names: &[&str]| {
+            encode_lsp(&json!({
+                "type": "response", "command": "threads", "success": true,
+                "body": { "threads": names.iter().enumerate()
+                    .map(|(id, name)| json!({ "id": id + 1, "name": name }))
+                    .collect::<Vec<_>>() }
+            }))
+            .into_bytes()
+        };
+        let message = parse_lsp_content(&rewrite_message(
+            threads(&["dummy thread"]),
+            Direction::ToEditor,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            message["body"]["threads"],
+            json!([{ "id": 1, "name": "Running" }])
+        );
+
+        // Real threads, and other messages that mention the name, stay as they are.
+        let raw = threads(&["\"main\"@1 in group \"main\": RUNNING"]);
+        assert_eq!(rewrite_message(raw.clone(), Direction::ToEditor, None), raw);
+        let raw = encode_lsp(&json!({
+            "type": "response", "command": "evaluate", "success": true,
+            "body": { "result": "dummy thread" }
+        }))
+        .into_bytes();
+        assert_eq!(rewrite_message(raw.clone(), Direction::ToEditor, None), raw);
     }
 
     #[cfg(not(windows))]
