@@ -434,7 +434,7 @@ The **Terminal** tab shows the `build` task of `.zed/debug.json`. Frames and Var
 
 While the program runs, the thread picker shows a single entry, **Running**: the server lists the real threads only while the program is stopped (the server itself calls this entry `dummy thread`).
 
-The **Console** tab may stay empty while the program runs until you move the mouse over the debug panel or click into it. This is a drawing problem in Zed: the output has already arrived and shows up as soon as Zed redraws the panel.
+The **Console** tab may stay empty while the program runs until you move the mouse over the debug panel or click into it. This is a drawing problem in Zed ([zed-industries/zed#67997](https://github.com/zed-industries/zed/issues/67997)): the output has already arrived and shows up as soon as Zed redraws the panel.
 
 ### Clickable stack traces
 
@@ -542,6 +542,9 @@ The other way round: `lsp_proxy_path` in `lsp.jdtls.settings` names `intellij-ls
 
 **The debugged app keeps running after Zed is closed ("Port 8080 already in use")**
 Older proxies left a launched program running when Zed quit during a debug session. The proxy now ends running debug sessions when Zed goes away or the language server shuts down (a program you attached to is only detached, not stopped). As a last resort it stops every process the IntelliJ server started and left behind (this can include a Gradle daemon, which starts again on the next build): first with SIGTERM, so Spring Boot shuts down cleanly, and after 5 seconds with SIGKILL. This applies on macOS and Linux; on Windows the server's process tree is ended when the proxy stops it. If an old process still holds the port, find it with `lsof -i :8080` (Windows: `netstat -ano | findstr :8080`) and stop it.
+
+**The debug console stays empty until you move the mouse over it**
+This is a bug in Zed, not in the extension or the server: Zed does not redraw the Console tab when new output arrives ([zed-industries/zed#67997](https://github.com/zed-industries/zed/issues/67997)). The output is not lost. Move the mouse over the debug panel or click into it to see it. Stopping at a breakpoint also shows it.
 
 **No completion in `application.properties` or `application.yml`**
 The server is only used for `.properties` and `.yml` files if you list it for the `Properties` and `YAML` languages too (see [Spring Boot properties files](#spring-boot-properties-files)). Listing it for `Java` is not enough. Add the block, then run `editor: restart language server`.
