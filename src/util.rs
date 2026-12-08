@@ -142,6 +142,7 @@ fn replace_update_check_record(update_check_path: &Path, contents: &[u8]) -> zed
     let options = WriteOptions {
         read_only: false,
         sync: true,
+        private: false,
     };
     write_atomically(update_check_path, contents, options).map_err(|err| {
         format!("Failed to replace update-check record {update_check_path:?}: {err}")
@@ -416,15 +417,20 @@ fn github_token(shell_env: &[(String, String)]) -> Option<&str> {
         .find_map(|name| shell_env_var(shell_env, name).filter(|value| !value.is_empty()))
 }
 
+/// The version a tag names (`v1.2.3` or `1.2.3`), if it is a plain one.
 fn get_tag_at(github_tags: &Value, index: usize) -> Option<&str> {
-    github_tags.as_array().and_then(|tag| {
-        tag.get(index).and_then(|latest_tag| {
-            latest_tag
-                .get("name")
-                .and_then(|tag_name| tag_name.as_str())
-                .map(|val| &val[1..])
-        })
-    })
+    let tag = github_tags.get(index)?.get("name")?.as_str()?;
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    is_valid_version(version).then_some(version)
+}
+
+/// A version from a remote listing becomes a directory name and part of a
+/// download URL, so it must be plain dotted segments (`271.3588.0`).
+pub fn is_valid_version(version: &str) -> bool {
+    let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_';
+    version
+        .split('.')
+        .all(|segment| !segment.is_empty() && segment.bytes().all(is_plain))
 }
 
 /// Converts a [`Path`] into a [`String`].
@@ -762,6 +768,25 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn tags_become_versions_only_when_they_are_plain() {
+        let tags = json!([
+            { "name": "v1.63.0" },
+            { "name": "1.18.48" },
+            { "name": "" },
+            { "name": "ö1.0" },
+            { "name": "v../../../../outside" },
+            { "name": "v" },
+            { "tag": "v1.0.0" },
+        ]);
+        assert_eq!(get_tag_at(&tags, 0), Some("1.63.0"));
+        assert_eq!(get_tag_at(&tags, 1), Some("1.18.48"));
+        for index in 2..8 {
+            assert_eq!(get_tag_at(&tags, index), None, "{index}");
+        }
+        assert_eq!(get_tag_at(&json!({}), 0), None);
+    }
 
     #[derive(Deserialize, Serialize)]
     struct ArgsWrapper {

@@ -133,7 +133,7 @@ pub fn run(launch: Launch, output: Output) {
     // Side channel for the extension's LSP requests (src/lsp.rs), such as
     // `start_debug_server`. Loopback only; the port file is per server so a
     // JDTLS and an IntelliJ proxy on the same worktree do not collide.
-    let (listener, port_file) = PortFile::publish(
+    let (listener, port_file, endpoint) = PortFile::publish(
         &launch.workdir,
         &ServerMode::Intellij.port_file_name(&launch.workspace),
     );
@@ -205,7 +205,7 @@ pub fn run(launch: Launch, output: Output) {
     // --- Thread 3: HTTP server for extension requests ---
     serve_side_channel(listener, Arc::clone(&alive), move |stream| {
         let channel = http_channel.clone();
-        handle_http(stream, |request| http::answer(request, channel));
+        handle_http(stream, &endpoint, |request| http::answer(request, channel));
     });
 
     // --- Thread 4: Parent process monitor ---

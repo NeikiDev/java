@@ -664,6 +664,7 @@ fn write_read_only(target: &Path, content: &[u8]) -> Option<()> {
     let options = WriteOptions {
         read_only: true,
         sync: false,
+        private: false,
     };
     match write_atomically(target, content, options) {
         Ok(()) => Some(()),

@@ -362,9 +362,10 @@ impl Debugger {
 
         config.cwd = config.cwd.or(Some(workspace_folder.to_string()));
 
-        let config = serde_json::to_string(&config)
-            .map_err(|err| format!("Failed to stringify debug config: {err}"))?
-            .replace("${workspaceFolder}", &workspace_folder);
+        let mut config = serde_json::to_value(&config)
+            .map_err(|err| format!("Failed to stringify debug config: {err}"))?;
+        replace_in_strings(&mut config, "${workspaceFolder}", &workspace_folder);
+        let config = config.to_string();
 
         let connection = match connection {
             Some(connection) => connection,
@@ -422,6 +423,21 @@ impl Debugger {
 struct TestSessionPorts {
     dap_port: u16,
     result_port: u16,
+}
+
+/// Replace `from` in every string of `value`. Done on the values, not on the
+/// serialized text, where a Windows path's backslashes would become escapes.
+fn replace_in_strings(value: &mut Value, from: &str, to: &str) {
+    match value {
+        Value::String(text) if text.contains(from) => *text = text.replace(from, to),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| replace_in_strings(item, from, to)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|field| replace_in_strings(field, from, to)),
+        _ => {}
+    }
 }
 
 fn merge_test_paths(configured: Option<Vec<String>>, required: Vec<String>) -> Vec<String> {
@@ -511,6 +527,22 @@ impl Downloadable for Debugger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_workspace_folder_is_replaced_in_values_whatever_it_contains() {
+        let mut config = json!({
+            "cwd": "${workspaceFolder}/app",
+            "args": ["--root=${workspaceFolder}", 7],
+            "env": { "HOME": "${workspaceFolder}" },
+            "${workspaceFolder}": "keys stay",
+        });
+        replace_in_strings(&mut config, "${workspaceFolder}", r#"C:\new\table "q""#);
+        let config: Value = serde_json::from_str(&config.to_string()).unwrap();
+        assert_eq!(config["cwd"], r#"C:\new\table "q"/app"#);
+        assert_eq!(config["args"], json!([r#"--root=C:\new\table "q""#, 7]));
+        assert_eq!(config["env"]["HOME"], r#"C:\new\table "q""#);
+        assert_eq!(config["${workspaceFolder}"], "keys stay");
+    }
 
     #[test]
     fn test_launch_preserves_configured_paths_and_required_entries() {

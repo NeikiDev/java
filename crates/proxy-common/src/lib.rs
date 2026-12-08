@@ -60,8 +60,8 @@ pub mod user_temp;
 #[cfg(feature = "tokio")]
 pub use lsp::AsyncLspReader;
 pub use lsp::{
-    contains_subslice, encode_lsp, lsp_body, parse_content_length, parse_lsp_content, raw_has_id,
-    send_cancel, send_lsp, LspReader, CONTENT_LENGTH, HEADER_SEP,
+    contains_subslice, encode_lsp, is_dap_frame, lsp_body, parse_content_length, parse_lsp_content,
+    raw_has_id, send_cancel, send_lsp, LspReader, CONTENT_LENGTH, HEADER_SEP,
 };
 #[cfg(any(unix, windows))]
 pub use platform::spawn_parent_monitor;

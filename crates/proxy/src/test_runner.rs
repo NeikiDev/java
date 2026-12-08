@@ -39,11 +39,14 @@ impl EditorOutput {
 fn read_dap(
     reader: &mut proxy_common::LspReader<&TcpStream>,
 ) -> io::Result<Option<serde_json::Value>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid DAP message");
     reader
         .read_message()?
         .map(|raw| {
-            proxy_common::parse_lsp_content(&raw)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid DAP message"))
+            if !proxy_common::is_dap_frame(&raw) {
+                return Err(invalid());
+            }
+            proxy_common::parse_lsp_content(&raw).ok_or_else(invalid)
         })
         .transpose()
 }
@@ -426,6 +429,40 @@ mod tests {
         drop(editor);
         drop(adapter);
         handler.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn an_http_request_on_the_debug_port_never_reaches_the_adapter() {
+        use std::io::Read;
+
+        let adapter = TcpListener::bind("127.0.0.1:0").unwrap();
+        let adapter_port = adapter.local_addr().unwrap().port();
+        let dap = tcp::bind_loopback().unwrap();
+        let results = tcp::bind_loopback().unwrap();
+        let mut page = TcpStream::connect(dap.local_addr().unwrap()).unwrap();
+        let session =
+            thread::spawn(move || serve(dap, results, adapter_port, Duration::from_secs(5)));
+        let (mut adapter, _) = adapter.accept().unwrap();
+
+        let body = r#"{"seq":1,"type":"request","command":"launch","arguments":{}}"#;
+        write!(
+            page,
+            "POST / HTTP/1.1\r\nOrigin: https://evil.example\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+
+        let mut received = Vec::new();
+        adapter.read_to_end(&mut received).unwrap();
+        assert!(
+            received.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&received)
+        );
+        assert_eq!(
+            session.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
