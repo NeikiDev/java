@@ -38,7 +38,7 @@ members = [
 default-members = ["."]
 
 [workspace.package]
-version = "6.8.31-intellij.16"
+version = "6.8.31-intellij.17"
 
 [workspace.dependencies]
 proxy-common = { path = "crates/proxy-common" }
