@@ -26,11 +26,12 @@ use serde_json::Value;
 
 use crate::{
     completions::completion_items,
-    documents::{document_uri, offset_at, position_at, Documents},
+    documents::{offset_at, position_at, Documents},
     incoming::Incoming,
+    java_source::identifier_end,
     method_items::{
-        default_format, is_identifier_char, is_snippet, may_insert_parentheses, resolve_request,
-        split_empty_parentheses, PendingRequests, TEXT_FIELDS,
+        completion_request, default_format, is_identifier_char, is_snippet, may_insert_parentheses,
+        resolve_request, split_empty_parentheses, PendingRequests, TEXT_FIELDS,
     },
 };
 
@@ -81,20 +82,7 @@ impl ExistingParentheses {
     }
 
     fn remember_completion(&self, incoming: &Incoming) {
-        if !incoming.mentions(b"\"textDocument/completion\"") {
-            return;
-        }
-        let Some(message) = incoming.message() else {
-            return;
-        };
-        if message.get("method").and_then(Value::as_str) != Some("textDocument/completion") {
-            return;
-        }
-        let (Some(id), Some(uri), Some(position)) = (
-            message.get("id"),
-            document_uri(message),
-            message.pointer("/params/position"),
-        ) else {
+        let Some((id, uri, position)) = completion_request(incoming) else {
             return;
         };
         if let Some(text) = self.documents.lock().unwrap().get(uri) {
@@ -157,11 +145,7 @@ impl ExistingParentheses {
 /// The position of the `(` right after the word at `position` (the cursor
 /// may be inside the word or at its end), if there is one.
 fn parenthesis_after_word(text: &str, position: &Value) -> Option<Value> {
-    let cursor = offset_at(text, position)?;
-    let word_end = text[cursor..]
-        .char_indices()
-        .find(|&(_, ch)| !is_identifier_char(ch))
-        .map_or(text.len(), |(index, _)| cursor + index);
+    let word_end = identifier_end(text, offset_at(text, position)?);
     text[word_end..]
         .starts_with('(')
         .then(|| position_at(text, word_end))

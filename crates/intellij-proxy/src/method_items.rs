@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::incoming::Incoming;
+use crate::{documents::document_uri, incoming::Incoming};
 
 /// LSP `CompletionItemKind`s of callables: method, function, constructor.
 const CALLABLE_KINDS: [u64; 3] = [2, 3, 4];
@@ -68,6 +68,22 @@ pub fn split_empty_parentheses(text: &str, is_snippet: bool) -> Option<(&str, &s
         (&[""], &PLAIN_TAILS)
     };
     (cursors.contains(&inside) && tails.contains(&tail)).then_some((&text[..open], tail))
+}
+
+/// The id, document and position of an editor → server completion request.
+pub fn completion_request<'a>(incoming: &'a Incoming) -> Option<(&'a Value, &'a str, &'a Value)> {
+    if !incoming.mentions(b"\"textDocument/completion\"") {
+        return None;
+    }
+    let message = incoming.message()?;
+    if message.get("method").and_then(Value::as_str) != Some("textDocument/completion") {
+        return None;
+    }
+    Some((
+        message.get("id")?,
+        document_uri(message)?,
+        message.pointer("/params/position")?,
+    ))
 }
 
 pub fn resolve_request<'a>(incoming: &'a Incoming) -> Option<(&'a Value, &'a Value)> {

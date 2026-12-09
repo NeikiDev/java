@@ -15,6 +15,7 @@ use crate::output::Output;
 use crate::pending::PendingResponses;
 use crate::spring_properties::SpringProperties;
 use crate::todo_comments::TodoDiagnostics;
+use crate::void_semicolons::VoidSemicolons;
 use crate::{
     completions, dap_relay, http, library_sources, lsp_info, navigation_links, related_tests,
 };
@@ -74,6 +75,8 @@ struct StdinContext {
     resolves: Option<PendingResolves>,
     /// The completion and resolve requests in front of a `(`.
     parentheses: ExistingParentheses,
+    /// The completion and resolve requests at the end of a statement.
+    semicolons: VoidSemicolons,
 }
 
 struct StdoutContext {
@@ -94,6 +97,8 @@ struct StdoutContext {
     /// The answers whose methods lose their parentheses, because the
     /// document has them already.
     parentheses: ExistingParentheses,
+    /// The answers whose `void` methods end a statement.
+    semicolons: VoidSemicolons,
 }
 
 /// Start the IntelliJ server and carry its messages until it or the editor
@@ -148,6 +153,7 @@ pub fn run(launch: Launch, output: Output) {
     );
     let resolves = PendingResolves::default();
     let parentheses = java.existing_parentheses();
+    let semicolons = java.void_semicolons();
     let todo = {
         let tags = todo_tags_from_env_value(env::var(TODO_TAGS_ENV).ok().as_deref());
         lsp_info!("TODO comments reported as diagnostics: {tags:?}");
@@ -168,6 +174,7 @@ pub fn run(launch: Launch, output: Output) {
         triggers: triggers.clone(),
         resolves: (method_arguments == MethodArguments::ParameterNames).then(|| resolves.clone()),
         parentheses: parentheses.clone(),
+        semicolons: semicolons.clone(),
     };
     // The stdio threads wake the main thread when they end, so it does not
     // have to poll the child to notice a closed transport.
@@ -191,6 +198,7 @@ pub fn run(launch: Launch, output: Output) {
         method_arguments,
         resolves,
         parentheses,
+        semicolons,
     };
     let waker = main_thread;
     let output_alive = Arc::clone(&alive);
@@ -311,6 +319,7 @@ fn kept_from_server(context: &StdinContext, raw: &[u8]) -> bool {
         resolves.remember(&incoming);
     }
     context.parentheses.remember(&incoming);
+    context.semicolons.remember(&incoming);
     false
 }
 
@@ -397,6 +406,7 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     let mut has_parameter_names = adds_parameter_names && argument_placeholders::may_concern(&raw);
     let may_resolve = adds_parameter_names && context.resolves.may_answer(&raw);
     let may_lose_parentheses = context.parentheses.may_answer(&raw);
+    let may_end_statement = context.semicolons.may_answer(&raw);
     let declares_triggers = completion_triggers::may_declare(&raw);
     let declares_commands = related_tests::may_declare(&raw);
     let todo = context.todo.as_ref().filter(|todo| todo.may_concern(&raw));
@@ -406,7 +416,8 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
         && !has_completions
         && !has_parameter_names
         && !may_resolve
-        && !may_lose_parentheses;
+        && !may_lose_parentheses
+        && !may_end_statement;
     if is_plain && !declares_triggers && !declares_commands && todo.is_none() {
         return OutputRoute::Raw(raw);
     }
@@ -438,6 +449,8 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     // none.
     changed |= may_lose_parentheses && context.parentheses.remove_from(&mut message);
     changed |= has_parameter_names && argument_placeholders::add_to(&mut message);
+    // After the parameter names: the `;` follows them.
+    changed |= may_end_statement && context.semicolons.add_to(&mut message);
     changed |= todo.is_some_and(|todo| todo.complete(&mut message));
     let raw = if changed {
         encode_lsp(&message).into_bytes()
@@ -519,6 +532,7 @@ mod tests {
         output: Output,
         resolves: PendingResolves,
         parentheses: ExistingParentheses,
+        semicolons: VoidSemicolons,
     }
 
     impl RoutingFixture {
@@ -529,6 +543,7 @@ mod tests {
                 output: Output::start(),
                 resolves: PendingResolves::default(),
                 parentheses: ExistingParentheses::default(),
+                semicolons: VoidSemicolons::default(),
             }
         }
 
@@ -542,6 +557,7 @@ mod tests {
                 triggers: AddedTriggers::default(),
                 resolves: Some(self.resolves.clone()),
                 parentheses: self.parentheses.clone(),
+                semicolons: self.semicolons.clone(),
             }
         }
 
@@ -555,6 +571,7 @@ mod tests {
                 method_arguments: MethodArguments::default(),
                 resolves: self.resolves.clone(),
                 parentheses: self.parentheses.clone(),
+                semicolons: self.semicolons.clone(),
             }
         }
     }
@@ -759,6 +776,60 @@ mod tests {
         let item = &parse_lsp_content(&raw).unwrap()["result"]["items"][0];
         // No second pair, and no parameter names that would need one.
         assert_eq!(item["textEdit"]["newText"], json!("register"));
+    }
+
+    #[test]
+    fn intellij_output_router_ends_void_methods_at_the_end_of_a_statement() {
+        let fixture = RoutingFixture::new();
+        let context = fixture.stdout_context();
+        // `termin.setUhr|`
+        fixture.semicolons.completion_requested(
+            &json!(5),
+            "class A {\n  void a() { termin.setUhr\n  }\n}",
+            &json!({ "line": 1, "character": 26 }),
+        );
+        let range = json!({ "start": { "line": 1, "character": 20 }, "end": { "line": 1, "character": 26 } });
+        let completion = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "result": { "isIncomplete": false, "items": [{
+                "label": "setUhrzeitVon",
+                "kind": 2,
+                "labelDetails": { "detail": "(LocalTime uhrzeitVon)", "description": "void" },
+                "textEdit": { "range": range, "newText": "setUhrzeitVon()" }
+            }] }
+        });
+        let OutputRoute::Raw(raw) = route_intellij_output(&context, frame(&completion)) else {
+            panic!("a completion list is sent from the output thread");
+        };
+        let listed = parse_lsp_content(&raw).unwrap()["result"]["items"][0].clone();
+        assert_eq!(
+            listed["textEdit"]["newText"],
+            json!("setUhrzeitVon(${1:uhrzeitVon});")
+        );
+
+        let request = frame(&json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "completionItem/resolve",
+            "params": listed
+        }));
+        assert!(!kept_from_server(&fixture.stdin_context(), &request));
+        let answer = json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "result": {
+                "label": "setUhrzeitVon",
+                "textEdit": { "range": range, "newText": "setUhrzeitVon()" }
+            }
+        });
+        let OutputRoute::Raw(raw) = route_intellij_output(&context, frame(&answer)) else {
+            panic!("a resolved item is sent from the output thread");
+        };
+        assert_eq!(
+            parse_lsp_content(&raw).unwrap()["result"]["textEdit"]["newText"],
+            json!("setUhrzeitVon(${1:uhrzeitVon});")
+        );
     }
 
     #[test]
