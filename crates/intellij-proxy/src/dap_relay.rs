@@ -49,8 +49,11 @@ const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The name of the one thread the server lists while no thread is suspended.
 const PLACEHOLDER_THREAD: &str = "dummy thread";
 
-/// What Zed's thread picker shows for that placeholder instead.
-const PLACEHOLDER_THREAD_LABEL: &str = "Running";
+/// What Zed's thread picker shows for that placeholder instead. It names no
+/// state: Zed keeps showing the last list after the session ended, so a name
+/// like "Running" would stay after the program and the debugger stopped.
+/// Pausing this entry pauses all threads.
+const PLACEHOLDER_THREAD_LABEL: &str = "All threads";
 
 /// Start a relay to the debug adapter on `adapter_port`; returns the port the
 /// editor should connect to.
@@ -491,7 +494,8 @@ fn is_output_event(message: &Value) -> bool {
 /// While the program runs, the server answers `threads` with a single
 /// placeholder named `dummy thread` (the protocol asks for at least one
 /// thread). Zed shows that name in its thread picker, so give it a readable
-/// one. The id stays, so requests for it (such as `pause`) work as before.
+/// one that stays true once the session ended. The id stays, so requests
+/// for it (such as `pause`) work as before.
 fn rename_placeholder_thread(message: &mut Value) -> bool {
     if message["type"] != "response" || message["command"] != "threads" {
         return false;
@@ -688,7 +692,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             message["body"]["threads"],
-            json!([{ "id": 1, "name": "Running" }])
+            json!([{ "id": 1, "name": "All threads" }])
         );
 
         // Real threads, and other messages that mention the name, stay as they are.
