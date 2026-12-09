@@ -13,6 +13,8 @@ use crate::maven_pom::MavenPom;
 use crate::navigation_cache::{self, Foreign};
 use crate::output::Output;
 use crate::pending::PendingResponses;
+#[cfg(unix)]
+use crate::server_guard;
 use crate::spring_properties::SpringProperties;
 use crate::todo_comments::TodoDiagnostics;
 use crate::{
@@ -55,10 +57,6 @@ const DEBUG_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// server time to answer and the proxy time to stop what the server left.
 const DEBUG_SHUTDOWN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// How long processes left in the server's group get to exit after SIGTERM.
-#[cfg(unix)]
-const GROUP_TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
-
 struct StdinContext {
     writer: SharedWriter,
     output: Output,
@@ -99,6 +97,14 @@ struct StdoutContext {
 /// Start the IntelliJ server and carry its messages until it or the editor
 /// is gone.
 pub fn run(launch: Launch, output: Output) {
+    let port_file_name = ServerMode::Intellij.port_file_name(&launch.workspace);
+    // A server of this worktree that outlived its proxy would hold the
+    // instance directory, and the new server would not start.
+    #[cfg(unix)]
+    let record = server_guard::ServerRecord::new(&launch.workdir, &port_file_name);
+    #[cfg(unix)]
+    record.stop_previous_server();
+
     // Its own process group: the programs the IntelliJ server starts
     // (debuggees, builds) join it, so they can be stopped with the server.
     let mut child = spawn_server(&launch, true);
@@ -107,6 +113,12 @@ pub fn run(launch: Launch, output: Output) {
         ServerMode::Intellij,
         child.id()
     );
+    // The server does not stop with the proxy (it has its own group): the
+    // guard stops it if the proxy is killed.
+    #[cfg(unix)]
+    let guard = server_guard::Guard::start(child.id());
+    #[cfg(unix)]
+    record.write(child.id());
 
     let child_stdin = shared_stdin(&mut child);
     let child_stdout = child.stdout.take().unwrap();
@@ -133,10 +145,7 @@ pub fn run(launch: Launch, output: Output) {
     // Side channel for the extension's LSP requests (src/lsp.rs), such as
     // `start_debug_server`. Loopback only; the port file is per server so a
     // JDTLS and an IntelliJ proxy on the same worktree do not collide.
-    let (listener, port_file, endpoint) = PortFile::publish(
-        &launch.workdir,
-        &ServerMode::Intellij.port_file_name(&launch.workspace),
-    );
+    let (listener, port_file, endpoint) = PortFile::publish(&launch.workdir, &port_file_name);
 
     let triggers = AddedTriggers::default();
     let mut java = JavaFiles::new(http_channel.clone(), output.clone());
@@ -223,37 +232,18 @@ pub fn run(launch: Launch, output: Output) {
     // Programs the server started and left behind, such as a debugged Spring
     // Boot app still holding its port.
     #[cfg(unix)]
-    stop_process_group(child.id());
+    {
+        server_guard::stop_process_group(child.id());
+        record.remove(child.id());
+        if let Some(guard) = guard {
+            guard.release();
+        }
+    }
     let _ = stdout_thread.join();
     lsp_info!("{:?} process exited: {status:?}", ServerMode::Intellij);
     pending.clear();
     output.shutdown();
     port_file.remove();
-}
-
-/// Stop what is left of the server's process group (its leader, the
-/// server, has exited): SIGTERM first, so a Spring Boot app shuts down
-/// cleanly, then SIGKILL for whatever is still there after the grace time.
-#[cfg(unix)]
-fn stop_process_group(group: u32) {
-    // Never 0 or 1: those would signal the proxy's own group or every process.
-    let Some(group) = libc::pid_t::try_from(group).ok().filter(|group| *group > 1) else {
-        return;
-    };
-    let signal = |signal| unsafe { libc::killpg(group, signal) } == 0;
-    if !signal(libc::SIGTERM) {
-        return;
-    }
-    lsp_info!("Stopping processes the server left behind");
-    let deadline = std::time::Instant::now() + GROUP_TERM_GRACE;
-    while std::time::Instant::now() < deadline {
-        thread::sleep(std::time::Duration::from_millis(100));
-        if !signal(0) {
-            return;
-        }
-    }
-    crate::lsp_warn!("Processes the server left behind ignored SIGTERM; killing them");
-    signal(libc::SIGKILL);
 }
 
 /// Whether an editor message is the LSP `shutdown` request.
@@ -507,11 +497,6 @@ mod tests {
     use serde_json::json;
     use std::path::Path;
     use std::sync::Mutex;
-    #[cfg(unix)]
-    use std::{
-        io::BufReader,
-        process::{Command, Stdio},
-    };
 
     struct RoutingFixture {
         writer: SharedWriter,
@@ -578,33 +563,6 @@ mod tests {
             "params": { "command": "shutdown" }
         });
         assert!(!is_shutdown_request(&frame(&command)));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn processes_left_in_the_servers_group_are_stopped() {
-        use std::{io::BufRead, os::unix::process::CommandExt};
-
-        // A server that starts a helper and is then killed, as the proxy
-        // kills it when the editor is gone.
-        let mut server = Command::new("sh")
-            .args(["-c", "sleep 60 & echo started; wait"])
-            .stdout(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let mut started = String::new();
-        BufReader::new(server.stdout.take().unwrap())
-            .read_line(&mut started)
-            .unwrap();
-        server.kill().unwrap();
-        server.wait().unwrap();
-        let group = server.id() as libc::pid_t;
-        let group_exists = || unsafe { libc::killpg(group, 0) } == 0;
-        assert!(group_exists(), "the helper outlives the server");
-
-        stop_process_group(server.id());
-        assert!(!group_exists());
     }
 
     #[test]

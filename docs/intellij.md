@@ -523,7 +523,7 @@ First look at the logs: run `dev: open language server logs` in Zed and choose `
 Maven is not installed or not on your `PATH`. Install it (`brew install maven`, `sdk install maven`, or your package manager), quit Zed completely and open it again. Or add the Maven wrapper (`mvnw`) to your project.
 
 **"Another language server already uses the instance directory"**
-A server for the same project is still running or still shutting down, often right after a restart or when the same folder is open in two Zed windows. Wait a few seconds and run `editor: restart language server`. If it keeps happening, look for old processes (`ps aux | grep intellij-server`) and stop them.
+A server for the same project is still running or still shutting down, often when the same folder is open in two Zed windows. Zed stops the proxy hard when the server does not answer its shutdown within 5 seconds (common while it indexes). Older proxies then left the server running for minutes. The proxy now starts a small guard process with the server, which stops the server when the proxy is killed (macOS and Linux), and a new proxy stops a previous server of the same project that lost its proxy before it starts its own. If you still see the message, wait a few seconds and run `editor: restart language server`. If it keeps happening, look for old processes (`ps aux | grep intellij-server`) and stop them.
 
 **"The IntelliJ language server is proprietary … set accept_eula"**
 You listed `intellij` but did not accept the agreement yet. Read it and set `"accept_eula": true` (see [Settings](../README.md#settings)).
