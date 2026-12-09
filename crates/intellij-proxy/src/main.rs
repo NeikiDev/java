@@ -23,6 +23,8 @@ mod navigation_links;
 mod proxy;
 mod query_methods;
 mod related_tests;
+#[cfg(unix)]
+mod server_guard;
 mod spring_data;
 mod spring_properties;
 mod stack_trace_links;
@@ -39,6 +41,14 @@ use proxy_common::contract::{ServerMode, SERVER_MODE_ENV};
 use proxy_common::server::Launch;
 
 fn main() {
+    // Started by a proxy as the guard of its server (see `server_guard`):
+    // only wait for that proxy to go away. No log: once the proxy is gone,
+    // nothing reaches Zed's server log anymore.
+    #[cfg(unix)]
+    if let Some(group) = server_guard::guard_group_from_env() {
+        server_guard::watch(std::io::stdin().lock(), group);
+        return;
+    }
     let output = Output::start();
     log::init(output.clone());
     // The extension sets the mode for the IntelliJ server only. Without it,

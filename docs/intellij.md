@@ -432,7 +432,7 @@ Zed arranges the debug panel by itself, and remembers the arrangement **per debu
 
 The **Terminal** tab shows the `build` task of `.zed/debug.json`. Frames and Variables stay empty until the program stops at a breakpoint.
 
-While the program runs, the thread picker shows a single entry, **Running**: the server lists the real threads only while the program is stopped (the server itself calls this entry `dummy thread`).
+While no thread is stopped, the thread picker shows a single entry, **All threads**: the server lists the real threads only while the program is stopped (the server itself calls this entry `dummy thread`). Pausing it pauses the whole program. After the session ends, Zed keeps showing the last list, so this entry can stay visible then too.
 
 The **Console** tab may stay empty while the program runs until you move the mouse over the debug panel or click into it. This is a drawing problem in Zed ([zed-industries/zed#67997](https://github.com/zed-industries/zed/issues/67997)): the output has already arrived and shows up as soon as Zed redraws the panel.
 
@@ -523,7 +523,7 @@ First look at the logs: run `dev: open language server logs` in Zed and choose `
 Maven is not installed or not on your `PATH`. Install it (`brew install maven`, `sdk install maven`, or your package manager), quit Zed completely and open it again. Or add the Maven wrapper (`mvnw`) to your project.
 
 **"Another language server already uses the instance directory"**
-A server for the same project is still running or still shutting down, often right after a restart or when the same folder is open in two Zed windows. Wait a few seconds and run `editor: restart language server`. If it keeps happening, look for old processes (`ps aux | grep intellij-server`) and stop them.
+A server for the same project is still running or still shutting down, often when the same folder is open in two Zed windows. On macOS and Linux the proxy stops a server that outlived its proxy, so a restart after a stop during indexing works again. If you still see the message, wait a few seconds and run `editor: restart language server`. If it keeps happening, look for old processes (`ps aux | grep intellij-server`) and stop them.
 
 **"The IntelliJ language server is proprietary … set accept_eula"**
 You listed `intellij` but did not accept the agreement yet. Read it and set `"accept_eula": true` (see [Settings](../README.md#settings)).
