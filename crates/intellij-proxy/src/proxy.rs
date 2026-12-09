@@ -101,9 +101,7 @@ pub fn run(launch: Launch, output: Output) {
     // A server of this worktree that outlived its proxy would hold the
     // instance directory, and the new server would not start.
     #[cfg(unix)]
-    let record = server_guard::ServerRecord::new(&launch.workdir, &port_file_name);
-    #[cfg(unix)]
-    record.stop_previous_server();
+    let record = server_guard::ServerWatch::prepare(&launch.workdir, &port_file_name);
 
     // Its own process group: the programs the IntelliJ server starts
     // (debuggees, builds) join it, so they can be stopped with the server.
@@ -116,9 +114,7 @@ pub fn run(launch: Launch, output: Output) {
     // The server does not stop with the proxy (it has its own group): the
     // guard stops it if the proxy is killed.
     #[cfg(unix)]
-    let guard = server_guard::Guard::start(child.id());
-    #[cfg(unix)]
-    record.write(child.id());
+    let server_watch = server_guard::ServerWatch::start(record, child.id());
 
     let child_stdin = shared_stdin(&mut child);
     let child_stdout = child.stdout.take().unwrap();
@@ -232,13 +228,7 @@ pub fn run(launch: Launch, output: Output) {
     // Programs the server started and left behind, such as a debugged Spring
     // Boot app still holding its port.
     #[cfg(unix)]
-    {
-        server_guard::stop_process_group(child.id());
-        record.remove(child.id());
-        if let Some(guard) = guard {
-            guard.release();
-        }
-    }
+    server_watch.finish();
     let _ = stdout_thread.join();
     lsp_info!("{:?} process exited: {status:?}", ServerMode::Intellij);
     pending.clear();

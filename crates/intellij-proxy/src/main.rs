@@ -42,7 +42,8 @@ use proxy_common::server::Launch;
 
 fn main() {
     // Started by a proxy as the guard of its server (see `server_guard`):
-    // only wait for that proxy to go away.
+    // only wait for that proxy to go away. No log: once the proxy is gone,
+    // nothing reaches Zed's server log anymore.
     #[cfg(unix)]
     if let Some(group) = server_guard::guard_group_from_env() {
         server_guard::watch(std::io::stdin().lock(), group);

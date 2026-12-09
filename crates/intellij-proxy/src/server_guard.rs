@@ -17,6 +17,9 @@
 //!   reads it before it starts its server and stops a previous server that
 //!   lost its proxy (for example one left by an older proxy), or waits for
 //!   one that is still shutting down.
+//!
+//! [`ServerWatch`] holds both for the proxy, from before the server starts
+//! until it exited.
 
 use std::{
     env, fs,
@@ -31,13 +34,13 @@ use crate::{lsp_info, lsp_warn};
 
 /// Set on the guard process: the process group it stops when the proxy is
 /// gone. The proxy's `main` runs [`watch`] when it is set.
-pub const GUARD_GROUP_ENV: &str = "INTELLIJ_LSP_PROXY_GUARD_GROUP";
+const GUARD_GROUP_ENV: &str = "INTELLIJ_LSP_PROXY_GUARD_GROUP";
 
 /// The byte the proxy sends its guard when it stopped the server itself.
 const RELEASE: u8 = b'r';
 
 /// How long processes left in the server's group get to exit after SIGTERM.
-pub const GROUP_TERM_GRACE: Duration = Duration::from_secs(5);
+const GROUP_TERM_GRACE: Duration = Duration::from_secs(5);
 
 /// How long a new proxy waits for the previous server of its worktree while
 /// that server's proxy still runs (it is shutting down). The old proxy
@@ -49,23 +52,22 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Stop what is left of a process group: SIGTERM first, so a Spring Boot
 /// app shuts down cleanly, then SIGKILL for whatever is still there after
-/// the grace time. `false` when the group did not exist.
-pub fn stop_process_group(group: u32) -> bool {
+/// the grace time.
+fn stop_process_group(group: u32) {
     // Never 0 or 1: those would signal the proxy's own group or every process.
     let Some(group) = libc::pid_t::try_from(group).ok().filter(|group| *group > 1) else {
-        return false;
+        return;
     };
     let signal = |signal| unsafe { libc::killpg(group, signal) } == 0;
     if !signal(libc::SIGTERM) {
-        return false;
+        return;
     }
     lsp_info!("Stopping the processes of the server's group {group}");
     if wait_until(GROUP_TERM_GRACE, || !signal(0)) {
-        return true;
+        return;
     }
     lsp_warn!("Processes in the server's group {group} ignored SIGTERM; killing them");
     signal(libc::SIGKILL);
-    true
 }
 
 /// Poll `done` until it holds or `timeout` passed; whether it held.
@@ -82,8 +84,46 @@ fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
     }
 }
 
+/// What the proxy keeps so its server does not outlive it.
+pub struct ServerWatch {
+    record: ServerRecord,
+    guard: Option<Guard>,
+    server: u32,
+}
+
+impl ServerWatch {
+    /// Before the server starts: deal with a previous server of this
+    /// worktree (see [`ServerRecord::stop_previous_server`]).
+    pub fn prepare(workdir: &str, port_file_name: &str) -> ServerRecord {
+        let record = ServerRecord::new(workdir, port_file_name);
+        record.stop_previous_server();
+        record
+    }
+
+    /// Right after the server started: start its guard and record it.
+    pub fn start(record: ServerRecord, server: u32) -> Self {
+        let guard = Guard::start(server);
+        record.write(server);
+        Self {
+            record,
+            guard,
+            server,
+        }
+    }
+
+    /// The server exited: stop what is left of its group, such as a debugged
+    /// Spring Boot app still holding its port, then let the guard go.
+    pub fn finish(self) {
+        stop_process_group(self.server);
+        self.record.remove(self.server);
+        if let Some(guard) = self.guard {
+            guard.release();
+        }
+    }
+}
+
 /// The guard process of a running server.
-pub struct Guard {
+struct Guard {
     child: Child,
     stdin: ChildStdin,
 }
@@ -92,7 +132,7 @@ impl Guard {
     /// Start a guard for the server's process group. Its stdin is a pipe
     /// only the proxy writes to, so it reads the end of the pipe once the
     /// proxy is gone, however the proxy ended.
-    pub fn start(group: u32) -> Option<Self> {
+    fn start(group: u32) -> Option<Self> {
         let started = env::current_exe().and_then(|program| {
             Command::new(program)
                 .env(GUARD_GROUP_ENV, group.to_string())
@@ -119,7 +159,7 @@ impl Guard {
 
     /// The proxy stopped the server itself: let the guard exit without
     /// signaling anything.
-    pub fn release(mut self) {
+    fn release(mut self) {
         let _ = self.stdin.write_all(&[RELEASE]);
         drop(self.stdin);
         let _ = self.child.wait();
@@ -191,8 +231,10 @@ struct ProcessInfo {
 fn process_info(pid: u32) -> Option<ProcessInfo> {
     let output = Command::new("ps")
         .args(["-o", "ppid=", "-o", "lstart=", "-p", &pid.to_string()])
-        // The same start time format in every locale.
+        // The same start time in every locale and time zone, so a record
+        // still matches after the time zone changed.
         .env("LC_ALL", "C")
+        .env("TZ", "UTC")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -220,7 +262,7 @@ fn process_exists(pid: u32) -> bool {
 impl ServerRecord {
     /// The record of the IntelliJ server for the worktree whose port file is
     /// named `port_file_name`, next to that port file.
-    pub fn new(workdir: &str, port_file_name: &str) -> Self {
+    fn new(workdir: &str, port_file_name: &str) -> Self {
         Self(
             Path::new(workdir)
                 .join("proxy")
@@ -232,7 +274,7 @@ impl ServerRecord {
     /// worktree if it lost its proxy, or wait for it while its proxy shuts
     /// it down. A server whose proxy keeps running (the same folder open in
     /// a second window) is left alone after the wait.
-    pub fn stop_previous_server(&self) {
+    fn stop_previous_server(&self) {
         let Some(previous) = fs::read_to_string(&self.0)
             .ok()
             .as_deref()
@@ -269,8 +311,9 @@ impl ServerRecord {
     }
 
     /// Name the server just started by this proxy.
-    pub fn write(&self, server_pid: u32) {
+    fn write(&self, server_pid: u32) {
         let Some(info) = process_info(server_pid) else {
+            lsp_warn!("Could not record the server: `ps` did not show pid {server_pid}");
             return;
         };
         let record = RecordedServer {
@@ -291,7 +334,7 @@ impl ServerRecord {
 
     /// Remove the record once the server is gone, unless another proxy has
     /// recorded its own server there since.
-    pub fn remove(&self, server_pid: u32) {
+    fn remove(&self, server_pid: u32) {
         let ours = fs::read_to_string(&self.0)
             .ok()
             .as_deref()
@@ -309,55 +352,94 @@ mod tests {
     use std::os::unix::process::CommandExt;
 
     /// A shell in its own process group that started a helper, as the server
-    /// starts a debuggee.
-    fn group_with_helper() -> Child {
-        let mut child = Command::new("sh")
-            .args(["-c", "sleep 60 & echo started; wait"])
-            .process_group(0)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut line = [0u8; 8];
-        child.stdout.take().unwrap().read_exact(&mut line).unwrap();
-        child
+    /// starts a debuggee. Stopped when dropped, so a failed test leaves no
+    /// processes behind.
+    struct Group(Child);
+
+    impl Group {
+        fn start() -> Self {
+            let mut child = Command::new("sh")
+                .args(["-c", "sleep 60 & echo started; wait"])
+                .process_group(0)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = [0u8; 8];
+            child.stdout.take().unwrap().read_exact(&mut line).unwrap();
+            Self(child)
+        }
+
+        fn id(&self) -> u32 {
+            self.0.id()
+        }
+
+        fn exists(&self) -> bool {
+            unsafe { libc::killpg(self.id() as libc::pid_t, 0) == 0 }
+        }
+
+        /// Reap the shell, so a stopped group is gone and not a zombie.
+        fn reap(&mut self) {
+            self.0.wait().unwrap();
+        }
     }
 
-    fn group_exists(group: u32) -> bool {
-        let result = unsafe { libc::killpg(group as libc::pid_t, 0) };
-        result == 0
+    impl Drop for Group {
+        fn drop(&mut self) {
+            stop_process_group(self.id());
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A workdir with a `proxy` folder, removed when dropped.
+    struct Workdir(PathBuf);
+
+    impl Workdir {
+        fn new(name: &str) -> Self {
+            let dir = env::temp_dir().join(format!(
+                "intellij-proxy-guard-{name}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("proxy")).unwrap();
+            Self(dir)
+        }
+
+        fn record(&self) -> ServerRecord {
+            ServerRecord::new(self.0.to_str().unwrap(), "worktree-intellij")
+        }
+    }
+
+    impl Drop for Workdir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
     fn processes_left_in_the_servers_group_are_stopped() {
-        let mut server = group_with_helper();
-        let group = server.id();
+        let mut server = Group::start();
         // The server is killed, as the proxy kills it when the editor is gone.
-        server.kill().unwrap();
-        server.wait().unwrap();
-        assert!(group_exists(group));
-        assert!(stop_process_group(group));
-        assert!(!group_exists(group));
-        assert!(!stop_process_group(group));
+        server.0.kill().unwrap();
+        server.reap();
+        assert!(server.exists());
+        stop_process_group(server.id());
+        assert!(!server.exists());
     }
 
     #[test]
     fn the_guard_stops_the_group_when_the_proxy_is_gone() {
-        let mut server = group_with_helper();
-        let group = server.id();
+        let mut server = Group::start();
         // The end of the pipe: the proxy was killed.
-        watch(io::empty(), group);
-        server.wait().unwrap();
-        assert!(!group_exists(group));
+        watch(io::empty(), server.id());
+        server.reap();
+        assert!(!server.exists());
     }
 
     #[test]
     fn a_released_guard_leaves_the_group_alone() {
-        let mut server = group_with_helper();
-        let group = server.id();
-        watch(&[RELEASE][..], group);
-        assert!(group_exists(group));
-        stop_process_group(group);
-        server.wait().unwrap();
+        let server = Group::start();
+        watch(&[RELEASE][..], server.id());
+        assert!(server.exists());
     }
 
     #[test]
@@ -381,23 +463,12 @@ mod tests {
         assert_eq!(parse_process_info(""), None);
     }
 
-    fn temp_workdir(name: &str) -> PathBuf {
-        let dir = env::temp_dir().join(format!(
-            "intellij-proxy-guard-{name}-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("proxy")).unwrap();
-        dir
-    }
-
     #[test]
     fn a_previous_server_without_its_proxy_is_stopped() {
-        let dir = temp_workdir("orphan");
-        let record = ServerRecord::new(dir.to_str().unwrap(), "worktree-intellij");
-        let mut server = group_with_helper();
-        let group = server.id();
-        record.write(group);
+        let workdir = Workdir::new("orphan");
+        let record = workdir.record();
+        let mut server = Group::start();
+        record.write(server.id());
         // Recorded with another proxy than its parent (this test): its proxy
         // is gone.
         let mut recorded = RecordedServer::parse(&fs::read_to_string(&record.0).unwrap()).unwrap();
@@ -405,43 +476,35 @@ mod tests {
         fs::write(&record.0, recorded.content()).unwrap();
 
         record.stop_previous_server();
-        server.wait().unwrap();
-        assert!(!group_exists(group));
-        let _ = fs::remove_dir_all(&dir);
+        server.reap();
+        assert!(!server.exists());
     }
 
     #[test]
     fn a_reused_pid_is_not_taken_for_the_previous_server() {
-        let dir = temp_workdir("reused");
-        let record = ServerRecord::new(dir.to_str().unwrap(), "worktree-intellij");
-        let mut process = group_with_helper();
-        let group = process.id();
+        let workdir = Workdir::new("reused");
+        let record = workdir.record();
+        let process = Group::start();
         let recorded = RecordedServer {
-            pid: group,
+            pid: process.id(),
             proxy: 1,
             started: "Thu Jan  1 00:00:00 1970".into(),
         };
         fs::write(&record.0, recorded.content()).unwrap();
 
         record.stop_previous_server();
-        assert!(group_exists(group));
-        stop_process_group(group);
-        process.wait().unwrap();
-        let _ = fs::remove_dir_all(&dir);
+        assert!(process.exists());
     }
 
     #[test]
     fn only_the_own_record_is_removed() {
-        let dir = temp_workdir("remove");
-        let record = ServerRecord::new(dir.to_str().unwrap(), "worktree-intellij");
-        let mut process = group_with_helper();
+        let workdir = Workdir::new("remove");
+        let record = workdir.record();
+        let process = Group::start();
         record.write(process.id());
         record.remove(process.id() + 1);
         assert!(record.0.exists());
         record.remove(process.id());
         assert!(!record.0.exists());
-        stop_process_group(process.id());
-        process.wait().unwrap();
-        let _ = fs::remove_dir_all(&dir);
     }
 }
