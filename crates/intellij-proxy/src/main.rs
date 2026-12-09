@@ -29,6 +29,7 @@ mod spring_data;
 mod spring_properties;
 mod stack_trace_links;
 mod todo_comments;
+mod void_semicolons;
 
 // The runtime shared with java-lsp-proxy, under the paths the modules here
 // use (`crate::output`, `crate::lsp_warn!`, ...).

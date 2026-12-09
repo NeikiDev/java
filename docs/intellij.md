@@ -10,6 +10,7 @@ This page explains everything about the IntelliJ mode in detail. For a quick set
 - [Library sources](#library-sources)
 - [Snippets and new files](#snippets-and-new-files)
 - [Parameter names in completion](#parameter-names-in-completion)
+- [Semicolons after void methods](#semicolons-after-void-methods)
 - [Generating code](#generating-code)
 - [Lombok](#lombok)
 - [Javadoc](#javadoc)
@@ -163,6 +164,24 @@ The server inserts empty parentheses, but each method in its completion list car
 The server inserts its parentheses even when a `(` already follows the word at the cursor, and Zed replaces only the word, so the old parentheses stayed. JDTLS leaves the parentheses out in that case. The proxy does the same: it looks at its copy of the file, and when a `(` follows the word at the cursor, it takes the empty parentheses off the methods and constructors in the answer, before the parameter names would be added. Their ranges end at the `(`, so Zed does not replace the parentheses in the file either. Zed's resolve request carries the shortened text, and the server answers with parentheses again, so the proxy keeps the shortened text there too.
 
 To get empty parentheses back, set `"guess_method_arguments": "off"` in `lsp.intellij.settings` and restart the language server. JDTLS's third choice, `insertBestGuessedArguments` (local variables of a matching type instead of the names), is not offered: the proxy does not know which variables are in scope.
+
+## Semicolons after void methods
+
+Pick a `void` method at the end of a statement and a `;` comes after it, as JDTLS does it:
+
+```java
+termin.setStart(start);
+//                    ^ added
+```
+
+After the last placeholder, `tab` puts the cursor behind the `;`.
+
+- Only methods that return `void`. A method that returns something gets no `;`: you may still want to call something on the result, and in `if (dto.isDto())` it would be wrong. The return type is the one shown next to the method in the completion list.
+- Only at the end of a statement: nothing but spaces, a `//` comment or a `}` may follow the word at the cursor on its line. If a `;`, `(` or any other code follows, nothing is added.
+- Not inside parentheses: not in a condition, an argument, a lambda passed as an argument (`list.forEach(t -> t.clear())`) or a `for` header. A lambda with a block body (`t -> { t.clear(); }`) and a `case A -> run();` get one.
+- Not for constructors (`new Customer()` is usually assigned or passed on).
+
+JDTLS adds the `;` to every `void` method and does not look at what is around it, so it also adds one inside a lambda that is passed as an argument. The IntelliJ server adds none. The proxy looks at its copy of the file when Zed asks for completion, and when the word at the cursor ends a statement, it adds the `;` to the `void` methods in the answer, after the parameter names. Zed's resolve request carries the text with the `;`, and the server answers without it, so the proxy adds it there again.
 
 ## Generating code
 
@@ -459,7 +478,7 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 
 **Works**
 
-- Completion, including auto import with the package shown (`List (java.util)`), and parameter names as placeholders in a completed method (see [Parameter names in completion](#parameter-names-in-completion)). Types from `java.awt`, `com.sun`, `sun`, `jdk`, `org.graalvm` and `io.micrometer.shaded` are sorted to the end of the list, so `java.util.List` comes before `java.awt.List`. They can still be picked. An item the server lists twice (a record's constructor) is shown once.
+- Completion, including auto import with the package shown (`List (java.util)`), and parameter names as placeholders in a completed method (see [Parameter names in completion](#parameter-names-in-completion)) and a `;` after a `void` method that ends a statement (see [Semicolons after void methods](#semicolons-after-void-methods)). Types from `java.awt`, `com.sun`, `sun`, `jdk`, `org.graalvm` and `io.micrometer.shaded` are sorted to the end of the list, so `java.util.List` comes before `java.awt.List`. They can still be picked. An item the server lists twice (a record's constructor) is shown once.
 - Diagnostics and IntelliJ inspections, for example raw types and unused variables
 - `TODO`, `FIXME` and `XXX` comments as diagnostics, like with JDTLS (see [TODO comments](#todo-comments))
 - Quick fixes and code actions

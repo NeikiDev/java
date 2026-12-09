@@ -45,6 +45,7 @@ use crate::{
     related_tests::{self, RelatedTests},
     spring_data::{method_name_at, MethodName},
     todo_comments::{Tags, TodoDiagnostics},
+    void_semicolons::VoidSemicolons,
 };
 use proxy_common::side_channel::LspChannel;
 
@@ -184,6 +185,12 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
     /// front of a `(`, which it finds in the text of the open Java files.
     pub fn existing_parentheses(&self) -> ExistingParentheses {
         ExistingParentheses::new(self.documents.clone())
+    }
+
+    /// Ends the server's `void` methods with a `;` where they end a
+    /// statement, which it finds in the text of the open Java files.
+    pub fn void_semicolons(&self) -> VoidSemicolons {
+        VoidSemicolons::new(self.documents.clone())
     }
 
     /// Report the comment `tags` of open Java files as diagnostics. The

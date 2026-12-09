@@ -133,6 +133,15 @@ pub fn is_identifier_character(character: char) -> bool {
     character.is_alphanumeric() || matches!(character, '_' | '$')
 }
 
+/// The end of the identifier at `offset` in `text`: `offset` itself when
+/// none starts there.
+pub fn identifier_end(text: &str, offset: usize) -> usize {
+    text[offset..]
+        .char_indices()
+        .find(|&(_, character)| !is_identifier_character(character))
+        .map_or(text.len(), |(index, _)| offset + index)
+}
+
 /// The identifier `text` ends with; empty when it ends with something else.
 pub fn trailing_identifier(text: &str) -> &str {
     let start = text
