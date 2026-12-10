@@ -1,6 +1,7 @@
 //! What the Zed extension (WASM) and `java-lsp-proxy` must agree on: how the
 //! proxy is told which server it fronts, where its HTTP port is published
-//! and how both sides prove who they are, and the navigation-cache folders. Both sides use these definitions, so a
+//! and how both sides prove who they are, the settings the proxy reads, and
+//! the navigation-cache folders. Both sides use these definitions, so a
 //! change cannot leave one side behind.
 
 use serde::{Deserialize, Serialize};
@@ -135,6 +136,52 @@ impl MethodArguments {
     }
 }
 
+/// The setting of JetBrains' VS Code extension that says what happens when
+/// the settings the server reads at its start change. The IntelliJ proxy
+/// reads it from the `workspace/didChangeConfiguration` Zed sends, where
+/// the extension's workspace configuration has it under this dotted key.
+pub const WORKSPACE_RELOAD_SETTING: &str = "intellij.workspace.reloadOnBuildFileSave";
+
+/// Key of the workspace configuration under which the extension also passes
+/// the initialization options it would start the server with now. The
+/// server never asks for this section; the IntelliJ proxy compares it with
+/// the options the server has, to see when a reload would change anything.
+pub const CURRENT_INITIALIZATION_OPTIONS_KEY: &str = "zed.initializationOptions";
+
+/// What happens when the initialization options in the settings change
+/// while the server runs ([`WORKSPACE_RELOAD_SETTING`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceReload {
+    /// The proxy asks the server to reload the workspace with them.
+    #[default]
+    Always,
+    /// The proxy tells the user that a restart applies them.
+    Prompt,
+    /// Nothing happens until the server restarts.
+    Never,
+}
+
+impl WorkspaceReload {
+    /// Every mode, for messages that list the allowed setting values.
+    pub const ALL: [Self; 3] = [Self::Always, Self::Prompt, Self::Never];
+
+    /// The setting value naming this mode.
+    pub fn setting_value(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Prompt => "prompt",
+            Self::Never => "never",
+        }
+    }
+
+    /// The mode a setting value names, `None` for an unknown value.
+    pub fn from_setting_value(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.setting_value() == value)
+    }
+}
+
 /// Body of an HTTP POST to the proxy's side channel: an LSP request the proxy
 /// forwards to its server (or handles itself), answered with the server's
 /// JSON-RPC response.
@@ -228,6 +275,18 @@ mod tests {
             MethodArguments::ParameterNames
         );
         assert_eq!(MethodArguments::from_setting_value("Off"), None);
+    }
+
+    #[test]
+    fn workspace_reload_modes_round_trip_through_their_setting_values() {
+        for mode in WorkspaceReload::ALL {
+            assert_eq!(
+                WorkspaceReload::from_setting_value(mode.setting_value()),
+                Some(mode)
+            );
+        }
+        assert_eq!(WorkspaceReload::from_setting_value("Always"), None);
+        assert_eq!(WorkspaceReload::default(), WorkspaceReload::Always);
     }
 
     #[test]

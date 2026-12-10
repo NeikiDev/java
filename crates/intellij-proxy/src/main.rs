@@ -25,6 +25,7 @@ mod query_methods;
 mod related_tests;
 #[cfg(unix)]
 mod server_guard;
+mod settings_reload;
 mod spring_data;
 mod spring_properties;
 mod stack_trace_links;

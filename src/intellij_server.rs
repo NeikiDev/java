@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 
 use proxy_common::{
     contract::{
-        DECOMPILED_DIR, LIBRARY_SOURCES_DIR, METHOD_ARGUMENTS_ENV, MethodArguments,
-        SERVER_MODE_ENV, ServerMode, TODO_TAGS_ENV, is_valid_todo_tag, todo_tags_env_value,
+        CURRENT_INITIALIZATION_OPTIONS_KEY, DECOMPILED_DIR, LIBRARY_SOURCES_DIR,
+        METHOD_ARGUMENTS_ENV, MethodArguments, SERVER_MODE_ENV, ServerMode, TODO_TAGS_ENV,
+        WORKSPACE_RELOAD_SETTING, WorkspaceReload, is_valid_todo_tag, todo_tags_env_value,
     },
     zed_file_uri,
 };
@@ -84,6 +85,7 @@ impl LanguageServer for IntellijServer {
         if !is_eula_accepted(&configuration) {
             return Err(NOT_ACCEPTED.to_string());
         }
+        validate_workspace_reload(&configuration)?;
 
         let workdir = get_curr_dir()?;
         let custom_install = get_intellij_server_path(&configuration, worktree);
@@ -174,30 +176,27 @@ impl LanguageServer for IntellijServer {
         language_server_id: &LanguageServerId,
         worktree: &Worktree,
     ) -> zed::Result<Option<Value>> {
-        let lsp_settings = LspSettings::for_worktree(language_server_id.as_ref(), worktree).ok();
-        let settings = lsp_settings
-            .as_ref()
-            .and_then(|lsp_settings| lsp_settings.settings.clone());
-        let user_options =
-            lsp_settings.and_then(|lsp_settings| lsp_settings.initialization_options);
-        Ok(Some(initialization_options(
-            settings,
-            user_options,
-            &worktree.root_path(),
-            current_platform().0,
-        )))
+        current_initialization_options(language_server_id, worktree).map(Some)
     }
 
     /// The server pulls VS Code-style dotted sections (`jetbrains.java`, …)
     /// with `workspace/configuration`; see [`intellij_config`] for how the
     /// user's settings are shaped so Zed's literal-key lookup resolves them.
+    /// Zed also sends this value in `workspace/didChangeConfiguration` when
+    /// settings change, without restarting the server. The initialization
+    /// options it would start with now ride along, so the proxy can reload
+    /// the workspace with them (`intellij.workspace.reloadOnBuildFileSave`).
     fn workspace_configuration(
         &mut self,
         language_server_id: &LanguageServerId,
         worktree: &Worktree,
     ) -> zed::Result<Option<Value>> {
         let settings = lsp_settings(language_server_id, worktree);
-        Ok(Some(intellij_config::workspace_configuration(settings)))
+        let mut configuration = intellij_config::workspace_configuration(settings);
+        if let Ok(options) = current_initialization_options(language_server_id, worktree) {
+            configuration[CURRENT_INITIALIZATION_OPTIONS_KEY] = options;
+        }
+        Ok(Some(configuration))
     }
 
     /// The server puts IntelliJ's lookup presentation into `labelDetails`:
@@ -297,31 +296,56 @@ fn configured_eula_hash(configuration: &Option<Value>) -> Option<String> {
     (!hash.is_empty()).then(|| hash.to_ascii_lowercase())
 }
 
+/// The initialization options for `worktree` from the current settings.
+fn current_initialization_options(
+    language_server_id: &LanguageServerId,
+    worktree: &Worktree,
+) -> zed::Result<Value> {
+    let lsp_settings = LspSettings::for_worktree(language_server_id.as_ref(), worktree).ok();
+    let settings = lsp_settings
+        .as_ref()
+        .and_then(|lsp_settings| lsp_settings.settings.clone());
+    let user_options = lsp_settings.and_then(|lsp_settings| lsp_settings.initialization_options);
+    initialization_options(
+        settings,
+        user_options,
+        &worktree.root_path(),
+        current_platform().0,
+        &|path| expand_home_path(worktree, path),
+    )
+}
+
 fn system_path_in(parent: &Path, worktree_root: &str) -> PathBuf {
     per_worktree_dir(parent, "intellij", worktree_root)
 }
 
 /// Build `initializationOptions` the way the official VS Code client does
 /// (`sanitizedInitializationSettings`): the server reads build tool, JDK,
-/// project and completion settings here, not from `workspace/configuration`.
-/// User-provided `initialization_options` win. URIs are spelled like Zed's
-/// (`zed_file_uri`): the server matches `buildTools` keys against the root
-/// URI it received verbatim.
+/// project, Bazel and completion settings here, not from
+/// `workspace/configuration`. User-provided `initialization_options` win.
+/// URIs are spelled like Zed's (`zed_file_uri`): the server matches
+/// `buildTools` keys against the root URI it received verbatim.
+/// `bazelSettings` uses the same key.
 fn initialization_options(
     settings: Option<Value>,
     user_options: Option<Value>,
     root: &str,
     os: Os,
-) -> Value {
+    expand_home: &dyn Fn(String) -> zed::Result<String>,
+) -> zed::Result<Value> {
     let settings = settings
         .map(intellij_config::expand_dotted_keys)
         .unwrap_or(Value::Null);
     let intellij = settings.get("intellij").cloned().unwrap_or(Value::Null);
+    let root_uri = zed_file_uri(root, os == Os::Windows);
     let mut options = Map::new();
     options.insert("importInspectionProfile".into(), json!(true));
+    options.insert(
+        "bazelSettings".into(),
+        json!({ root_uri.clone(): bazel_settings(&intellij, expand_home)? }),
+    );
 
     if let Some(build_tool) = intellij.get("buildTool").and_then(Value::as_str) {
-        let root_uri = zed_file_uri(root, os == Os::Windows);
         options.insert("buildTools".into(), json!({ root_uri: build_tool }));
     }
     if let Some(sdk) = intellij
@@ -352,7 +376,85 @@ fn initialization_options(
     if let Some(Value::Object(user)) = user_options {
         options.extend(user);
     }
-    Value::Object(options)
+    Ok(Value::Object(options))
+}
+
+/// `intellij.bazel.*` for one workspace folder, as the VS Code client sends
+/// them in `bazelSettings`: `build` is `true` unless set, `projectview` is
+/// left out unless set. The server resolves a relative `projectview`
+/// against the project folder; a leading `~` is expanded here.
+fn bazel_settings(
+    intellij: &Value,
+    expand_home: &dyn Fn(String) -> zed::Result<String>,
+) -> zed::Result<Value> {
+    let bazel = intellij.get("bazel").unwrap_or(&Value::Null);
+    let mut settings = Map::new();
+    settings.insert("build".into(), json!(bazel_build(bazel)?));
+    if let Some(projectview) = bazel_projectview(bazel)? {
+        settings.insert("projectview".into(), json!(expand_home(projectview)?));
+    }
+    Ok(Value::Object(settings))
+}
+
+fn bazel_build(bazel: &Value) -> zed::Result<bool> {
+    match bazel.get("build") {
+        None | Some(Value::Null) => Ok(true),
+        Some(Value::Bool(build)) => Ok(*build),
+        Some(other) => Err(format!(
+            "`lsp.intellij.settings.intellij.bazel.build` must be true or false, not {other}"
+        )),
+    }
+}
+
+/// `None` when unset or empty.
+fn bazel_projectview(bazel: &Value) -> zed::Result<Option<String>> {
+    match bazel.get("projectview") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(path)) if path.trim().is_empty() => Ok(None),
+        Some(Value::String(path)) => Ok(Some(path.clone())),
+        Some(other) => Err(format!(
+            "`lsp.intellij.settings.intellij.bazel.projectview` must be the path of a \
+             `.bazelproject` file as a string, not {other}"
+        )),
+    }
+}
+
+/// `intellij.workspace.reloadOnBuildFileSave` is read live by the proxy,
+/// which takes an unknown value for the default. Checked here so a wrong
+/// value stops the start with a clear message.
+fn validate_workspace_reload(configuration: &Option<Value>) -> zed::Result<()> {
+    let Some(value) = configuration
+        .clone()
+        .map(intellij_config::expand_dotted_keys)
+        .and_then(|settings| {
+            settings
+                .pointer(&settings_pointer(WORKSPACE_RELOAD_SETTING))
+                .cloned()
+        })
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(());
+    };
+    if value
+        .as_str()
+        .and_then(WorkspaceReload::from_setting_value)
+        .is_some()
+    {
+        return Ok(());
+    }
+    let allowed: Vec<String> = WorkspaceReload::ALL
+        .iter()
+        .map(|mode| format!("\"{}\"", mode.setting_value()))
+        .collect();
+    Err(format!(
+        "`lsp.intellij.settings.{WORKSPACE_RELOAD_SETTING}` must be one of {}, not {value}",
+        allowed.join(", ")
+    ))
+}
+
+/// The JSON pointer of a dotted setting name in the nested settings tree.
+fn settings_pointer(setting: &str) -> String {
+    format!("/{}", setting.replace('.', "/"))
 }
 
 fn setting_str<'a>(configuration: &'a Option<Value>, key: &str) -> Option<&'a str> {
@@ -750,9 +852,15 @@ mod tests {
         assert!(ca_certificates(&Some(json!({ "ca_certificates": "/ca/a.pem" }))).is_err());
     }
 
+    fn options_of(settings: Option<Value>, user_options: Option<Value>) -> zed::Result<Value> {
+        let expand_home =
+            |path: String| -> zed::Result<String> { Ok(path.replacen('~', "/home/me", 1)) };
+        initialization_options(settings, user_options, "/p", Os::Linux, &expand_home)
+    }
+
     #[test]
     fn server_settings_become_initialization_options() {
-        let options = initialization_options(
+        let options = options_of(
             Some(json!({
                 "intellij.buildTool": "gradle",
                 "intellij": {
@@ -763,13 +871,13 @@ mod tests {
                 }
             })),
             None,
-            "/p",
-            Os::Linux,
-        );
+        )
+        .unwrap();
         assert_eq!(
             options,
             json!({
                 "importInspectionProfile": true,
+                "bazelSettings": { "file:///p": { "build": true } },
                 "buildTools": { "file:///p": "gradle" },
                 "defaultSdk": "/jdk",
                 "projects": [{ "root": "/p" }],
@@ -782,17 +890,105 @@ mod tests {
     #[test]
     fn user_initialization_options_override_defaults() {
         assert_eq!(
-            initialization_options(None, None, "/p", Os::Linux),
-            json!({ "importInspectionProfile": true })
+            options_of(None, None).unwrap(),
+            json!({
+                "importInspectionProfile": true,
+                "bazelSettings": { "file:///p": { "build": true } }
+            })
         );
         assert_eq!(
-            initialization_options(
+            options_of(
                 Some(json!({ "intellij.buildTool": "maven" })),
-                Some(json!({ "importInspectionProfile": false, "buildTools": {} })),
-                "/p",
-                Os::Linux,
-            ),
-            json!({ "importInspectionProfile": false, "buildTools": {} })
+                Some(json!({
+                    "importInspectionProfile": false,
+                    "buildTools": {},
+                    "bazelSettings": {}
+                })),
+            )
+            .unwrap(),
+            json!({ "importInspectionProfile": false, "buildTools": {}, "bazelSettings": {} })
+        );
+    }
+
+    #[test]
+    fn bazel_settings_are_sent_per_workspace_folder() {
+        let dotted = options_of(
+            Some(json!({
+                "intellij.bazel.projectview": "~/views/app.bazelproject",
+                "intellij.bazel.build": false
+            })),
+            None,
+        )
+        .unwrap();
+        let nested = options_of(
+            Some(json!({ "intellij": { "bazel": {
+                "projectview": "~/views/app.bazelproject",
+                "build": false
+            } } })),
+            None,
+        )
+        .unwrap();
+        assert_eq!(dotted, nested);
+        assert_eq!(
+            dotted["bazelSettings"],
+            json!({ "file:///p": {
+                "build": false,
+                "projectview": "/home/me/views/app.bazelproject"
+            } })
+        );
+    }
+
+    #[test]
+    fn relative_and_empty_projectviews_are_kept_for_the_server() {
+        let projectview = |value: Value| {
+            options_of(Some(json!({ "intellij.bazel.projectview": value })), None)
+                .map(|options| options["bazelSettings"]["file:///p"]["projectview"].clone())
+        };
+        assert_eq!(
+            projectview(json!("tools/ide.bazelproject")),
+            Ok(json!("tools/ide.bazelproject"))
+        );
+        assert_eq!(projectview(json!("")), Ok(Value::Null));
+        assert_eq!(projectview(Value::Null), Ok(Value::Null));
+    }
+
+    #[test]
+    fn bazel_settings_of_the_wrong_type_are_errors() {
+        let error = options_of(Some(json!({ "intellij.bazel.build": "no" })), None).unwrap_err();
+        assert!(
+            error.contains("intellij.bazel.build` must be true or false"),
+            "{error}"
+        );
+        let error =
+            options_of(Some(json!({ "intellij.bazel.projectview": ["a"] })), None).unwrap_err();
+        assert!(
+            error.contains("intellij.bazel.projectview` must be"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn workspace_reload_mode_is_one_of_the_official_values() {
+        assert_eq!(validate_workspace_reload(&None), Ok(()));
+        for mode in ["always", "prompt", "never"] {
+            let dotted = json!({ "intellij.workspace.reloadOnBuildFileSave": mode });
+            assert_eq!(validate_workspace_reload(&Some(dotted)), Ok(()));
+        }
+        let nested = json!({ "intellij": { "workspace": { "reloadOnBuildFileSave": null } } });
+        assert_eq!(validate_workspace_reload(&Some(nested)), Ok(()));
+        let error = validate_workspace_reload(&Some(json!({
+            "intellij": { "workspace": { "reloadOnBuildFileSave": "sometimes" } }
+        })))
+        .unwrap_err();
+        assert!(
+            error.contains("\"always\", \"prompt\", \"never\", not \"sometimes\""),
+            "{error}"
+        );
+        assert!(
+            validate_workspace_reload(&Some(json!({
+                "intellij.workspace.reloadOnBuildFileSave": true
+            })))
+            .is_err()
         );
     }
 }

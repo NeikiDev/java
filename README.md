@@ -149,7 +149,7 @@ Then click **Rebuild** next to the extension in Zed's extensions panel (`zed: ex
 
 ## Settings
 
-Everything goes under `lsp.intellij.settings` in your Zed settings. Only `accept_eula` is required. After changing a setting, run `editor: restart language server`.
+Everything goes under `lsp.intellij.settings` in your Zed settings. Only `accept_eula` is required. After changing a setting, run `editor: restart language server`. Most settings under "Project and editor" also apply without a restart, see there.
 
 **General**
 
@@ -182,13 +182,16 @@ These use the same keys as the JetBrains VS Code extension.
 | `intellij.jdkForSymbolResolution` | `"/path/to/jdk"` | The JDK the server resolves your code against, if it picks the wrong one. |
 | `intellij.projects` | `[]` | Externally configured projects. |
 | `intellij.completion` | `{ "caseSensitivity": "firstLetter" }` | How strictly completion matches upper and lower case. |
+| `intellij.bazel.projectview` | `"tools/ide.bazelproject"` | The `.bazelproject` file to import a Bazel project with, relative to the project folder (or absolute, `~` works). Default: the server picks one itself. |
+| `intellij.bazel.build` | `false` | `false` imports a Bazel project with `bazel build --nobuild` (loading and analysis only). Default: `true`. |
+| `intellij.workspace.reloadOnBuildFileSave` | `"prompt"` | What happens when one of the settings above that the server reads at its start changes: `"always"` (default) reloads the project with the new values, `"prompt"` shows a message that a restart applies them, `"never"` does nothing. See [Settings changes while the server runs](docs/intellij.md#settings-changes-while-the-server-runs). |
 | `jetbrains.java.hints.types.local variable` | `false` | Inlay hint for the type of `var` variables. |
 | `jetbrains.java.hints.types.call chain` | `false` | Inlay hints for the types in a chain of method calls. |
 | `jetbrains.java.hints.settings.method parameter` | `false` | Inlay hints for parameter names at call sites. |
 | `jetbrains.java.settings.types.lambda parameter` | `false` | Inlay hints for the types of lambda parameters. |
 | `jetbrains.java.hints.collapse complex types` | `false` | Shorten long generic types in inlay hints. |
 
-The inlay hint settings are on by default and are read live. The other settings in this group are applied when the server starts.
+The inlay hint settings are on by default and are read live. The server reads the other settings in this group when it starts. When you change one of them while it runs, the proxy asks the server to reload the project with the new values (see `intellij.workspace.reloadOnBuildFileSave`). `intellij.completion` still needs a restart, as in JetBrains' VS Code extension.
 
 **Development**
 
@@ -248,11 +251,18 @@ All of them in one block:
       "eula_hash": "…",
 
       // Server settings, using the same keys as the VS Code extension.
-      // Applied when the server starts (restart it after changing them):
+      // Read when the server starts. A change while it runs reloads the
+      // project (see intellij.workspace.reloadOnBuildFileSave), except
+      // for intellij.completion, which needs a restart:
       "intellij.buildTool": "gradle",                 // when both Maven and Gradle files exist
       "intellij.jdkForSymbolResolution": "/path/to/jdk",
       "intellij.projects": [],                        // externally configured projects
       "intellij.completion": { "caseSensitivity": "firstLetter" },
+      "intellij.bazel.projectview": "tools/ide.bazelproject", // relative to the project folder
+      "intellij.bazel.build": true,                   // false: bazel build --nobuild
+      // What a change of the settings above does while the server runs:
+      // "always" (default, reload the project) | "prompt" | "never".
+      "intellij.workspace.reloadOnBuildFileSave": "always",
       // Read live:
       "jetbrains.java.hints.types.local variable": false
     }
@@ -286,7 +296,6 @@ In the order we want to build them:
 | Checksum of the server download | A `.sha256` file next to every server archive on `download.jetbrains.com`. The hash in Open VSX's `server-bundle.json` is only right for macOS on Apple Silicon | Tried: the files exist for every platform and match JetBrains' extension |
 | Input for debugged programs | `intellij/processInput` sends typed text to the program's `System.in` | Seen |
 | Reload the project, clear caches, build errors | `intellij/reloadWorkspace`, `intellij/workspaceImportStatus` (also asks which build tool to use when a project has more than one) and `intellij/importLog` with a "failed" flag | Partly: import progress is shown, the rest is seen |
-| Missing settings | `intellij.workspace.reloadOnBuildFileSave`, `intellij.bazel.projectview`, `intellij.bazel.build` | Seen |
 | IntelliJ tools for the AI agent | 23 tools reachable through the server. JetBrains' extension also bundles an `ide` command line tool for agents: find symbol, usages, implementations, rename, move file, diagnostics, reformat, Spring beans, endpoints and config keys, and the debugger (stack, variables, evaluate) | Tried: the list of server tools is returned. Would need a bridge to a Zed context server |
 
 ### Ideas
