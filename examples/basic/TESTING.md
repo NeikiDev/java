@@ -61,3 +61,16 @@ Logs: `zed: open log` and, for the server, the language server log view
 - [ ] Stack traces: add `throw new IllegalStateException("boom");` at the end of `App.main` and debug App. In the Console tab, the `at dev.example.demo.App.main(App.java:…)` line ends with a dimmed `zed://file/…/App.java:…` link; cmd-click opens `App.java` at that line. JDK lines (`at java.base/…`) have no link
 - [ ] Gutter Debug on `GreeterTest.greetsByName` runs the single test
 - [ ] Gutter Debug on the parameterized test runs both cases
+
+## Input for debugged programs
+- [ ] Gutter Debug on `Ask.main`: the Console tab shows `What is your name?`. Type `Ada` in the console's input line and press `enter`: the console shows `> Ada` and an empty `<` line (no error), then `Hello, Ada!`
+- [ ] Answer `How old are you?` with `36`: `Ada is 36 years old.`, then the session ends
+- [ ] Press `enter` on an empty input line while `Ask` waits: the program gets an empty line (`Hello, !`)
+- [ ] Breakpoint on the `How old are you?` line, debug `Ask`, answer the name: it stops there. Type `name.length()`: the console shows the value (evaluated, not sent to the program). Type `< 36` and continue (F5): `Ada is 36 years old.`
+- [ ] Stopped at that breakpoint, type `36` without `<` and continue: it was evaluated (the console shows the value or an evaluation error), the program still waits; type `36` now: it reaches the program
+- [ ] Hover a variable and add a watch while stopped: values as before, nothing reaches the program
+- [ ] "Debug Ask (IntelliJ, internal console)" from `.zed/debug.json`: input works the same. If the console shows an error from the server instead, note its text
+- [ ] Restart the session (restart button) while stopped at the breakpoint: in the new session, typed lines go to the program again
+- [ ] If the input line is still there after `Ask` ended, type a line: the console shows an error or nothing, Zed does not hang
+- [ ] Attach to a JVM (`Attach to JVM` example in docs) and type a line: the console shows the server's error (an attached JVM has no input from the debugger)
+- [ ] The proxy log has no `debug session relay ended` warning after these steps
