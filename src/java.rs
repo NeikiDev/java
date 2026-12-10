@@ -1,3 +1,4 @@
+mod agent_tools;
 mod config;
 mod debug_locator;
 mod debugger;
@@ -22,9 +23,9 @@ mod util;
 use std::str::FromStr;
 
 use zed_extension_api::{
-    self as zed, CodeLabel, DebugAdapterBinary, DebugTaskDefinition, Extension, LanguageServerId,
-    StartDebuggingRequestArguments, StartDebuggingRequestArgumentsRequest, TcpArgumentsTemplate,
-    Worktree,
+    self as zed, CodeLabel, ContextServerConfiguration, ContextServerId, DebugAdapterBinary,
+    DebugTaskDefinition, Extension, LanguageServerId, Project, StartDebuggingRequestArguments,
+    StartDebuggingRequestArgumentsRequest, TcpArgumentsTemplate, Worktree,
     lsp::{Completion, Symbol},
     register_extension,
     serde_json::{Value, json},
@@ -67,6 +68,28 @@ impl Extension for Java {
             }
             IntellijServer::SERVER_ID => self.intellij_server.command(language_server_id, worktree),
             id => Err(format!("Unknown language server: {id}")),
+        }
+    }
+
+    fn context_server_command(
+        &mut self,
+        context_server_id: &ContextServerId,
+        project: &Project,
+    ) -> zed::Result<zed::Command> {
+        match context_server_id.as_ref() {
+            agent_tools::CONTEXT_SERVER_ID => agent_tools::command(project),
+            id => Err(format!("Unknown context server: {id}")),
+        }
+    }
+
+    fn context_server_configuration(
+        &mut self,
+        context_server_id: &ContextServerId,
+        _project: &Project,
+    ) -> zed::Result<Option<ContextServerConfiguration>> {
+        match context_server_id.as_ref() {
+            agent_tools::CONTEXT_SERVER_ID => Ok(Some(agent_tools::configuration())),
+            _ => Ok(None),
         }
     }
 

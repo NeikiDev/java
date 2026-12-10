@@ -54,6 +54,11 @@ opt_in_languages = ["Java", "Properties", "XML", "YAML"]
 name = "Gradle Language Server"
 languages = ["Gradle", "Gradle KTS"]
 
+# The IntelliJ server's tools for Zed's AI agent: `intellij-lsp-proxy` in its
+# MCP mode. Lists no tools where the `intellij` server does not run; see
+# docs/intellij.md "IntelliJ tools for the AI agent".
+[context_servers.intellij-tools]
+
 [debug_adapters.Java]
 
 # Debugging through the IntelliJ language server's built-in DAP server

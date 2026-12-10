@@ -51,6 +51,18 @@ Logs: `zed: open log` and, for the server, the language server log view
 - [ ] `Person.java` has no test: no "Go to test" action
 - [ ] Create `src/test/java/dev/example/demo/PersonTest.java` with an empty class: within 10 seconds, `Person.java` offers "Go to test PersonTest"
 
+## Tools for the AI agent
+- [ ] The agent panel's settings list the context server `intellij-tools` as running. A configuration dialog for it may show up once after installing or rebuilding the extension; keep `"read_only": true`
+- [ ] While the server still imports, `intellij-tools` lists no tools. Within about 10 seconds after the import finished, its tools show up without restarting anything
+- [ ] Write down the names of the listed tools (for the PR): only the tools the extension counts as read-only are there, no `rename_refactoring`, `reformat_file`, `replace_text_in_file`, `create_new_file` or `execute_terminal_command`. A read-only tool that is missing needs its name added to `READ_ONLY_TOOLS` in `crates/intellij-proxy/src/server_tools.rs`
+- [ ] Ask the agent: "Use the IntelliJ tools to list the problems in `src/main/java/dev/example/demo/Greeter.java`". It calls an `intellij-tools` tool and reports problems of the file
+- [ ] Ask the agent to find a symbol or search the project with the IntelliJ tools, for example "Where is `Greeter.greet` used?"
+- [ ] Set `"context_servers": { "intellij-tools": { "settings": { "read_only": false } } }`, turn the context server off and on: the other tools show up too
+- [ ] With all tools: ask the agent to rename `Greeter.greet` to `welcome` with the IntelliJ tools. `App.java` and `GreeterTest.java` use the new name (undo it afterwards)
+- [ ] `editor: restart language server`: the tools go away and come back by themselves once the server is ready again
+- [ ] Open a folder without the `intellij` server (for example any non-Java folder) in a new window: `intellij-tools` runs there with no tools, and `zed: open log` shows no repeated errors about it
+- [ ] `zed: open log`: no `intellij-tools` errors, apart from one when the proxy was not downloaded yet
+
 ## Debugging
 - [ ] Breakpoint in `App.main`, gutter Debug button stops there
 - [ ] Variables and call stack are shown

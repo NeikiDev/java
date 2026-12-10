@@ -19,7 +19,7 @@ use std::{
 use serde_json::Value;
 
 use crate::{
-    contract::{sha1_hex, SideChannelEndpoint},
+    contract::{sha1_hex, SideChannelEndpoint, PORT_FILE_DIR},
     fs::{write_atomically, WriteOptions},
     lsp_error, lsp_info, lsp_warn,
     output::Output,
@@ -162,7 +162,7 @@ impl PortFile {
             request_token: random_token()?,
             reply_token: random_token()?,
         };
-        let path = Path::new(workdir).join("proxy").join(file_name);
+        let path = Path::new(workdir).join(PORT_FILE_DIR).join(file_name);
         // Replaced, not rewritten: a file left by an earlier proxy may be
         // readable by others, and a rewrite would keep its permissions.
         let private = WriteOptions {

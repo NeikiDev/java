@@ -179,6 +179,24 @@ impl SideChannelEndpoint {
     }
 }
 
+/// Folder under the extension's work directory that holds the port files.
+pub const PORT_FILE_DIR: &str = "proxy";
+
+/// First argument of `intellij-lsp-proxy` when Zed starts it as the context
+/// server for the AI agent: `--agent-tools <workdir> [--all-tools]`, in the
+/// project as its current directory.
+pub const AGENT_TOOLS_ARG: &str = "--agent-tools";
+/// Argument after the work directory that also offers the tools that change
+/// files or run programs. Without it only read-only tools are offered.
+pub const ALL_AGENT_TOOLS_ARG: &str = "--all-tools";
+
+/// `workspace/executeCommand` of the IntelliJ server that lists the tools it
+/// offers to agents.
+pub const LIST_AGENT_TOOLS_COMMAND: &str = "list-mcp-tools";
+/// `workspace/executeCommand` of the IntelliJ server that runs one of those
+/// tools: `arguments` is `[{ "tool": <name>, "arguments": <object> }]`.
+pub const RUN_AGENT_TOOL_COMMAND: &str = "run-mcp-tool";
+
 /// Folder the IntelliJ proxy extracts library sources into.
 pub const LIBRARY_SOURCES_DIR: &str = "intellij_library_sources";
 /// Folder the JDTLS proxy writes decompiled classes into.

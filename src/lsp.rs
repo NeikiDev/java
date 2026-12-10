@@ -1,7 +1,8 @@
 use std::{fs, path::Path};
 
 use proxy_common::contract::{
-    ProxyRequest, REPLY_TOKEN_HEADER, REQUEST_TOKEN_HEADER, ServerMode, SideChannelEndpoint,
+    PORT_FILE_DIR, ProxyRequest, REPLY_TOKEN_HEADER, REQUEST_TOKEN_HEADER, ServerMode,
+    SideChannelEndpoint,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -114,7 +115,7 @@ where
 
 /// Where the proxy of `server` for `workspace` listens, from its port file.
 fn read_endpoint(server: ServerMode, workspace: &str) -> Result<SideChannelEndpoint, String> {
-    let port_path = Path::new("proxy").join(server.port_file_name(workspace));
+    let port_path = Path::new(PORT_FILE_DIR).join(server.port_file_name(workspace));
 
     if !fs::metadata(&port_path).is_ok_and(|file| file.is_file()) {
         return Err(format!(
