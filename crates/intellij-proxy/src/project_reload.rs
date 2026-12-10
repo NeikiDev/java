@@ -48,6 +48,8 @@ pub const RELOAD_COMMAND: &str = "javaLspProxy.reloadProject";
 const RELOAD_WORKSPACE: &str = "intellij/reloadWorkspace";
 /// How long a reload may take. The server answers when the import is done.
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long the server may take for its own code actions in a build file.
+const ACTIONS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Titles of the actions and buttons.
 pub const RELOAD: &str = "Reload project";
 const CHOOSE_BUILD_TOOL: &str = "Choose build tool";
@@ -178,24 +180,36 @@ impl ProjectReload {
         }
     }
 
-    /// Answer a code action request in a build file with the reload.
+    /// Answer a code action request in a build file with the server's
+    /// actions and the reload.
     fn build_file_actions(&self, message: &Value) -> bool {
-        let Some(id) = message.get("id") else {
+        let Some(id) = message.get("id").cloned() else {
             return false;
         };
-        if !related_tests::may_offer(&message["params"]) {
+        let params = message["params"].clone();
+        if !related_tests::may_offer(&params) {
             return false;
         }
+        let reload = self.clone();
+        thread::Builder::new()
+            .name("build-file-actions".into())
+            .spawn(move || reload.answer_build_file_actions(&id, params))
+            .is_ok()
+    }
+
+    fn answer_build_file_actions(&self, id: &Value, params: Value) {
+        let response =
+            self.channel
+                .send_request("textDocument/codeAction".into(), params, ACTIONS_TIMEOUT);
+        let mut actions = response["result"].as_array().cloned().unwrap_or_default();
         let title = if self.state.lock().unwrap().needs_build_tool {
             CHOOSE_BUILD_TOOL
         } else {
             RELOAD
         };
-        self.output.send_value(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": [action(title)]
-        }))
+        actions.push(action(title));
+        self.output
+            .send_value(&json!({ "jsonrpc": "2.0", "id": id, "result": actions }));
     }
 
     /// The reload as a code action in a Java file, on its `package` line or
@@ -357,6 +371,7 @@ impl ProjectReload {
 
     fn report(&self, response: &Value) {
         let Some(error) = response.get("error") else {
+            self.state.lock().unwrap().build_file_edited = false;
             self.show(INFO, "Project reloaded.");
             return;
         };
@@ -489,6 +504,17 @@ mod tests {
             parse_lsp_content(&frame).unwrap()
         }
 
+        /// The next message the proxy sends to the editor.
+        fn editor_receives(&self) -> Value {
+            let mut bytes = Vec::new();
+            loop {
+                bytes.extend(self.to_editor.recv_timeout(Duration::from_secs(5)).unwrap());
+                if let Some(message) = parse_lsp_content(&bytes) {
+                    return message;
+                }
+            }
+        }
+
         /// Every message the editor got so far.
         fn editor_received(&self) -> Vec<Value> {
             self.output.shutdown();
@@ -527,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pom_gets_the_reload_from_the_proxy_alone() {
+    fn a_pom_gets_the_reload_after_the_servers_actions() {
         let session = Session::start();
         assert!(session.editor_sends(code_action(4, "file:///p/pom.xml", None)));
         assert!(!session.editor_sends(code_action(
@@ -536,14 +562,37 @@ mod tests {
             Some(json!(["source.organizeImports"]))
         )));
         assert!(!session.editor_sends(code_action(6, "file:///p/other.xml", None)));
-        let received = session.editor_received();
-        assert_eq!(received.len(), 1);
-        assert_eq!(received[0]["id"], json!(4));
-        assert_eq!(titles(&received[0]["result"]), [RELOAD]);
+
+        let request = session.server_receives();
+        assert_eq!(request["method"], json!("textDocument/codeAction"));
         assert_eq!(
-            received[0]["result"][0]["command"]["command"],
+            request["params"]["textDocument"]["uri"],
+            json!("file:///p/pom.xml")
+        );
+        session.pending.route(json!({
+            "jsonrpc": "2.0", "id": request["id"], "result": [{ "title": "Add dependency" }]
+        }));
+
+        let answer = session.editor_receives();
+        assert_eq!(answer["id"], json!(4));
+        assert_eq!(titles(&answer["result"]), ["Add dependency", RELOAD]);
+        assert_eq!(
+            answer["result"][1]["command"]["command"],
             json!(RELOAD_COMMAND)
         );
+    }
+
+    #[test]
+    fn a_pom_gets_the_reload_when_the_server_has_no_actions() {
+        let session = Session::start();
+        assert!(session.editor_sends(code_action(4, "file:///p/pom.xml", None)));
+        let request = session.server_receives();
+        session.pending.route(json!({
+            "jsonrpc": "2.0", "id": request["id"],
+            "error": { "code": -32601, "message": "no actions" }
+        }));
+
+        assert_eq!(titles(&session.editor_receives()["result"]), [RELOAD]);
     }
 
     #[test]
