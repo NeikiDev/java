@@ -7,6 +7,17 @@ Logs: `zed: open log` and, for the server, the language server log view
 - [ ] Opening `App.java` starts `intellij` (download ~390 MB on first start)
 - [ ] Maven import finishes, no red squiggles on `import com.google.gson...`
 
+## Server download check
+The server lives in the extension's work folder, `intellij/<version>/server/` (macOS: `~/Library/Application Support/Zed/extensions/work/java/`, Linux: `~/.local/share/zed/extensions/work/java/`, Windows: `%LOCALAPPDATA%\Zed\extensions\work\java\`).
+- [ ] With a server installed before this check existed: rebuild the extension and restart the language server. The old server starts again, nothing is downloaded
+- [ ] Quit Zed, move the `intellij` folder away, open Zed and `App.java`: the status bar shows "Downloading", then the server starts and works. Note how long it took from "Downloading" to the Maven import
+- [ ] Afterwards `intellij/` holds only `<version>/` and `.update_checked`: no `.archive` file and no `.tmp` folder is left
+- [ ] `intellij/<version>/server/bin/intellij-server` and `server/EULA.txt` exist. macOS: `jbr/Contents/Home/legal/java.se/LICENSE` is a normal file with the license text. Linux: `ls -l server/jbr/lib/jexec server/jbr/lib/jspawnhelper` shows both as executable
+- [ ] Debugging `main` still works (needs the bundled Java runtime's executable helpers)
+- [ ] Optional, needs a local change: in `src/intellij.rs`, let `expected_sha256` return `Ok("0".repeat(64))`, rebuild, move `intellij/` away, restart. Expected: the error says the downloaded IntelliJ server "did not match its expected checksum", the server does not start, and `intellij/` holds no `.archive` file, no `.tmp` folder and no `server/` folder. Undo the change
+- [ ] Optional, the same change with an older server still installed: the older server starts, and `zed: open log` shows "Failed to update intellij, falling back to local installation" with the checksum error
+- [ ] `intellij_server_path` pointing to a server folder still starts that server, with no download
+
 ## Editing
 - [ ] Completion on `greeter.` in `App.java` lists `greet`, `shout`
 - [ ] Pick `greet` from that list: `greet(person)` is inserted with `person` selected, type to replace it
