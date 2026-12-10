@@ -1,3 +1,4 @@
+mod agent_tools;
 mod argument_placeholders;
 mod code_generation;
 mod completion_triggers;
@@ -25,6 +26,7 @@ mod query_methods;
 mod related_tests;
 #[cfg(unix)]
 mod server_guard;
+mod server_tools;
 mod spring_data;
 mod spring_properties;
 mod stack_trace_links;
@@ -38,7 +40,7 @@ use proxy_common::{json_walk, log, navigation_cache, output, pending, tcp, user_
 use proxy_common::{lsp_debug, lsp_error, lsp_info, lsp_log, lsp_warn};
 
 use output::Output;
-use proxy_common::contract::{ServerMode, SERVER_MODE_ENV};
+use proxy_common::contract::{ServerMode, AGENT_TOOLS_ARG, SERVER_MODE_ENV};
 use proxy_common::server::Launch;
 
 fn main() {
@@ -49,6 +51,12 @@ fn main() {
     if let Some(group) = server_guard::guard_group_from_env() {
         server_guard::watch(std::io::stdin().lock(), group);
         return;
+    }
+    // Started by Zed as the context server for the AI agent (see
+    // `agent_tools`): MCP on stdio instead of LSP.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some(AGENT_TOOLS_ARG) {
+        agent_tools::main(&args[1..]);
     }
     let output = Output::start();
     log::init(output.clone());

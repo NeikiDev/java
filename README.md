@@ -40,10 +40,10 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | ✅ | `pom.xml`: completion of `groupId`, `artifactId` and `version` from your local Maven repository, and of `${...}` properties |
 | ✅ | Clickable stack traces in the debug console: frames of your code link to the file and line |
 | ✅ | Go to test, and from a test to the class it tests, from the code actions menu |
+| ✅ | IntelliJ's tools for Zed's AI agent (problems of a file, symbol info, search, and if you allow it rename and reformat), as the context server `intellij-tools`, see [IntelliJ tools for the AI agent](docs/intellij.md#intellij-tools-for-the-ai-agent) |
 | ❌ | Refactorings that ask for a choice or for options (Extract method, Change signature, which import), and the list of conflicts before a rename |
 | ❌ | Typing input (`System.in`) into a program started with the debugger |
 | ❌ | Reload the project or clear the caches without restarting the server, and build errors shown in the status bar |
-| ❌ | IntelliJ tools for the AI agent: find usages, refactorings, diagnostics, Spring and the debugger |
 | ❌ | Checksum check of the IntelliJ server download |
 
 ❌ means planned but not built yet, see the [Roadmap](#roadmap). The full list and the reasons are in [docs/intellij.md](docs/intellij.md#what-works-and-what-does-not).
@@ -260,6 +260,8 @@ All of them in one block:
 }
 ```
 
+The tools for Zed's AI agent have settings of their own, under `context_servers.intellij-tools`: see [IntelliJ tools for the AI agent](docs/intellij.md#intellij-tools-for-the-ai-agent).
+
 The server itself is turned on per language, not here: see [step 4](#4-turn-intellij-on) for `Java`, [Spring Boot properties files](docs/intellij.md#spring-boot-properties-files) for `.properties` files and [Maven pom.xml files](docs/intellij.md#maven-pomxml-files) for `pom.xml`.
 
 ## Try it
@@ -287,7 +289,6 @@ In the order we want to build them:
 | Input for debugged programs | `intellij/processInput` sends typed text to the program's `System.in` | Seen |
 | Reload the project, clear caches, build errors | `intellij/reloadWorkspace`, `intellij/workspaceImportStatus` (also asks which build tool to use when a project has more than one) and `intellij/importLog` with a "failed" flag | Partly: import progress is shown, the rest is seen |
 | Missing settings | `intellij.workspace.reloadOnBuildFileSave`, `intellij.bazel.projectview`, `intellij.bazel.build` | Seen |
-| IntelliJ tools for the AI agent | 23 tools reachable through the server. JetBrains' extension also bundles an `ide` command line tool for agents: find symbol, usages, implementations, rename, move file, diagnostics, reformat, Spring beans, endpoints and config keys, and the debugger (stack, variables, evaluate) | Tried: the list of server tools is returned. Would need a bridge to a Zed context server |
 
 ### Ideas
 
@@ -341,6 +342,8 @@ Then point the extension to them, each in its server's settings:
 
 `just proxy-install` builds both and copies them into the extension's folder instead.
 
+The context server for the AI agent (`intellij-tools`) is `intellij-lsp-proxy` too. It does not read `lsp.intellij.settings`: it uses the copy in the extension's folder, or the path in its own `lsp_proxy_path` setting (see [IntelliJ tools for the AI agent](docs/intellij.md#intellij-tools-for-the-ai-agent)).
+
 ## How downloads are checked
 
 | Download | Check |
@@ -361,6 +364,7 @@ This fork is based on [zed-extensions/java](https://github.com/zed-extensions/ja
 - Completion labels that show the package (`List (java.util)`), with rarely wanted types (`java.awt`, JDK internals) sorted last
 - Parameter names as placeholders in methods and constructors picked from the completion list, as JDTLS inserts them, a `;` after `void` methods that end a statement, and items the server lists twice shown once
 - Native binaries downloaded from this repository's releases and checked against SHA-256 checksums
+- The context server `intellij-tools`, which gives Zed's AI agent the tools the IntelliJ server offers to agents
 
 ## Credits
 

@@ -18,6 +18,7 @@
 //! - `log`: `window/logMessage` notifications and the `lsp_*!` macros.
 //! - `server`: starting the server, the stdio threads, stopping it.
 //! - `side_channel`: the extension's requests over loopback HTTP.
+//! - `side_channel_client`: the same requests from a native program.
 //! - `pending`: responses to the proxy's own requests.
 //! - `tcp`: loopback helpers.
 //! - `case_renames`: file renames that only change case, in two steps on a
@@ -52,6 +53,8 @@ pub mod pending;
 pub mod server;
 #[cfg(feature = "runtime")]
 pub mod side_channel;
+#[cfg(feature = "runtime")]
+pub mod side_channel_client;
 #[cfg(feature = "runtime")]
 pub mod tcp;
 #[cfg(feature = "runtime")]

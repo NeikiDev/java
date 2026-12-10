@@ -6,7 +6,7 @@ use std::{
 
 use serde::Deserialize;
 use zed_extension_api::{
-    self as zed, LanguageServerId, Worktree,
+    self as zed, DownloadedFileType, LanguageServerId, Worktree,
     serde_json::{self, Value},
 };
 
@@ -74,6 +74,36 @@ impl NativeBinary {
         Ok(path.to_string_lossy().to_string())
     }
 
+    /// The program the language server already got, without downloading
+    /// it: a locally built copy, else the release binary if it is present
+    /// and matches its checksum.
+    pub fn installed_path(&self) -> zed::Result<String> {
+        let exec = platform_exec_name(self.name);
+        if let Some(path) = native_binary_override(&exec) {
+            return Ok(path.to_string_lossy().to_string());
+        }
+        let release = self.release_file(&extension_release_version(), &exec)?;
+        if !release.path.is_file() {
+            return Err(format!("{} is not downloaded yet", release.label));
+        }
+        verify_file(&release.path, &release.expected, &release.label)?;
+        Ok(release.path.to_string_lossy().to_string())
+    }
+
+    /// Where the program of release `version` goes, and its checksum.
+    fn release_file(&self, version: &str, exec: &str) -> zed::Result<ReleaseFile> {
+        let (asset, file_type) = platform_asset_name(self.name)?;
+        let dir = Path::new(NATIVE_BIN_DIR).join(version);
+        Ok(ReleaseFile {
+            file_type,
+            expected: release_checksum(RELEASE_CHECKSUMS, version, &asset)?,
+            label: format!("{} {version}", self.name),
+            path: dir.join(exec),
+            dir,
+            asset,
+        })
+    }
+
     /// Return the verified release binary, downloading it when it is missing
     /// or does not match its checksum.
     fn install(
@@ -83,11 +113,14 @@ impl NativeBinary {
         language_server_id: &LanguageServerId,
     ) -> zed::Result<PathBuf> {
         let name = self.name;
-        let (asset, file_type) = platform_asset_name(name)?;
-        let expected = release_checksum(RELEASE_CHECKSUMS, version, &asset)?;
-        let label = format!("{name} {version}");
-        let version_dir = Path::new(NATIVE_BIN_DIR).join(version);
-        let bin_path = version_dir.join(exec);
+        let ReleaseFile {
+            asset,
+            file_type,
+            expected,
+            label,
+            dir: version_dir,
+            path: bin_path,
+        } = self.release_file(version, exec)?;
 
         if bin_path.is_file() {
             if verify_file(&bin_path, &expected, &label).is_ok() {
@@ -127,6 +160,16 @@ impl NativeBinary {
 
         Ok(bin_path)
     }
+}
+
+/// The program of one release in the extension's folder.
+struct ReleaseFile {
+    asset: String,
+    file_type: DownloadedFileType,
+    expected: String,
+    label: String,
+    dir: PathBuf,
+    path: PathBuf,
 }
 
 #[derive(Deserialize)]

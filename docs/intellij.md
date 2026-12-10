@@ -19,6 +19,7 @@ This page explains everything about the IntelliJ mode in detail. For a quick set
 - [Spring Data query methods](#spring-data-query-methods)
 - [Maven pom.xml files](#maven-pomxml-files)
 - [Debugging and tests](#debugging-and-tests)
+- [IntelliJ tools for the AI agent](#intellij-tools-for-the-ai-agent)
 - [What works and what does not](#what-works-and-what-does-not)
 - [Resource use](#resource-use)
 - [Troubleshooting](#troubleshooting)
@@ -471,6 +472,60 @@ Hold `cmd` (`ctrl` on Linux) and click the link to open the file at that line.
 - Zed's console does not open plain file names, only URLs, so the link is a `zed://` URL. Zed hands it to the operating system, which passes it to the Zed app registered for `zed://`. With more than one Zed installed (for example Zed and Zed Preview), the file can open in the other one.
 - Not on Windows: a `zed://file` link cannot carry a drive letter path.
 - The server looks up each class once. While it is busy (for example indexing), output waits at most 2 seconds for it, and after 3 failed lookups in a row the links stay off until you start the debugger again. Zed's restart button keeps them off, because it reconnects to the same debug session.
+
+## IntelliJ tools for the AI agent
+
+The server offers tools to AI agents: problems of a file, symbol information, searching the project, and tools that change files or run programs (rename, reformat, run configurations). The extension gives them to Zed's agent as a context server (an MCP server) named `intellij-tools`. JetBrains' extension uses the same tools for its `ide` command line tool.
+
+**Setup**
+
+1. Turn the IntelliJ server on for the project (see [Turning it on](#turning-it-on)) and open a Java file, so the server starts and its proxy is downloaded.
+2. Open the settings of the agent panel. `intellij-tools` is listed under the context servers (MCP servers). It is on by default. If it shows an error or no tools after the first download of the proxy, turn it off and on again, or restart Zed: Zed asks for its command when a project opens, and the context server never downloads the proxy itself.
+3. Ask the agent something the tools answer, for example "Which problems does IntelliJ report in `Greeter.java`?". The agent may ask before it runs a tool, depending on your agent settings.
+
+**Settings**
+
+The context server has its own settings, in your Zed `settings.json`:
+
+```jsonc
+"context_servers": {
+  "intellij-tools": {
+    "settings": {
+      // Offer only the tools that read (the default). false also offers
+      // the tools that change files or run programs.
+      "read_only": true,
+      // A locally built intellij-lsp-proxy instead of the downloaded one.
+      "lsp_proxy_path": "/path/to/intellij-lsp-proxy"
+    }
+  }
+}
+```
+
+`"enabled": false` next to `settings` turns the context server off. Changes apply when the context server restarts (turn it off and on in the agent settings).
+
+**What is offered**
+
+- The tools are listed as the server reports them: their names, descriptions and arguments come from the server, so a server update can add or change tools.
+- With `"read_only": true` only the tools that only read are listed and can be called. The server does not mark which tools change something, so the extension keeps a list of the read-only tool names it knows (`get_file_problems`, `get_symbol_info`, `search_in_files_by_text`, `find_files_by_glob` and others). A tool it does not know counts as one that changes something and is only offered with `"read_only": false`. That includes running terminal commands and run configurations, if the server offers them.
+- Read-only tools are marked as such for the agent (`readOnlyHint`).
+
+**Limits**
+
+- The tools work only while the `intellij` language server runs for the project. Before that, no tools are listed, and a call answers with a message that says to open a Java file with the `intellij` server enabled. Once the server is ready, the list appears by itself within about 10 seconds.
+- One project folder per Zed window: the context server uses the IntelliJ server of the folder Zed starts it in (the folder of the active file, or the first folder). In a window with several folders, the tools of the other folders are not reachable.
+- Very long results are cut off after 100 KB of text, with a note for the agent to ask for less.
+- Results point into libraries with `jar:` links, as the server writes them. Unlike go to definition, they are not turned into files Zed can open.
+- Zed waits 60 seconds for a tool by default (`context_server_timeout` in the settings). The proxy waits up to 5 minutes for the server.
+- Not with remote projects.
+
+**How it works**
+
+```
+Zed's agent ──MCP──> intellij-lsp-proxy --agent-tools ──HTTP──> intellij-lsp-proxy ──LSP──> intellij-server
+                     (context server)                    (side channel of the language server's proxy)
+```
+
+The context server is the same `intellij-lsp-proxy` program, started by Zed with `--agent-tools`, so nothing else is downloaded. It finds the running proxy of the project through the port file in the extension's folder, like the extension does for debugging, and reads it again for every request, so a server that starts later or restarts is found. It proves itself with the proxy's secret and accepts only answers that carry the proxy's reply secret. The proxy passes the requests to the server as `workspace/executeCommand` with the commands `list-mcp-tools` and `run-mcp-tool`.
 
 ## What works and what does not
 

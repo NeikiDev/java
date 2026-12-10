@@ -1,12 +1,12 @@
 //! IntelliJ side-channel requests: the extension's build, test and debug
-//! commands. `start_debug_server` gets the debug relay in front of the
-//! server's debugger.
+//! commands, and the agent tools (`agent_tools`). `start_debug_server` gets
+//! the debug relay in front of the server's debugger.
 
 use serde_json::Value;
 use std::{io::Write, time::Duration};
 
 use crate::stack_trace_links::{Resolve, StackTraceLinks, RESOLVE_COMMAND};
-use proxy_common::contract::ProxyRequest;
+use proxy_common::contract::{ProxyRequest, LIST_AGENT_TOOLS_COMMAND, RUN_AGENT_TOOL_COMMAND};
 use proxy_common::side_channel::{LspChannel, DEFAULT_TIMEOUT};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -15,14 +15,17 @@ const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 const STACK_TRACE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long to wait for the server's answer: commands that wait for a
-/// project import or a build get longer.
-fn timeout_for(request: &ProxyRequest) -> Duration {
+/// project import or a build get longer, and so do agent tools, which may
+/// search the whole project or run a program.
+pub fn timeout_for(request: &ProxyRequest) -> Duration {
     if request.method != "workspace/executeCommand" {
         return DEFAULT_TIMEOUT;
     }
     match request.params["command"].as_str() {
         Some("start_debug_server" | "intellij.jvm.discoverTestsInFile") => STARTUP_TIMEOUT,
+        Some(LIST_AGENT_TOOLS_COMMAND) => STARTUP_TIMEOUT,
         Some("intellij.build" | "intellij.jvm.resolveTestLaunch") => BUILD_TIMEOUT,
+        Some(RUN_AGENT_TOOL_COMMAND) => BUILD_TIMEOUT,
         _ => DEFAULT_TIMEOUT,
     }
 }
@@ -115,5 +118,7 @@ mod tests {
         assert_eq!(timeout_for(&command("start_debug_server")), STARTUP_TIMEOUT);
         assert_eq!(timeout_for(&command("intellij.build")), BUILD_TIMEOUT);
         assert_eq!(timeout_for(&command("intellij.hover")), DEFAULT_TIMEOUT);
+        assert_eq!(timeout_for(&command("list-mcp-tools")), STARTUP_TIMEOUT);
+        assert_eq!(timeout_for(&command("run-mcp-tool")), BUILD_TIMEOUT);
     }
 }
