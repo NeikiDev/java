@@ -108,6 +108,25 @@ Check with `mvn -v` in a terminal inside your project. Zed starts the server wit
 
 The server runs on its own bundled Java runtime, so you do not need a special JDK for the server. Your project still needs a JDK for its own Java version. If the server picks the wrong one, set `intellij.jdkForSymbolResolution`.
 
+For **Bazel** projects the server has two settings of its own, sent at start like in JetBrains' VS Code extension (`bazelSettings` in the initialization options):
+
+- `intellij.bazel.projectview`: the `.bazelproject` file to import with. A relative path starts at the project folder, an absolute one is used as it is, and a leading `~` is your home folder. Without it the server picks one itself. A `project-path` in an `intellij.projects` entry wins over it.
+- `intellij.bazel.build`: `false` runs only loading and analysis (`bazel build --nobuild`) during the import. Default: `true`.
+
+They are not part of a debug configuration: the `intellij_bazel` debug adapter takes the target and Bazel options in its own fields.
+
+### Settings changes while the server runs
+
+The server reads `intellij.buildTool`, `intellij.jdkForSymbolResolution`, `intellij.projects`, `intellij.completion`, `intellij.forkFromWorkspace` and the `intellij.bazel.*` settings once, when it starts. Zed does not restart the server when `lsp.intellij.settings` change; it sends the new workspace configuration instead. The proxy compares the options in it with the ones the server started with and, when they differ, acts on `intellij.workspace.reloadOnBuildFileSave`:
+
+- `"always"` (default): it asks the server to reload the project with the new options (`intellij/reloadWorkspace`, the request JetBrains' VS Code extension sends). The import shows up in the status bar as usual. If the reload fails, Zed shows the server's message.
+- `"prompt"`: Zed shows a message once per change that `editor: restart language server` applies it. The proxy cannot ask a question and wait for the answer, so there is no "Reload" button as in VS Code.
+- `"never"`: nothing happens until the next restart.
+
+Changes to other settings (a theme, a key binding) send the same configuration again and do not reload anything. `intellij.completion` is sent with the reload, but JetBrains says it needs a restart.
+
+The setting's name comes from JetBrains' extension. There it reacts to saving `.vscode/settings.json`, not to saving a build file. According to that extension, the server watches `pom.xml`, `build.gradle` and the other build files itself, and a second reload on their save would import the project twice. So the proxy does not react to build file saves either.
+
 ## Library sources
 
 Go to definition into the JDK or a dependency opens its source code. The proxy extracts the file from the source archive (`src.zip` of the JDK, `*-sources.jar` of a dependency) into a read-only cache in your temp folder (`intellij_library_sources-<uid>/`). Your OS cleans it up.
