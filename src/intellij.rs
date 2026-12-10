@@ -8,6 +8,12 @@
 //! (`JetBrains/intellij-server` on Open VSX), whose `server-bundle.json` pins
 //! the server build it was released with. Archive names follow a fixed
 //! per-platform pattern on `download.jetbrains.com`.
+//!
+//! JetBrains publishes the SHA-256 of every archive next to it
+//! (`<archive>.sha256`). The archive is downloaded as one file, compared with
+//! that hash, and only then unpacked ([`crate::archive`]); an archive that
+//! does not match is deleted. The hash in `server-bundle.json` is not used:
+//! it belongs to the macOS Apple Silicon archive only.
 
 use std::{
     fs,
@@ -18,14 +24,16 @@ use sha2::{Digest, Sha256};
 use zed_extension_api::{
     self as zed, Architecture, DownloadedFileType, LanguageServerId, Os, Worktree,
     current_platform, download_file,
-    http_client::{HttpMethod, HttpRequest, fetch},
+    http_client::{HttpMethod, HttpRequest, RedirectPolicy, fetch},
     make_file_executable,
     serde_json::{self, Value},
 };
 
 use crate::{
+    archive::{ArchiveFormat, unpack},
     config::get_intellij_server_path,
     downloadable::Downloadable,
+    integrity::{parse_checksum_file, verify_file},
     util::{
         create_path_if_not_exists, is_valid_version, promote_staged, staging_path,
         with_download_status,
@@ -93,27 +101,17 @@ impl Downloadable for Intellij {
             return Ok(server_dir);
         }
 
-        let (_, suffix, file_type) = platform_artifacts(current_platform())?;
-        let url = format!("{DOWNLOAD_BASE}/{version}/intellij-server-{version}{suffix}");
+        let archive = ServerArchive::new(version, current_platform())?;
         let staging = staging_path(Path::new(INSTALL_PATH), version)?;
+        // A hidden sibling of the staging directory, so it never ends up in
+        // the install and the pruning helpers leave it alone.
+        let archive_file = staging.with_extension("archive");
         let installed = with_download_status(language_server_id, || {
             create_path_if_not_exists(&version_dir)
                 .map_err(|err| format!("Failed to create IntelliJ server directory: {err}"))?;
-            download_file(&url, &staging.to_string_lossy(), file_type)
-                .map_err(|err| format!("Failed to download IntelliJ server from {url}: {err}"))?;
-
-            // Archives wrap the server in a single top-level directory
-            // (e.g. `intellij-server-2027.1/`); promote it to a stable name.
-            let root = find_server_root(&staging, os)
-                .ok_or("Downloaded IntelliJ server archive did not contain bin/intellij-server")?;
-            // Fix permissions before the install becomes visible as `server/`,
-            // so an interrupted pass is retried by the next download instead
-            // of leaving a half-executable install that `find_local` accepts.
-            if os != Os::Windows {
-                restore_executable_bits(&root)?;
-            }
-            promote_staged(&root, &server_dir, is_complete, "IntelliJ server")
+            install(&archive, &archive_file, &staging, &server_dir, os)
         });
+        let _ = fs::remove_file(&archive_file);
         let _ = fs::remove_dir_all(&staging);
         installed?;
 
@@ -154,23 +152,120 @@ fn hash_prefix(bytes: &[u8]) -> String {
     digest[..EULA_HASH_LEN].to_string()
 }
 
-fn get_json(url: &str) -> zed::Result<Value> {
+/// The server archive of one version for one platform.
+struct ServerArchive {
+    version: String,
+    name: String,
+    format: ArchiveFormat,
+}
+
+impl ServerArchive {
+    fn new(version: &str, platform: (Os, Architecture)) -> zed::Result<Self> {
+        let (_, suffix, format) = platform_artifacts(platform)?;
+        Ok(Self {
+            version: version.to_string(),
+            name: format!("intellij-server-{version}{suffix}"),
+            format,
+        })
+    }
+
+    fn url(&self) -> String {
+        format!("{DOWNLOAD_BASE}/{}/{}", self.version, self.name)
+    }
+
+    fn checksum_url(&self) -> String {
+        format!("{}.sha256", self.url())
+    }
+
+    fn label(&self) -> String {
+        format!("IntelliJ server {}", self.version)
+    }
+}
+
+/// Download `archive` to `archive_file`, check it against its published
+/// SHA-256, unpack it into `staging` and move the server to `server_dir`.
+fn install(
+    archive: &ServerArchive,
+    archive_file: &Path,
+    staging: &Path,
+    server_dir: &Path,
+    os: Os,
+) -> zed::Result<()> {
+    let expected = expected_sha256(archive)?;
+    let url = archive.url();
+    download_file(
+        &url,
+        &archive_file.to_string_lossy(),
+        DownloadedFileType::Uncompressed,
+    )
+    .map_err(|err| format!("Failed to download IntelliJ server from {url}: {err}"))?;
+    let (root, executables) = unpack_verified(archive, archive_file, &expected, staging, os)?;
+    // Fix permissions before the install becomes visible as `server/`,
+    // so an interrupted pass is retried by the next download instead
+    // of leaving a half-executable install that `find_local` accepts.
+    if os != Os::Windows {
+        make_executable(&executables)?;
+        restore_executable_bits(&root)?;
+    }
+    let is_complete = |root: &Path| launcher_path(root, os).is_file();
+    promote_staged(&root, server_dir, is_complete, "IntelliJ server")
+}
+
+/// Check the downloaded `archive_file` against `expected`, unpack it into
+/// `staging` and return the server root with the files to make executable.
+/// The archive file is deleted either way; nothing is unpacked from an
+/// archive that does not match.
+fn unpack_verified(
+    archive: &ServerArchive,
+    archive_file: &Path,
+    expected: &str,
+    staging: &Path,
+    os: Os,
+) -> zed::Result<(PathBuf, Vec<PathBuf>)> {
+    let unpacked = verify_file(archive_file, expected, &archive.label())
+        .and_then(|()| unpack(archive_file, staging, archive.format));
+    let _ = fs::remove_file(archive_file);
+    let executables = unpacked?;
+
+    // Archives wrap the server in a single top-level directory
+    // (e.g. `intellij-server-2027.1/`); promote it to a stable name.
+    let root = find_server_root(staging, os)
+        .ok_or("Downloaded IntelliJ server archive did not contain bin/intellij-server")?;
+    Ok((root, executables))
+}
+
+/// The SHA-256 JetBrains publishes for `archive`.
+fn expected_sha256(archive: &ServerArchive) -> zed::Result<String> {
+    let url = archive.checksum_url();
+    let body = get(&url)
+        .map_err(|err| format!("Failed to download the IntelliJ server checksum: {err}"))?;
+    let text = String::from_utf8(body)
+        .map_err(|_| format!("The IntelliJ server checksum at {url} is not text"))?;
+    parse_checksum_file(&text, &archive.name)
+        .map_err(|err| format!("Unexpected IntelliJ server checksum at {url}: {err}"))
+}
+
+fn get(url: &str) -> zed::Result<Vec<u8>> {
     let response = fetch(
         &HttpRequest::builder()
             .method(HttpMethod::Get)
             .url(url)
+            .redirect_policy(RedirectPolicy::FollowAll)
             .build()?,
     )?;
-    serde_json::from_slice(&response.body)
-        .map_err(|err| format!("Malformed JSON from {url}: {err}"))
+    Ok(response.body)
+}
+
+fn get_json(url: &str) -> zed::Result<Value> {
+    serde_json::from_slice(&get(url)?).map_err(|err| format!("Malformed JSON from {url}: {err}"))
 }
 
 /// Open VSX target, archive suffix and archive format published for each
 /// platform. The macOS `.sit` archives are plain zip files.
 fn platform_artifacts(
     platform: (Os, Architecture),
-) -> zed::Result<(&'static str, &'static str, DownloadedFileType)> {
-    use DownloadedFileType::{GzipTar, Zip};
+) -> zed::Result<(&'static str, &'static str, ArchiveFormat)> {
+    use ArchiveFormat::{GzipTar, Zip};
     Ok(match platform {
         (Os::Mac, Architecture::Aarch64) => ("darwin-arm64", "-aarch64.sit", Zip),
         (Os::Mac, Architecture::X8664) => ("darwin-x64", ".sit", Zip),
@@ -273,13 +368,22 @@ fn restore_executable_bits(server_dir: &Path) -> zed::Result<()> {
             if file_type.is_dir() {
                 pending.push(path);
             } else if file_type.is_file() && (in_bin || is_native_helper(&path)) {
-                make_file_executable(&path.to_string_lossy()).map_err(|err| {
-                    format!("Failed to make {} executable: {err}", path.display())
-                })?;
+                set_executable(&path)?;
             }
         }
     }
     Ok(())
+}
+
+/// Apply the executable bits the archive records (for example the JBR's
+/// `jexec` on Linux), which WASI cannot set while unpacking.
+fn make_executable(paths: &[PathBuf]) -> zed::Result<()> {
+    paths.iter().try_for_each(|path| set_executable(path))
+}
+
+fn set_executable(path: &Path) -> zed::Result<()> {
+    make_file_executable(&path.to_string_lossy())
+        .map_err(|err| format!("Failed to make {} executable: {err}", path.display()))
 }
 
 fn is_native_helper(path: &Path) -> bool {
@@ -312,9 +416,83 @@ mod tests {
             ((Os::Windows, Architecture::X8664), ".win.zip"),
         ];
         for (platform, suffix) in cases {
-            assert_eq!(platform_artifacts(platform).unwrap().1, suffix);
+            let (_, actual, format) = platform_artifacts(platform).unwrap();
+            assert_eq!(actual, suffix);
+            let expected_format = if suffix.ends_with(".tar.gz") {
+                ArchiveFormat::GzipTar
+            } else {
+                ArchiveFormat::Zip
+            };
+            assert_eq!(format, expected_format, "{suffix}");
         }
         assert!(platform_artifacts((Os::Linux, Architecture::X86)).is_err());
+    }
+
+    #[test]
+    fn checksums_are_published_next_to_the_archive() {
+        let archive = ServerArchive::new("271.3588.0", (Os::Linux, Architecture::Aarch64)).unwrap();
+        assert_eq!(archive.name, "intellij-server-271.3588.0-aarch64.tar.gz");
+        assert_eq!(
+            archive.url(),
+            "https://download.jetbrains.com/language-server/intellij-server/271.3588.0/\
+             intellij-server-271.3588.0-aarch64.tar.gz"
+        );
+        assert_eq!(
+            archive.checksum_url(),
+            "https://download.jetbrains.com/language-server/intellij-server/271.3588.0/\
+             intellij-server-271.3588.0-aarch64.tar.gz.sha256"
+        );
+        assert!(ServerArchive::new("271.1", (Os::Windows, Architecture::X86)).is_err());
+    }
+
+    fn write_server_zip(path: &Path) {
+        use std::io::Write;
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let mut zip = ZipWriter::new(fs::File::create(path).unwrap());
+        let options = SimpleFileOptions::default().unix_permissions(0o755);
+        zip.start_file("intellij-server-2027.1/bin/intellij-server", options)
+            .unwrap();
+        zip.write_all(b"launcher").unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn matching_archive_is_unpacked_and_deleted() {
+        let dir = temp_dir("verified");
+        fs::create_dir_all(&dir).unwrap();
+        let archive = ServerArchive::new("271.1", (Os::Mac, Architecture::Aarch64)).unwrap();
+        let archive_file = dir.join("server.archive");
+        write_server_zip(&archive_file);
+        let expected = crate::integrity::sha256_file(&archive_file).unwrap();
+        let staging = dir.join("staging");
+
+        let (root, executables) =
+            unpack_verified(&archive, &archive_file, &expected, &staging, Os::Mac).unwrap();
+
+        assert_eq!(root, staging.join("intellij-server-2027.1"));
+        assert_eq!(executables, [launcher_path(&root, Os::Mac)]);
+        assert!(!archive_file.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mismatching_archive_is_deleted_and_not_unpacked() {
+        let dir = temp_dir("mismatch");
+        fs::create_dir_all(&dir).unwrap();
+        let archive = ServerArchive::new("271.1", (Os::Mac, Architecture::Aarch64)).unwrap();
+        let archive_file = dir.join("server.archive");
+        write_server_zip(&archive_file);
+        let staging = dir.join("staging");
+
+        let err = unpack_verified(&archive, &archive_file, &"0".repeat(64), &staging, Os::Mac)
+            .unwrap_err();
+
+        assert!(err.contains("IntelliJ server 271.1"), "{err}");
+        assert!(err.contains("did not match its expected checksum"), "{err}");
+        assert!(!archive_file.exists());
+        assert!(!staging.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

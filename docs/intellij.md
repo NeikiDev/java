@@ -42,10 +42,27 @@ Zed  ──LSP──>  intellij-lsp-proxy  ──LSP──>  intellij-server
                   └─ relays the debugger and fixes its source paths
 ```
 
-- **intellij-server** is the engine behind JetBrains' "Java and Kotlin by IntelliJ IDEA" extension for VS Code. The extension downloads it directly from `download.jetbrains.com` (about 390 MB, about 1.6 GB unpacked). The version is the one pinned by the latest JetBrains extension on [Open VSX](https://open-vsx.org/extension/JetBrains/intellij-server).
+- **intellij-server** is the engine behind JetBrains' "Java and Kotlin by IntelliJ IDEA" extension for VS Code. The extension downloads it directly from `download.jetbrains.com` (about 390 MB, about 1.6 GB unpacked). The version is the one pinned by the latest JetBrains extension on [Open VSX](https://open-vsx.org/extension/JetBrains/intellij-server). The download is checked before it is used, see [Download check](#download-check).
 - **intellij-lsp-proxy** is a small native program from this repository. It is downloaded from this repository's GitHub releases, or you build it yourself (see [Building the proxy](../README.md#building-the-proxy-yourself)). JDTLS has its own proxy, `java-lsp-proxy`; both share their base in `crates/proxy-common`.
 
 The server is **opt-in**. It only starts when you list `intellij` in `language_servers` and accept the JetBrains User Agreement in the settings.
+
+### Download check
+
+JetBrains publishes the SHA-256 of every server archive next to it on `download.jetbrains.com`, as `<archive>.sha256`. The extension installs a new server version like this:
+
+1. It reads the `.sha256` file over HTTPS. If it is missing or not in the expected format (`<hash> *<archive name>`), nothing is downloaded.
+2. It downloads the archive as one file (about 390 MB).
+3. It computes the archive's SHA-256 and compares it with the published one. If they differ, the archive is deleted, nothing is unpacked and this version is not started. The error says "did not match its expected checksum".
+4. Only then it unpacks the archive (zip on macOS and Windows, `.tar.gz` on Linux). This runs inside the extension, because Zed's own unpacking happens during the download, before the extension could check anything. Entries that would land outside the install folder stop the install. The few symbolic links in the archive (license notices inside the bundled Java runtime) become copies of the files they point to.
+
+The status bar shows "Downloading" for all four steps. Unpacking takes longer than before, see [The first start takes long](#troubleshooting).
+
+What is not checked:
+
+- **Servers installed before this check existed** are kept and still used. Their archive is gone, so they cannot be checked afterwards. The next server version JetBrains publishes is downloaded and checked. To check now, delete the `intellij` folder in the extension's work folder (see [Files on disk](#files-on-disk)) and restart the language server.
+- **A server you point to with `intellij_server_path`** is used as it is.
+- When an update fails its check and an older server version is still installed, the extension starts the older one, as it does for any failed update. The error is then only in Zed's log (`zed: open log`).
 
 ## Turning it on
 
@@ -575,7 +592,13 @@ The proxy turns the server's import notifications into progress ("Importing proj
 The XML extension must be installed, and the server must be listed for the `XML` language (see [Maven pom.xml files](#maven-pomxml-files)). Only artifacts that are already in your local Maven repository are offered.
 
 **The first start takes long**
-The first start downloads about 390 MB and indexes the JDK and your dependencies. Later starts are much faster.
+The first start downloads about 390 MB, checks and unpacks it (see [Download check](#download-check)) and indexes the JDK and your dependencies. Later starts are much faster. Zed runs one request of an extension at a time, so while the server is downloaded and unpacked, other servers of this extension (JDTLS, Gradle) may start only after it.
+
+**"The downloaded IntelliJ server … did not match its expected checksum"**
+The downloaded archive is not the one JetBrains published the SHA-256 for, for example because the download broke off. It was deleted. Run `editor: restart language server` to download it again. If it keeps happening, [open an issue](https://github.com/NeikiDev/java/issues).
+
+**"Failed to download the IntelliJ server checksum" / "Unexpected IntelliJ server checksum"**
+The `.sha256` file next to the archive could not be read, so the archive was not downloaded. Check that `download.jetbrains.com` is reachable (company proxy, firewall). An installed older version keeps working in the meantime.
 
 **Completion shows up later than with other language servers (TypeScript, for example)**
 The time goes to the server, not to the proxy: the proxy adds about 1 ms for a list of 100 suggestions. The server marks every list as incomplete, so Zed asks it again on each key you type and cancels the request it was still waiting for. Each request runs IntelliJ's completion from the start, and the answer comes only when all of it is done. A server like TypeScript's answers once with the whole list, and Zed filters that list while you type. So while you type quickly, the list appears one server answer after your last key. Once it is open, Zed filters it at once and replaces it when the next answer arrives. To see how long the server takes, add `"log": { "lsp": "trace" }` to your Zed settings, type in a Java file and run `zed: open log`: the lines `Took … to receive response to "textDocument/completion"` show the time of each answered request. The times are higher right after the start, while the server still indexes.
@@ -592,4 +615,4 @@ Right after opening a project the server indexes, which uses a lot of CPU for so
 | Indexes | `~/Library/Caches/JetBrains/IntelliJServer/` | about 1 GB for a small Spring project, grows with projects |
 | Library sources cache | `$TMPDIR/intellij_library_sources-<uid>/` | small |
 
-On Linux the extension folder is `~/.local/share/zed/extensions/work/java/`, on Windows `%LOCALAPPDATA%\Zed\extensions\work\java\`. After an update the extension keeps the new and the previous server version and deletes older ones. To free all space, delete the folders above.
+On Linux the extension folder is `~/.local/share/zed/extensions/work/java/`, on Windows `%LOCALAPPDATA%\Zed\extensions\work\java\`. After an update the extension keeps the new and the previous server version and deletes older ones. While a version is installed, its archive (about 400 MB) is kept in a hidden file in the `intellij` folder until it is unpacked, so an install needs about 1.7 GB of free space. To free all space, delete the folders above.
