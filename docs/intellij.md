@@ -18,6 +18,7 @@ This page explains everything about the IntelliJ mode in detail. For a quick set
 - [Spring Boot properties files](#spring-boot-properties-files)
 - [Spring Data query methods](#spring-data-query-methods)
 - [Maven pom.xml files](#maven-pomxml-files)
+- [Reloading the project](#reloading-the-project)
 - [Debugging and tests](#debugging-and-tests)
 - [What works and what does not](#what-works-and-what-does-not)
 - [Resource use](#resource-use)
@@ -399,6 +400,37 @@ The dependencies come from your **local Maven repository** (`~/.m2/repository`, 
 
 Properties inherited from a parent POM (for example the version properties of `spring-boot-starter-parent`) are not offered.
 
+## Reloading the project
+
+The server imports the project with Maven or Gradle when it starts. After you change `pom.xml` or `build.gradle` (a dependency, a plugin, the Java version), it has to import it again. **Reload project** does that without restarting the language server. You find it:
+
+| Where | When |
+|---|---|
+| Code actions menu (`cmd-.` on macOS, `ctrl-.` on Linux and Windows) in `pom.xml` | Always. Needs the server listed for `XML`, see [Maven pom.xml files](#maven-pomxml-files) |
+| Code actions menu on the `package` line of a Java file | Always. This is the place to use after a change to a Gradle file |
+| Code actions menu anywhere in a Java file | After a build file was changed in Zed, and after an import failed, until the next import starts |
+| Message "pom.xml changed. Reload the project to apply the change?" | When you save a `pom.xml` you changed. **Don't ask again** stops the question until the language server restarts |
+| Button on the message about a failed import | Fix the build file, then press it |
+
+The import shows its progress in the status bar, as on start. When the server is done, "Project reloaded." is shown, or "Reloading the project failed" with the server's reason.
+
+- Zed does not send Gradle files (`build.gradle`, `build.gradle.kts`, `settings.gradle`) to the IntelliJ server: it only runs for Java, XML, properties and YAML files. So the proxy does not see a Gradle file change, and the code actions menu of a Gradle file has no reload. Use the `package` line of any Java file.
+- The reload uses the settings the language server was started with. After changing a setting such as `intellij.buildTool`, restart the language server instead.
+
+**Import errors.** When the import fails, the message shows the first error lines of the build output, not only "import failed". Errors that name a line of a build file are also shown as diagnostics (source `Maven`, `Gradle` or `import`) on that line, in the editor and in the diagnostics panel (`cmd-shift-m`). They go away when the next import starts. The proxy recognizes:
+
+- Maven problems in a POM: `'dependencies.dependency.version' for g:a:jar is missing. @ line 20, column 21`, with the POM named in that line or in the `The project ... (/p/pom.xml) has 1 error` line above it
+- Gradle: `Build file '/p/build.gradle' line: 12` (or `Settings file`), with the text under "What went wrong"
+- Kotlin build scripts: `e: file:///p/build.gradle.kts:12:5: Unresolved reference: x`
+
+Errors without a place, such as a dependency that cannot be downloaded, are only in the message and in the log. The whole build output is in the language server log (`dev: open language server logs`, `intellij`), each line starting with `[import]`. Only the last 300 lines of an import are searched for errors.
+
+**Projects with Maven and Gradle.** When a folder has both a `pom.xml` and a Gradle build and `intellij.buildTool` is not set, the server asks which build tool to use, with one button per tool. If you close that question, the import of the folder waits, and the proxy shows "Choose a build tool to start the project import." with a **Choose build tool** button, which makes the server ask again. Until then the code actions menu offers **Choose build tool** in place of **Reload project**. To skip the question for good, set `intellij.buildTool` (see [Settings](../README.md#settings)).
+
+**Clearing the caches** is not offered. JetBrains' VS Code extension does it by stopping the server, deleting its index folder and starting it again; the proxy cannot stop and start the server inside Zed. See [Troubleshooting](#troubleshooting) for the manual way.
+
+How it works: the proxy sends the server `intellij/reloadWorkspace` with the same `initializationOptions` Zed sent at the start, as JetBrains' extension does. Zed has no command for extensions, so the proxy offers it as a code action with a command of its own, and as buttons on its messages (`window/showMessageRequest`). It watches `intellij/importLog` for failures and `intellij/workspaceImportStatus` for folders that wait for a build tool, keeps the last lines of the build output, and sends the errors it finds as diagnostics (`textDocument/publishDiagnostics`).
+
 ## Debugging and tests
 
 The server has its own debugger. This extension exposes it as three debug adapters:
@@ -496,6 +528,7 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 - JPQL: completion of entity fields inside `@Query`
 - `application.properties` and `application.yml`: completion of Spring Boot keys, and go to definition on a key in properties files (see [Spring Boot properties files](#spring-boot-properties-files))
 - Progress of the Maven or Gradle import in the status bar, with the build output in the language server log
+- Reloading the project without a restart, and the errors of a failed import as a message and as diagnostics on the build file (see [Reloading the project](#reloading-the-project))
 - Links in hover documentation to classes without sources open their signature stub
 - `pom.xml`: completion of dependency coordinates from the local Maven repository and of `${...}` properties (see [Maven pom.xml files](#maven-pomxml-files))
 - Lombok: completion, diagnostics and go to definition on generated members, and debugging (see [Lombok](#lombok))
@@ -569,7 +602,21 @@ This is a bug in Zed, not in the extension or the server: Zed does not redraw th
 The server is only used for `.properties` and `.yml` files if you list it for the `Properties` and `YAML` languages too (see [Spring Boot properties files](#spring-boot-properties-files)). Listing it for `Java` is not enough. Add the block, then run `editor: restart language server`.
 
 **The status bar shows nothing while the project imports**
-The proxy turns the server's import notifications into progress ("Importing project"). Older proxies did not. The build tool's output is in the language server log, each line starting with `[import]`. A failed import also shows a message. With several folders the progress stays until the last one is done, also when one of them fails.
+The proxy turns the server's import notifications into progress ("Importing project"). Older proxies did not. The build tool's output is in the language server log, each line starting with `[import]`. A failed import also shows a message with its first error lines and a **Reload project** button. With several folders the progress stays until the last one is done, also when one of them fails.
+
+**A dependency added to `pom.xml` or `build.gradle` is unknown**
+The server has not imported the changed build file yet. Pick **Reload project** from the code actions menu, in `pom.xml` or on the `package` line of a Java file (see [Reloading the project](#reloading-the-project)). Older proxies had no reload; there, run `editor: restart language server`.
+
+**The import waits for a build tool**
+The folder has both Maven and Gradle files. Press **Choose build tool** on the message, or pick it from the code actions menu, and answer the server's question. Or set `intellij.buildTool` and run `editor: restart language server`.
+
+**Clearing the caches**
+If the server keeps showing errors that are not there, or the index seems broken, delete the project's index and let the server build it again. Zed cannot do this while the server runs:
+
+1. Find the index folder: the language server log names it at the start, `Index directory of this project: ...`.
+2. Quit Zed, so the server stops.
+3. Delete that folder. Without that log line, delete the indexes folder from [Files on disk](#files-on-disk); every project is then indexed again.
+4. Open Zed again. The first start indexes the JDK and the dependencies again, which takes some minutes.
 
 **No completion in `pom.xml`**
 The XML extension must be installed, and the server must be listed for the `XML` language (see [Maven pom.xml files](#maven-pomxml-files)). Only artifacts that are already in your local Maven repository are offered.
@@ -592,4 +639,4 @@ Right after opening a project the server indexes, which uses a lot of CPU for so
 | Indexes | `~/Library/Caches/JetBrains/IntelliJServer/` | about 1 GB for a small Spring project, grows with projects |
 | Library sources cache | `$TMPDIR/intellij_library_sources-<uid>/` | small |
 
-On Linux the extension folder is `~/.local/share/zed/extensions/work/java/`, on Windows `%LOCALAPPDATA%\Zed\extensions\work\java\`. After an update the extension keeps the new and the previous server version and deletes older ones. To free all space, delete the folders above.
+On Linux the extension folder is `~/.local/share/zed/extensions/work/java/`, on Windows `%LOCALAPPDATA%\Zed\extensions\work\java\`. After an update the extension keeps the new and the previous server version and deletes older ones. To free all space, delete the folders above. The index folder of one project is named in the language server log (`Index directory of this project: ...`), see [Clearing the caches](#troubleshooting).
