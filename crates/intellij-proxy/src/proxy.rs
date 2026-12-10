@@ -13,6 +13,7 @@ use crate::maven_pom::MavenPom;
 use crate::navigation_cache::{self, Foreign};
 use crate::output::Output;
 use crate::pending::PendingResponses;
+use crate::refactoring_dialogs::{self, RefactoringDialogs};
 #[cfg(unix)]
 use crate::server_guard;
 use crate::spring_properties::SpringProperties;
@@ -23,8 +24,9 @@ use crate::{
 };
 use proxy_common::case_renames;
 use proxy_common::contract::{
-    todo_tags_from_env_value, MethodArguments, ServerMode, DECOMPILED_DIR, LIBRARY_SOURCES_DIR,
-    METHOD_ARGUMENTS_ENV, TODO_TAGS_ENV,
+    interactive_refactorings_from_env_value, todo_tags_from_env_value, MethodArguments, ServerMode,
+    DECOMPILED_DIR, INTERACTIVE_REFACTORINGS_ENV, LIBRARY_SOURCES_DIR, METHOD_ARGUMENTS_ENV,
+    TODO_TAGS_ENV,
 };
 use proxy_common::server::{
     run_editor_input, run_server_output, serve_side_channel, shared_stdin, spawn_server,
@@ -75,6 +77,8 @@ struct StdinContext {
     parentheses: ExistingParentheses,
     /// The completion and resolve requests at the end of a statement.
     semicolons: VoidSemicolons,
+    /// Asks the user what refactorings need to know; `None` when turned off.
+    dialogs: Option<RefactoringDialogs<Box<dyn Write + Send>>>,
 }
 
 struct StdoutContext {
@@ -97,6 +101,8 @@ struct StdoutContext {
     parentheses: ExistingParentheses,
     /// The answers whose `void` methods end a statement.
     semicolons: VoidSemicolons,
+    /// Takes the server's questions to the user; `None` when turned off.
+    dialogs: Option<RefactoringDialogs<Box<dyn Write + Send>>>,
 }
 
 /// Start the IntelliJ server and carry its messages until it or the editor
@@ -164,6 +170,11 @@ pub fn run(launch: Launch, output: Output) {
         lsp_info!("TODO comments reported as diagnostics: {tags:?}");
         java.report_todo_comments(&tags)
     };
+    let dialogs = interactive_refactorings_from_env_value(
+        env::var(INTERACTIVE_REFACTORINGS_ENV).ok().as_deref(),
+    )
+    .then(|| RefactoringDialogs::new(http_channel.clone(), output.clone()));
+    lsp_info!("Refactorings that ask for a choice: {}", dialogs.is_some());
 
     // --- Thread 1: Zed stdin -> server stdin ---
     let stdin_context = StdinContext {
@@ -180,6 +191,7 @@ pub fn run(launch: Launch, output: Output) {
         resolves: (method_arguments == MethodArguments::ParameterNames).then(|| resolves.clone()),
         parentheses: parentheses.clone(),
         semicolons: semicolons.clone(),
+        dialogs: dialogs.clone(),
     };
     // The stdio threads wake the main thread when they end, so it does not
     // have to poll the child to notice a closed transport.
@@ -204,6 +216,7 @@ pub fn run(launch: Launch, output: Output) {
         resolves,
         parentheses,
         semicolons,
+        dialogs,
     };
     let waker = main_thread;
     let output_alive = Arc::clone(&alive);
@@ -261,6 +274,7 @@ fn handle_editor_message(context: &StdinContext, raw: Vec<u8>) -> bool {
     if kept_from_server(context, &raw) {
         return true;
     }
+    let raw = announce_dialogs(context, raw);
     match route_intellij_input(raw) {
         IntellijInput::Forward(raw) => write_to_server(&context.writer, &raw),
         IntellijInput::Respond(response) => {
@@ -271,23 +285,29 @@ fn handle_editor_message(context: &StdinContext, raw: Vec<u8>) -> bool {
     }
 }
 
-/// Whether a raw editor message answers a request of the proxy (to create a
-/// progress, to show a document), which the server must not see.
-fn answers_proxy_request(raw: &[u8]) -> bool {
-    contains_subslice(raw, OWNED_ID_MARKER.as_bytes())
-        && parse_lsp_content(raw).is_some_and(|message| {
-            message.get("method").is_none()
-                && message["id"]
-                    .as_str()
-                    .is_some_and(|id| id.contains(OWNED_ID_MARKER))
-        })
+/// A raw editor message that answers a request of the proxy (to create a
+/// progress, to show a document, to ask the user), which the server must
+/// not see.
+fn proxy_request_answer(raw: &[u8]) -> Option<Value> {
+    if !contains_subslice(raw, OWNED_ID_MARKER.as_bytes()) {
+        return None;
+    }
+    parse_lsp_content(raw).filter(|message| {
+        message.get("method").is_none()
+            && message["id"]
+                .as_str()
+                .is_some_and(|id| id.contains(OWNED_ID_MARKER))
+    })
 }
 
 /// Whether an editor message ends in the proxy, so the server must not see
 /// it. Of a request the server answers, the proxy keeps what it rewrites
 /// the answer with.
 fn kept_from_server(context: &StdinContext, raw: &[u8]) -> bool {
-    if answers_proxy_request(raw) {
+    if let Some(answer) = proxy_request_answer(raw) {
+        if let Some(dialogs) = &context.dialogs {
+            dialogs.answered(answer);
+        }
         return true;
     }
     // Parsed at most once, by the first feature that needs the JSON.
@@ -317,6 +337,22 @@ fn answered_by_proxy(context: &StdinContext, incoming: &Incoming) -> bool {
             .answer_unrequested(incoming, &context.output)
         || spring.is_some_and(|spring| spring.handle(incoming))
         || maven.is_some_and(|maven| maven.handle(incoming))
+}
+
+/// The editor's `initialize` request, with the questions the proxy can ask
+/// the user announced (see [`refactoring_dialogs`]).
+fn announce_dialogs(context: &StdinContext, raw: Vec<u8>) -> Vec<u8> {
+    if context.dialogs.is_none() || !refactoring_dialogs::may_be_initialize(&raw) {
+        return raw;
+    }
+    let Some(mut message) = parse_lsp_content(&raw) else {
+        return raw;
+    };
+    if refactoring_dialogs::announce(&mut message) {
+        encode_lsp(&message).into_bytes()
+    } else {
+        raw
+    }
 }
 
 /// What to do with an editor message.
@@ -374,6 +410,9 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     // disk that ignores case.
     let raw = case_renames::split_in_raw(raw);
     if let Some(route) = route_import_progress(context, &raw) {
+        return route;
+    }
+    if let Some(route) = route_refactoring_dialog(context, &raw) {
         return route;
     }
     // Only the proxy's own requests are tracked here; their ids all carry
@@ -479,6 +518,17 @@ fn route_import_progress(context: &StdoutContext, raw: &[u8]) -> Option<OutputRo
     progress.handle(&message).then_some(OutputRoute::Consumed)
 }
 
+/// The server's questions to the user during a refactoring, which the
+/// proxy asks in its place.
+fn route_refactoring_dialog(context: &StdoutContext, raw: &[u8]) -> Option<OutputRoute> {
+    let dialogs = context.dialogs.as_ref()?;
+    if !refactoring_dialogs::may_concern(raw) {
+        return None;
+    }
+    let message = parse_lsp_content(raw)?;
+    dialogs.handle(message).then_some(OutputRoute::Consumed)
+}
+
 /// The stub source the IntelliJ server generates for a class file
 /// (`workspace/textDocumentContent`, which it offers for `jar:` and `jrt:`).
 fn fetch_class_stub<W: Write>(channel: &LspChannel<W>, uri: &str) -> Option<String> {
@@ -533,6 +583,7 @@ mod tests {
                 resolves: Some(self.resolves.clone()),
                 parentheses: self.parentheses.clone(),
                 semicolons: self.semicolons.clone(),
+                dialogs: None,
             }
         }
 
@@ -547,6 +598,7 @@ mod tests {
                 resolves: self.resolves.clone(),
                 parentheses: self.parentheses.clone(),
                 semicolons: self.semicolons.clone(),
+                dialogs: None,
             }
         }
     }
@@ -598,14 +650,61 @@ mod tests {
     #[test]
     fn only_answers_to_the_proxys_requests_are_held_back() {
         let progress = json!({ "jsonrpc": "2.0", "id": "abc-proxy-progress-1", "result": null });
-        assert!(answers_proxy_request(&frame(&progress)));
+        assert_eq!(proxy_request_answer(&frame(&progress)), Some(progress));
         let shown =
             json!({ "jsonrpc": "2.0", "id": "abc-proxy-show-2", "result": { "success": true } });
-        assert!(answers_proxy_request(&frame(&shown)));
+        assert!(proxy_request_answer(&frame(&shown)).is_some());
         let request = json!({ "jsonrpc": "2.0", "id": 4, "method": "x", "params": "-proxy-" });
-        assert!(!answers_proxy_request(&frame(&request)));
+        assert!(proxy_request_answer(&frame(&request)).is_none());
         let other = json!({ "jsonrpc": "2.0", "id": 4, "result": "-proxy-" });
-        assert!(!answers_proxy_request(&frame(&other)));
+        assert!(proxy_request_answer(&frame(&other)).is_none());
+    }
+
+    #[test]
+    fn refactoring_questions_are_announced_and_taken_from_the_server() {
+        let fixture = RoutingFixture::new();
+        let channel = LspChannel {
+            writer: Arc::clone(&fixture.writer),
+            pending: Arc::clone(&fixture.pending),
+            counter: Arc::new(AtomicU64::new(1)),
+            owned_id_prefix: "abc-proxy-".into(),
+        };
+        let dialogs = RefactoringDialogs::new(channel, Output::start_with_writer(std::io::sink()));
+        let stdin = StdinContext {
+            dialogs: Some(dialogs.clone()),
+            ..fixture.stdin_context()
+        };
+        let initialize = json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "capabilities": {} }
+        });
+        let announced = parse_lsp_content(&announce_dialogs(&stdin, frame(&initialize))).unwrap();
+        assert_eq!(
+            announced["params"]["capabilities"]["experimental"]["actionChooser"],
+            json!(true)
+        );
+        assert_eq!(
+            announce_dialogs(&fixture.stdin_context(), frame(&initialize)),
+            frame(&initialize),
+            "turned off"
+        );
+
+        let question = json!({
+            "jsonrpc": "2.0", "method": "intellij/chooseAction",
+            "params": { "title": "Choose", "entries": [] }
+        });
+        let off = fixture.stdout_context();
+        assert_eq!(
+            route_intellij_output(&off, frame(&question)),
+            OutputRoute::Raw(frame(&question))
+        );
+        let on = StdoutContext {
+            dialogs: Some(dialogs),
+            ..fixture.stdout_context()
+        };
+        assert_eq!(
+            route_intellij_output(&on, frame(&question)),
+            OutputRoute::Consumed
+        );
     }
 
     #[test]

@@ -32,6 +32,19 @@ Logs: `zed: open log` and, for the server, the language server log view
 - [ ] Set `"todo_tags": []` in `lsp.intellij.settings`, restart the server: no tags are reported. Set `"todo_tags": ["HACK"]`: only `HACK` comments are reported
 - [ ] The proxy log (`dev: open language server logs`, `intellij`) shows `TODO comments reported as diagnostics: [...]` at startup
 
+## Refactorings that ask questions
+- [ ] The proxy log (`dev: open language server logs`, `intellij`) shows `Refactorings that ask for a choice: true` at startup
+- [ ] Code action (cmd-.) on `unused` in `App.java` still offers the quick fix, and choosing it changes the code (code actions are computed lazily now)
+- [ ] In `App.main`, type `Date when = null;` without an import. The quick fix to import the class shows a notification "Choose ..." with a button for `java.util.Date` and one for `java.sql.Date` (and maybe more). Click `java.util.Date`: `import java.util.Date;` is added
+- [ ] Same again, but close the notification: nothing changes
+- [ ] Select the two lines in the `for` loop of `App.main`, code actions (cmd-.), "Extract method": a notification lists the options (name, visibility, checkboxes) with OK, Change options and Cancel. OK extracts the method with the name the server chose; `F2` renames it
+- [ ] Undo, extract again, click Change options: each checkbox asks Yes or No, a dropdown (visibility) shows one button per choice, then the list comes back with the new values. OK uses them (for example `public`)
+- [ ] Undo, extract again, click Cancel (or close the notification): nothing changes
+- [ ] Code actions on the name of `Greeter.greet`: "Change signature" (if offered) shows the options notification; Cancel leaves the code as it is
+- [ ] A change with conflicts (for example "Make static" on `Greeter.greet`, which uses the field `salutation`, if the server offers it): a warning lists the conflicts as `Greeter.java:<line>: ...` with Continue and Cancel. Cancel leaves the code, Continue makes the change
+- [ ] Answer slower than 2 minutes on Extract method: note what Zed and the server do (Zed stops waiting after `global_lsp_settings.request_timeout`)
+- [ ] Set `"interactive_refactorings": false` in `lsp.intellij.settings`, restart the server: the log shows `Refactorings that ask for a choice: false`, the quick fix on `unused` still works. Note what the server does for the `Date` import and Extract method without the questions
+
 ## Snippets and new files
 - [ ] In a method, type `sout`: `System.out.println()` is offered
 - [ ] In a class, type `psvm`: a `main` method is offered

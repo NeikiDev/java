@@ -12,6 +12,7 @@ This page explains everything about the IntelliJ mode in detail. For a quick set
 - [Parameter names in completion](#parameter-names-in-completion)
 - [Semicolons after void methods](#semicolons-after-void-methods)
 - [Generating code](#generating-code)
+- [Refactorings that ask questions](#refactorings-that-ask-questions)
 - [Lombok](#lombok)
 - [Javadoc](#javadoc)
 - [TODO comments](#todo-comments)
@@ -39,6 +40,9 @@ Zed  ──LSP──>  intellij-lsp-proxy  ──LSP──>  intellij-server
                   │  missing methods, and that go to a class's tests
                   │  and back
                   ├─ adds TODO comments to the diagnostics
+                  ├─ asks the questions of refactorings (which import,
+                  │  which options, go on despite conflicts?) as
+                  │  notifications
                   └─ relays the debugger and fixes its source paths
 ```
 
@@ -247,6 +251,38 @@ Open the code actions menu (`cmd-.` on macOS, `ctrl-.` on Linux and Windows) any
 - Zed has no "Go to test" command for extensions, so the proxy offers this in the code actions menu. It asks the server (`intellij/relatedTests`) and opens the file with `window/showDocument`.
 - The answer is kept for 10 seconds, also while you type, so a test you just created can take that long to show up.
 - When the editor asks for one kind of action only (for example `source.organizeImports` on save), these actions are not added.
+
+## Refactorings that ask questions
+
+Some of IntelliJ's refactorings and quick fixes need an answer before they change the code: which class to import when several have the same name, the options of Extract method or Change signature, or whether to go on when the change causes conflicts. Zed has no dialogs for language servers, so the proxy asks with Zed's notifications, one button per answer.
+
+| The server asks | You see | Your answer |
+|---|---|---|
+| Pick one action (`intellij/chooseAction`), for example which `List` to import | A notification with the server's title and one button per choice | Click one. Closing the notification does nothing |
+| Go on despite conflicts (`intellij/showConflicts`) | A warning with one line per conflict (`Cart.java:12: ...`) and the server's Continue and Cancel buttons | Continue makes the change. Cancel, or closing the notification, leaves the code as it is |
+| Fill in options (`intellij/editOptions`), for example for Extract method | A notification that lists the options with their values, and the buttons OK (the server's label), Change options and Cancel | See below |
+
+Options:
+
+- OK makes the change with the values shown.
+- Change options asks for each checkbox (Yes or No) and each dropdown (one button per choice) in turn, then lists the options again. Options under a checkbox that is off are skipped, as in IntelliJ IDEA's dialog.
+- Text fields, numbers, lists, tables and selections keep the server's values, since a notification has no text field. This includes the name of a new method and the parameters of Extract method. Rename afterwards with `F2`.
+- When the server rejects a value, it asks again and the notification lists the problem. If the problem is in a text field, only Cancel helps.
+- Cancel, or closing any of these notifications, cancels the refactoring.
+
+Limits:
+
+- Built from the messages of JetBrains' VS Code extension (version 1.0.162). Not tested against the server from Zed yet. If quick fixes or refactorings stop working, set `"interactive_refactorings": false` in `lsp.intellij.settings` and restart the language server.
+- Zed waits for a code action it started at most `global_lsp_settings.request_timeout` seconds (default 120). Answer the questions of that action within this time.
+- After Extract method, IntelliJ IDEA starts renaming the new method, and some fixes copy text to the clipboard. The server asks the editor for that with `intellij/runEditorCommand` and `intellij/copyToClipboard`. A language server cannot do either in Zed, so the proxy does not announce them.
+- JetBrains' extension closes the conflicts question as soon as a file is edited. The proxy does not watch for that. The server compares the files again after your answer and stops the change if they changed.
+
+How it works:
+
+- The server sends these questions only to an editor that announces them. The proxy adds `actionChooser`, `conflictView` and `editOptions` to the experimental client capabilities of the `initialize` request, as JetBrains' extension does.
+- It also sets `lazyIntentions: true` in the initialization options, unless your `initialization_options` set it. With it, the server offers a code action without carrying it out, and carries it out when you choose it in the code actions menu (Zed runs the action's command with `workspace/executeCommand`). Only then can the action ask something.
+- Each question is a `window/showMessageRequest`. The proxy waits for the button you click and sends the server the answer it expects. For a chosen action, the proxy runs its command itself.
+- `"interactive_refactorings": false` turns all of this off. The server then gets Zed's capabilities and initialization options unchanged, as before this feature.
 
 ## Lombok
 
