@@ -472,6 +472,25 @@ Hold `cmd` (`ctrl` on Linux) and click the link to open the file at that line.
 - Not on Windows: a `zed://file` link cannot carry a drive letter path.
 - The server looks up each class once. While it is busy (for example indexing), output waits at most 2 seconds for it, and after 3 failed lookups in a row the links stay off until you start the debugger again. Zed's restart button keeps them off, because it reconnects to the same debug session.
 
+### Input for the program
+
+A program started with the debugger can read from `System.in`, for example with a `Scanner` or a `BufferedReader`. Type the text into the input line at the bottom of the **Console** tab and press `enter`:
+
+- While the program runs (no thread is stopped), every line goes to the program, with a line break at its end. An empty line sends just the line break, for a program that waits for `enter`.
+- While the program is stopped at a breakpoint, the line is evaluated as an expression, as before. To send a line to the program then, start it with `<`, for example `< 42`. The `<` and one space after it are left out. The program reads the line once it runs again. `<` works while the program runs too.
+- Hovers, watches and the variables list never send input.
+
+Zed writes the typed line into the console as `> 42`, followed by an empty `<` line, the empty result of the "evaluation". If the line did not reach the program (for example after the program ended, or in a session attached to a JVM, whose input the debugger does not own), the console shows the server's error instead.
+
+Limits:
+
+- There is no end of input (`ctrl-d`): the server offers no way to close the program's `System.in`, so a loop that reads until the input ends (`while (scanner.hasNextLine())`) never finishes by itself. Stop the session, or let the program end on a word such as `quit`.
+- Input is sent line by line. A program that reads single key presses, or hides a password, gets the whole line only after `enter`.
+- A line typed before the program asks for it is kept in the program's input until it reads it.
+- Not tried with a real server and Zed yet; see `examples/basic/TESTING.md`.
+
+How it works: the IntelliJ server starts the program itself, also with `"console": "integratedTerminal"`, and holds its standard input. JetBrains' VS Code extension sends what is typed in its terminal with the debugger request `intellij/processInput`. Zed's console sends every line as an `evaluate` request (context `repl`), also while the program runs. The debug relay in the proxy follows whether a thread is stopped (from the `stopped` and `continued` events and the answers to continue and step requests) and turns a line meant for the program into `intellij/processInput`. It answers Zed's `evaluate` with the server's answer to that request.
+
 ## What works and what does not
 
 Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](../examples)).

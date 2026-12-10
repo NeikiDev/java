@@ -17,8 +17,10 @@
 //! [`stack_trace_links`]) and colors the text of those events (see
 //! [`console_colors`]), which Zed would otherwise draw in the muted text
 //! color, and renames the placeholder thread the server lists while the
-//! program runs (see [`rename_placeholder_thread`]). Other messages without a
-//! `source` are forwarded byte for byte.
+//! program runs (see [`rename_placeholder_thread`]). Lines typed into the
+//! debug console while the program runs go to its `System.in` (see
+//! [`process_input`]). Other messages without a `source` are forwarded byte
+//! for byte.
 
 use std::{
     io::{self, Write},
@@ -38,7 +40,7 @@ use proxy_common::{
 use serde_json::Value;
 
 use crate::{
-    console_colors, json_walk, library_sources, lsp_info, lsp_warn,
+    console_colors, json_walk, library_sources, lsp_info, lsp_warn, process_input::ProcessInput,
     stack_trace_links::StackTraceLinks, tcp,
 };
 
@@ -211,6 +213,8 @@ struct Session {
     adapter: Mutex<TcpStream>,
     state: Mutex<SessionState>,
     changed: Condvar,
+    /// Console lines for the program's `System.in`.
+    input: Mutex<ProcessInput>,
 }
 
 #[derive(Default)]
@@ -229,6 +233,7 @@ impl Session {
             adapter: Mutex::new(adapter),
             state: Mutex::new(SessionState::default()),
             changed: Condvar::new(),
+            input: Mutex::new(ProcessInput::default()),
         }
     }
 
@@ -402,6 +407,7 @@ fn pump_to_adapter(editor: &TcpStream, session: &Session) -> io::Result<()> {
             ));
         }
         session.editor_request(&raw);
+        let raw = session.input.lock().unwrap().route_to_adapter(raw);
         let out = rewrite_message(raw, Direction::ToAdapter, None);
         session.write_to_adapter(&out)?;
     }
@@ -432,6 +438,7 @@ fn pump_to_editor(
         if !editor_open || answered == Some(true) {
             continue;
         }
+        let raw = session.input.lock().unwrap().route_to_editor(raw);
         let out = rewrite_message(raw, Direction::ToEditor, links);
         if editor
             .write_all(&out)
@@ -1023,6 +1030,81 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "ending sessions waited for a stalled adapter"
         );
+    }
+
+    /// A fake adapter for one session: it reports a stopped thread first if
+    /// asked to, then answers the first request and reports it.
+    fn input_adapter(stopped: bool) -> (u16, mpsc::Receiver<Value>) {
+        use std::io::BufReader;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (requests, received) = mpsc::channel();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            if stopped {
+                let event = json!({ "seq": 1, "type": "event", "event": "stopped",
+                    "body": { "reason": "breakpoint", "threadId": 1, "allThreadsStopped": true } });
+                (&stream).write_all(encode_lsp(&event).as_bytes()).unwrap();
+            }
+            let mut reader = LspReader::new(BufReader::new(&stream));
+            let request = parse_lsp_content(&reader.read_message().unwrap().unwrap()).unwrap();
+            let response = json!({
+                "seq": 2, "type": "response", "request_seq": request["seq"],
+                "command": request["command"], "success": true,
+                "body": { "result": "4", "variablesReference": 0 }
+            });
+            (&stream)
+                .write_all(encode_lsp(&response).as_bytes())
+                .unwrap();
+            requests.send(request).unwrap();
+            let _ = reader.read_message();
+        });
+        (port, received)
+    }
+
+    fn read_message(reader: &mut LspReader<io::BufReader<&TcpStream>>) -> Value {
+        parse_lsp_content(&reader.read_message().unwrap().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn console_lines_go_to_the_program_only_while_it_runs() {
+        let (first, first_requests) = input_adapter(true);
+        let (second, second_requests) = input_adapter(false);
+        let mut second = Some(second);
+        let relay_port = start(
+            first,
+            move || second.take().ok_or(io::Error::other("once")),
+            None,
+        )
+        .unwrap();
+        let repl = json!({ "seq": 5, "type": "request", "command": "evaluate",
+            "arguments": { "expression": "Ada", "context": "repl", "frameId": 1 } });
+
+        // Stopped at a breakpoint: the debugger evaluates the line.
+        let editor = connect_editor(relay_port);
+        let mut reader = LspReader::new(io::BufReader::new(&editor));
+        assert_eq!(read_message(&mut reader)["event"], json!("stopped"));
+        (&editor).write_all(encode_lsp(&repl).as_bytes()).unwrap();
+        let request = first_requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(request, repl);
+        assert_eq!(read_message(&mut reader)["body"]["result"], json!("4"));
+        drop(reader);
+        drop(editor);
+
+        // A restart starts running again: the same line is input.
+        let editor = connect_editor(relay_port);
+        let mut reader = LspReader::new(io::BufReader::new(&editor));
+        (&editor).write_all(encode_lsp(&repl).as_bytes()).unwrap();
+        let request = second_requests
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(request["command"], json!("intellij/processInput"));
+        assert_eq!(request["arguments"], json!({ "text": "Ada\n" }));
+        let response = read_message(&mut reader);
+        assert_eq!(response["command"], json!("evaluate"));
+        assert_eq!(response["request_seq"], json!(5));
+        assert_eq!(response["body"]["result"], json!(""));
     }
 
     #[test]
