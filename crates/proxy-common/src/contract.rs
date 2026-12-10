@@ -135,6 +135,18 @@ impl MethodArguments {
     }
 }
 
+/// Environment variable with `lsp.intellij.settings.interactive_refactorings`:
+/// `false` keeps the IntelliJ proxy from announcing that the editor can pick
+/// an action, fill in options and confirm conflicts. Unset or any other value
+/// means it announces them.
+pub const INTERACTIVE_REFACTORINGS_ENV: &str = "JAVA_LSP_PROXY_INTERACTIVE_REFACTORINGS";
+
+/// Whether an [`INTERACTIVE_REFACTORINGS_ENV`] value turns the refactoring
+/// dialogs on: everything but `false`.
+pub fn interactive_refactorings_from_env_value(value: Option<&str>) -> bool {
+    value != Some("false")
+}
+
 /// Body of an HTTP POST to the proxy's side channel: an LSP request the proxy
 /// forwards to its server (or handles itself), answered with the server's
 /// JSON-RPC response.
@@ -228,6 +240,13 @@ mod tests {
             MethodArguments::ParameterNames
         );
         assert_eq!(MethodArguments::from_setting_value("Off"), None);
+    }
+
+    #[test]
+    fn only_false_turns_the_refactoring_dialogs_off() {
+        assert!(interactive_refactorings_from_env_value(None));
+        assert!(interactive_refactorings_from_env_value(Some("true")));
+        assert!(!interactive_refactorings_from_env_value(Some("false")));
     }
 
     #[test]

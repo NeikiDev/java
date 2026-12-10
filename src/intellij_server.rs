@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 
 use proxy_common::{
     contract::{
-        DECOMPILED_DIR, LIBRARY_SOURCES_DIR, METHOD_ARGUMENTS_ENV, MethodArguments,
-        SERVER_MODE_ENV, ServerMode, TODO_TAGS_ENV, is_valid_todo_tag, todo_tags_env_value,
+        DECOMPILED_DIR, INTERACTIVE_REFACTORINGS_ENV, LIBRARY_SOURCES_DIR, METHOD_ARGUMENTS_ENV,
+        MethodArguments, SERVER_MODE_ENV, ServerMode, TODO_TAGS_ENV, is_valid_todo_tag,
+        todo_tags_env_value,
     },
     zed_file_uri,
 };
@@ -159,6 +160,12 @@ impl LanguageServer for IntellijServer {
             env.push((
                 METHOD_ARGUMENTS_ENV.to_string(),
                 mode.setting_value().to_string(),
+            ));
+        }
+        if let Some(enabled) = interactive_refactorings(&configuration)? {
+            env.push((
+                INTERACTIVE_REFACTORINGS_ENV.to_string(),
+                enabled.to_string(),
             ));
         }
 
@@ -449,6 +456,24 @@ fn method_arguments(configuration: &Option<Value>) -> zed::Result<Option<MethodA
         })
 }
 
+/// `interactive_refactorings`: whether the proxy lets the server ask for a
+/// choice, options or a confirmation. `None` when not set, so the proxy uses
+/// its default.
+fn interactive_refactorings(configuration: &Option<Value>) -> zed::Result<Option<bool>> {
+    let Some(value) = configuration
+        .as_ref()
+        .and_then(|configuration| configuration.get("interactive_refactorings"))
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    value.as_bool().map(Some).ok_or_else(|| {
+        format!(
+            "`lsp.intellij.settings.interactive_refactorings` must be true or false, not {value}"
+        )
+    })
+}
+
 /// Environment the official VS Code extension sets for the server.
 fn launch_env(
     configuration: &Option<Value>,
@@ -699,6 +724,22 @@ mod tests {
             "{error}"
         );
         assert!(method_arguments(&setting(json!(false))).is_err());
+    }
+
+    #[test]
+    fn interactive_refactorings_are_true_or_false() {
+        let setting = |value: Value| Some(json!({ "interactive_refactorings": value }));
+        assert_eq!(interactive_refactorings(&None), Ok(None));
+        assert_eq!(interactive_refactorings(&setting(Value::Null)), Ok(None));
+        assert_eq!(
+            interactive_refactorings(&setting(json!(false))),
+            Ok(Some(false))
+        );
+        assert_eq!(
+            interactive_refactorings(&setting(json!(true))),
+            Ok(Some(true))
+        );
+        assert!(interactive_refactorings(&setting(json!("false"))).is_err());
     }
 
     #[test]
