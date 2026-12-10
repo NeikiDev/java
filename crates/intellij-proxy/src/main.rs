@@ -1,4 +1,5 @@
 mod argument_placeholders;
+mod build_errors;
 mod code_generation;
 mod completion_triggers;
 mod completions;
@@ -20,6 +21,7 @@ mod library_sources;
 mod maven_pom;
 mod method_items;
 mod navigation_links;
+mod project_reload;
 mod proxy;
 mod query_methods;
 mod related_tests;

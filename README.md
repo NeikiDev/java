@@ -42,7 +42,9 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | ✅ | Go to test, and from a test to the class it tests, from the code actions menu |
 | ❌ | Refactorings that ask for a choice or for options (Extract method, Change signature, which import), and the list of conflicts before a rename |
 | ❌ | Typing input (`System.in`) into a program started with the debugger |
-| ❌ | Reload the project or clear the caches without restarting the server, and build errors shown in the status bar |
+| ✅ | "Reload project" after a change to `pom.xml` or `build.gradle`, without restarting the server, from the code actions menu or the message after a failed import |
+| ✅ | A failed import shows its first error lines, and errors with a line number are marked in `pom.xml` or `build.gradle` |
+| ❌ | Clearing the server's caches from Zed (delete the index folder by hand, see [Troubleshooting](docs/intellij.md#troubleshooting)); the server cannot do it while it runs |
 | ❌ | IntelliJ tools for the AI agent: find usages, refactorings, diagnostics, Spring and the debugger |
 | ❌ | Checksum check of the IntelliJ server download |
 
@@ -274,7 +276,7 @@ All of them already switch to IntelliJ in their `.zed/settings.json`. Open one i
 
 ## Roadmap
 
-None of this is built yet. "Seen" means the server or JetBrains' own VS Code extension (version 1.0.162) uses the feature, but it has not been tried from Zed. "Tried" means the command was called and returned useful data.
+Unless its status says otherwise, none of this is built yet. "Seen" means the server or JetBrains' own VS Code extension (version 1.0.162) uses the feature, but it has not been tried from Zed. "Tried" means the command was called and returned useful data.
 
 ### Planned
 
@@ -285,7 +287,7 @@ In the order we want to build them:
 | Refactorings with choices and options | Messages to the editor: pick one action (`intellij/chooseAction`), fill in options (`intellij/editOptions`), show conflicts (`intellij/showConflicts`). The server sends them only to an editor that announces them as experimental capabilities. JetBrains' extension also asks for code actions to be computed lazily (`lazyIntentions`) | Seen. The proxy announces none of them yet, so the server may hold back some refactorings |
 | Checksum of the server download | A `.sha256` file next to every server archive on `download.jetbrains.com`. The hash in Open VSX's `server-bundle.json` is only right for macOS on Apple Silicon | Tried: the files exist for every platform and match JetBrains' extension |
 | Input for debugged programs | `intellij/processInput` sends typed text to the program's `System.in` | Seen |
-| Reload the project, clear caches, build errors | `intellij/reloadWorkspace`, `intellij/workspaceImportStatus` (also asks which build tool to use when a project has more than one) and `intellij/importLog` with a "failed" flag | Partly: import progress is shown, the rest is seen |
+| Reload the project, clear caches, build errors | `intellij/reloadWorkspace`, `intellij/workspaceImportStatus` (also asks which build tool to use when a project has more than one) and `intellij/importLog` with a "failed" flag | Built, not yet tried with the server: reload, error lines and diagnostics, see [Reloading the project](docs/intellij.md#reloading-the-project). Clearing the caches is not possible from the proxy: JetBrains' extension deletes the index folder while the server is stopped |
 | Missing settings | `intellij.workspace.reloadOnBuildFileSave`, `intellij.bazel.projectview`, `intellij.bazel.build` | Seen |
 | IntelliJ tools for the AI agent | 23 tools reachable through the server. JetBrains' extension also bundles an `ide` command line tool for agents: find symbol, usages, implementations, rename, move file, diagnostics, reformat, Spring beans, endpoints and config keys, and the debugger (stack, variables, evaluate) | Tried: the list of server tools is returned. Would need a bridge to a Zed context server |
 
@@ -310,6 +312,7 @@ Want one of these, or something else? [Open an issue](https://github.com/NeikiDe
 |---|---|
 | `Cannot run program "mvn"`, dependencies unknown | Install Maven, then **quit Zed completely** and open it again |
 | `Another language server already uses the instance directory` | Wait a few seconds, then `editor: restart language server` |
+| A dependency added to `pom.xml` is unknown | Pick "Reload project" from the code actions menu, see [Reloading the project](docs/intellij.md#reloading-the-project) |
 | Asks you to set `accept_eula` | Do step 3 and 4 |
 | Starts, but nothing works | Activate your license (step 6) |
 | High CPU or memory use | Normal for some minutes after opening a project (indexing). Set a memory limit with `jvm_args`, see [Resource use](docs/intellij.md#resource-use) |

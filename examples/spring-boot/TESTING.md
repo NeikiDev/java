@@ -67,6 +67,17 @@ Undo each "break it" edit after checking it. Items marked "known gap" are limits
 - [ ] Type `${ja` inside a `<version>`: `java.version` is offered and inserted with the closing `}`
 - [ ] The project's own `<groupId>` at the top offers nothing (expected)
 
+## Reloading the project (`pom.xml`, needs Zed's XML extension)
+- [ ] The language server log shows `Index directory of this project: ...` at the start
+- [ ] Code actions (cmd-.) anywhere in `pom.xml` offer "Reload project". Picking it shows "Importing project" in the status bar, then "Project reloaded."
+- [ ] Add a dependency whose version Spring Boot manages, without `<version>` (for example `com.google.code.gson:gson`), and save: "pom.xml changed. Reload the project to apply the change?" appears. "Reload project" imports again, after that `com.google.gson.Gson` completes in a Java file
+- [ ] Save `pom.xml` again without a change: no question. Change and save again, pick "Don't ask again": no more questions until the server restarts
+- [ ] After editing `pom.xml`, the code actions of a Java file end with "Reload project", until the import starts
+- [ ] Break it: add a dependency without a managed version and without `<version>` (for example `org.example:missing`) and reload. The message says "The project import failed:" with the Maven error lines ("'dependencies.dependency.version' ... is missing"), and has a "Reload project" button. The `<dependency>` line is marked as an error (source `Maven`) and listed in the diagnostics panel (cmd-shift-m)
+- [ ] Still broken: the code actions of any Java file end with "Reload project"
+- [ ] Fix it and press "Reload project" on the message: the import succeeds and the error mark on `pom.xml` is gone
+- [ ] Break it with a typo in a tag (`<dependecy>`): the error is marked on that line too
+
 ## Run and debug
 - [ ] Gutter Debug on `ShopApplication.main` starts the app (log shows Hibernate SQL)
 - [ ] `curl localhost:8080/api/customers` returns Ada and Grace
