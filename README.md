@@ -40,8 +40,8 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | ✅ | `pom.xml`: completion of `groupId`, `artifactId` and `version` from your local Maven repository, and of `${...}` properties |
 | ✅ | Clickable stack traces in the debug console: frames of your code link to the file and line |
 | ✅ | Go to test, and from a test to the class it tests, from the code actions menu |
+| ✅ | Typing input (`System.in`) into a program started with the debugger, in the debug console |
 | ❌ | Refactorings that ask for a choice or for options (Extract method, Change signature, which import), and the list of conflicts before a rename |
-| ❌ | Typing input (`System.in`) into a program started with the debugger |
 | ❌ | Reload the project or clear the caches without restarting the server, and build errors shown in the status bar |
 | ❌ | IntelliJ tools for the AI agent: find usages, refactorings, diagnostics, Spring and the debugger |
 | ❌ | Checksum check of the IntelliJ server download |
@@ -284,7 +284,6 @@ In the order we want to build them:
 |---|---|---|
 | Refactorings with choices and options | Messages to the editor: pick one action (`intellij/chooseAction`), fill in options (`intellij/editOptions`), show conflicts (`intellij/showConflicts`). The server sends them only to an editor that announces them as experimental capabilities. JetBrains' extension also asks for code actions to be computed lazily (`lazyIntentions`) | Seen. The proxy announces none of them yet, so the server may hold back some refactorings |
 | Checksum of the server download | A `.sha256` file next to every server archive on `download.jetbrains.com`. The hash in Open VSX's `server-bundle.json` is only right for macOS on Apple Silicon | Tried: the files exist for every platform and match JetBrains' extension |
-| Input for debugged programs | `intellij/processInput` sends typed text to the program's `System.in` | Seen |
 | Reload the project, clear caches, build errors | `intellij/reloadWorkspace`, `intellij/workspaceImportStatus` (also asks which build tool to use when a project has more than one) and `intellij/importLog` with a "failed" flag | Partly: import progress is shown, the rest is seen |
 | Missing settings | `intellij.workspace.reloadOnBuildFileSave`, `intellij.bazel.projectview`, `intellij.bazel.build` | Seen |
 | IntelliJ tools for the AI agent | 23 tools reachable through the server. JetBrains' extension also bundles an `ide` command line tool for agents: find symbol, usages, implementations, rename, move file, diagnostics, reformat, Spring beans, endpoints and config keys, and the debugger (stack, variables, evaluate) | Tried: the list of server tools is returned. Would need a bridge to a Zed context server |
@@ -357,7 +356,7 @@ This fork is based on [zed-extensions/java](https://github.com/zed-extensions/ja
 
 - The opt-in `intellij` language server: download, license and privacy settings, configuration
 - IntelliJ debug adapters (`intellij_jvm`, `intellij_gradle`, `intellij_bazel`) and gutter debugging of mains and tests
-- A proxy of its own for IntelliJ (`intellij-lsp-proxy`, in `crates/intellij-proxy`), next to the JDTLS proxy, which stays close to upstream. Both share `crates/proxy-common`. The IntelliJ proxy adds: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion, templates for new Java files, code actions that generate getters, setters, constructors, `equals()` and `hashCode()` (leaving out what Lombok writes), Javadoc completion after `/**`, "Add unimplemented methods", go to test, clickable stack traces in the debug console, and file renames when a class rename only changes case
+- A proxy of its own for IntelliJ (`intellij-lsp-proxy`, in `crates/intellij-proxy`), next to the JDTLS proxy, which stays close to upstream. Both share `crates/proxy-common`. The IntelliJ proxy adds: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion, templates for new Java files, code actions that generate getters, setters, constructors, `equals()` and `hashCode()` (leaving out what Lombok writes), Javadoc completion after `/**`, "Add unimplemented methods", go to test, clickable stack traces in the debug console, input for debugged programs, and file renames when a class rename only changes case
 - Completion labels that show the package (`List (java.util)`), with rarely wanted types (`java.awt`, JDK internals) sorted last
 - Parameter names as placeholders in methods and constructors picked from the completion list, as JDTLS inserts them, a `;` after `void` methods that end a statement, and items the server lists twice shown once
 - Native binaries downloaded from this repository's releases and checked against SHA-256 checksums

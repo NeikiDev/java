@@ -20,6 +20,7 @@ mod library_sources;
 mod maven_pom;
 mod method_items;
 mod navigation_links;
+mod process_input;
 mod proxy;
 mod query_methods;
 mod related_tests;
