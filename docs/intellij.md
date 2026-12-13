@@ -430,15 +430,15 @@ The server imports the project with Maven or Gradle when it starts. After you ch
 | Code actions menu (`cmd-.` on macOS, `ctrl-.` on Linux and Windows) in `pom.xml` | Always. Needs the server listed for `XML`, see [Maven pom.xml files](#maven-pomxml-files) |
 | Code actions menu on the `package` line of a Java file | Always. This is the place to use after a change to a Gradle file |
 | Code actions menu anywhere in a Java file | After a build file was changed in Zed, and after an import failed, until the next import starts |
-| Message "pom.xml changed. Reload the project to apply the change?" | When you save a `pom.xml` you changed. **Don't ask again** stops the question until the language server restarts |
+| Message "pom.xml changed. Reload the project to apply the change?" | When you save a `pom.xml` you changed. **Don't ask again** stops the question until the language server restarts. If an import starts before you answer, the server has read the saved file already and the button does nothing |
 | Button on the message about a failed import | Fix the build file, then press it |
 
-The import shows its progress in the status bar, as on start. When the server is done, "Project reloaded." is shown, or "Reloading the project failed" with the server's reason.
+The import shows its progress in the status bar, as on start. When the server is done, "Project reloaded." is shown, or "Reloading the project failed" with the server's reason. If the import itself failed, only the message about the failed import is shown.
 
 - Zed does not send Gradle files (`build.gradle`, `build.gradle.kts`, `settings.gradle`) to the IntelliJ server: it only runs for Java, XML, properties and YAML files. So the proxy does not see a Gradle file change, and the code actions menu of a Gradle file has no reload. Use the `package` line of any Java file.
 - The reload uses the settings the language server was started with. After changing a setting such as `intellij.buildTool`, restart the language server instead.
 
-**Import errors.** When the import fails, the message shows the first error lines of the build output, not only "import failed". Errors that name a line of a build file are also shown as diagnostics (source `Maven`, `Gradle` or `import`) on that line, in the editor and in the diagnostics panel (`cmd-shift-m`). They go away when the next import starts. The proxy recognizes:
+**Import errors.** When the import fails, the message shows the first error lines of the build output as a code block, not only "import failed". When several folders fail in one import, the message is shown for the first one; the others are in the log. Errors that name a line of a build file are also shown as diagnostics (source `Maven`, `Gradle` or `import`) on that line, in the editor and in the diagnostics panel (`cmd-shift-m`). They go away when the next import starts. Only build files (`.xml`, `.gradle`, `.gradle.kts`) inside a folder of the project get diagnostics: the paths come from the build output, so a path outside the project, such as a parent POM elsewhere, is left out. The proxy recognizes:
 
 - Maven problems in a POM: `'dependencies.dependency.version' for g:a:jar is missing. @ line 20, column 21`, with the POM named in that line or in the `The project ... (/p/pom.xml) has 1 error` line above it
 - Gradle: `Build file '/p/build.gradle' line: 12` (or `Settings file`), with the text under "What went wrong"

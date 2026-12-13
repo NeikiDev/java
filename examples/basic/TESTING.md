@@ -17,11 +17,13 @@ The server lives in the extension's work folder, `intellij/<version>/server/` (m
 - [ ] Optional, needs a local change: in `src/intellij.rs`, let `expected_sha256` return `Ok("0".repeat(64))`, rebuild, move `intellij/` away, restart. Expected: the error says the downloaded IntelliJ server "did not match its expected checksum", the server does not start, and `intellij/` holds no `.archive` file, no `.tmp` folder and no `server/` folder, but a hidden `.<hash>.rejected` file. Restart the language server once more: the error now says "was not downloaded again" and nothing is downloaded. Undo the change and delete the `.rejected` file
 - [ ] Optional, the same change with an older server still installed: the older server starts, and `zed: open log` shows "Failed to update intellij, falling back to local installation" with the checksum error
 - [ ] `intellij_server_path` pointing to a server folder still starts that server, with no download
+
 ## Reloading the project
 - [ ] Code actions (cmd-.) on the `package` line of `App.java` offer "Reload project" (last in the list). Picking it shows "Importing project" in the status bar, then "Project reloaded."
 - [ ] Code actions elsewhere in `App.java` do not offer it while the import is fine
-- [ ] Break `pom.xml` outside Zed (remove the `<version>` of the gson dependency), then pick "Reload project" on the `package` line: the message "The project import failed:" shows the Maven error lines and a "Reload project" button. Code actions anywhere in `App.java` now offer "Reload project"
-- [ ] Restore `pom.xml` and press "Reload project" on the message: the import succeeds
+- [ ] Break `pom.xml` outside Zed (remove the `<version>` of the gson dependency), then pick "Reload project" on the `package` line: the message "The project import failed:" shows the Maven error lines as a code block and a "Reload project" button, and no "Project reloaded." follows. `pom.xml` shows the error on the line of the dependency. Code actions anywhere in `App.java` now offer "Reload project"
+- [ ] Restore `pom.xml` and press "Reload project" on the message: the import succeeds and the error in `pom.xml` is gone
+- [ ] Change `pom.xml` in Zed (add a blank line) and save: "pom.xml changed. Reload the project to apply the change?" appears. Note whether "Importing project" shows in the status bar before you answer (then the server imports on its own, and "Reload project" on the question does nothing). Otherwise "Reload project" starts the import
 - [ ] With a Gradle project: add a `build.gradle` error (`implementatio 'x:y:1'`), reload from the `package` line: the message shows Gradle's "What went wrong" text, and opening `build.gradle` shows the error on that line
 - [ ] Add an empty `build.gradle` next to `pom.xml`, without `intellij.buildTool`, and restart the server: the server asks which build tool to use with one button per tool. Close the question: "Choose a build tool to start the project import." appears with "Choose build tool", which asks again. Remove `build.gradle` afterwards
 

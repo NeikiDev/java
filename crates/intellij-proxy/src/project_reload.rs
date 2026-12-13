@@ -15,7 +15,9 @@
 //!   import, after a build file was edited, and while the server waits for
 //!   a build tool.
 //! - On the message about a failed import, and after an edited build file
-//!   was saved (with a button to stop asking).
+//!   was saved (with a button to stop asking). When an import starts while
+//!   that question is still open, the server has read the saved file
+//!   already, and the question's reload button does nothing any more.
 //!
 //! When a folder has both Maven and Gradle files and no build tool is set,
 //! the server asks which one to use and reports the folder as blocked
@@ -30,13 +32,15 @@
 use std::{
     collections::HashSet,
     io::Write,
-    path::Path,
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
 
-use proxy_common::{contains_subslice, parse_lsp_content, side_channel::LspChannel};
+use proxy_common::{
+    contains_subslice, file_uri_to_path, parse_lsp_content, side_channel::LspChannel,
+};
 use serde_json::{json, Value};
 
 use crate::{
@@ -46,6 +50,7 @@ use crate::{
 /// The command of the proxy's code actions. The server does not know it.
 pub const RELOAD_COMMAND: &str = "javaLspProxy.reloadProject";
 const RELOAD_WORKSPACE: &str = "intellij/reloadWorkspace";
+const FOLDERS_CHANGED: &str = "workspace/didChangeWorkspaceFolders";
 /// How long a reload may take. The server answers when the import is done.
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long the server may take for its own code actions in a build file.
@@ -87,6 +92,9 @@ pub struct ProjectReload {
 struct State {
     /// From the editor's `initialize` request.
     initialization_options: Value,
+    /// The folders of the workspace, from `initialize` and the editor's
+    /// changes to them.
+    workspace_roots: Vec<PathBuf>,
     import_failed: bool,
     /// A folder waits for the user to choose its build tool.
     needs_build_tool: bool,
@@ -96,8 +104,15 @@ struct State {
     asks_on_save: AskOnSave,
     /// The ids of the questions the editor has not answered yet.
     open_prompts: HashSet<String>,
-    save_prompt: Option<String>,
+    save_prompt: Option<SavePrompt>,
     reloading: bool,
+}
+
+/// The open question after a build file was saved.
+struct SavePrompt {
+    id: String,
+    /// An import started since it was asked.
+    outdated: bool,
 }
 
 #[derive(Default, PartialEq)]
@@ -119,7 +134,11 @@ impl ProjectReload {
     /// Look at an editor message; returns whether the proxy answers it
     /// itself, so the server must not see it.
     pub fn handle(&self, incoming: &Incoming) -> bool {
-        if incoming.mentions(b"\"initialize\"") && self.remember_options(incoming) {
+        if incoming.mentions(b"\"initialize\"") && self.remember_initialize(incoming) {
+            return false;
+        }
+        if incoming.mentions(FOLDERS_CHANGED.as_bytes()) {
+            self.folders_changed(incoming);
             return false;
         }
         if incoming.mentions(RELOAD_COMMAND.as_bytes()) {
@@ -131,18 +150,51 @@ impl ProjectReload {
         mentions_build_file && self.build_file_message(incoming)
     }
 
-    /// Keep the options of the `initialize` request; returns whether
-    /// `incoming` was it.
-    fn remember_options(&self, incoming: &Incoming) -> bool {
+    /// Keep the options and the folders of the `initialize` request;
+    /// returns whether `incoming` was it.
+    fn remember_initialize(&self, incoming: &Incoming) -> bool {
         let Some(message) = incoming.message() else {
             return false;
         };
         if message["method"] != "initialize" {
             return false;
         }
-        let options = message["params"]["initializationOptions"].clone();
-        self.state.lock().unwrap().initialization_options = options;
+        let params = &message["params"];
+        let mut roots = folder_paths(&params["workspaceFolders"]);
+        roots.extend(params["rootUri"].as_str().and_then(file_uri_to_path));
+        let mut state = self.state.lock().unwrap();
+        state.initialization_options = params["initializationOptions"].clone();
+        state.workspace_roots = roots;
         true
+    }
+
+    /// The editor added or removed folders of the workspace.
+    fn folders_changed(&self, incoming: &Incoming) {
+        let Some(message) = incoming.message() else {
+            return;
+        };
+        if message["method"] != FOLDERS_CHANGED {
+            return;
+        }
+        let event = &message["params"]["event"];
+        let removed = folder_paths(&event["removed"]);
+        let mut state = self.state.lock().unwrap();
+        state.workspace_roots.retain(|root| !removed.contains(root));
+        state.workspace_roots.extend(folder_paths(&event["added"]));
+    }
+
+    /// Whether `path` is inside a folder of the workspace. A path with
+    /// `..` is not followed and counts as outside.
+    pub fn is_in_workspace(&self, path: &Path) -> bool {
+        let leaves_folder = path
+            .components()
+            .any(|component| component == Component::ParentDir);
+        let state = self.state.lock().unwrap();
+        !leaves_folder
+            && state
+                .workspace_roots
+                .iter()
+                .any(|root| path.starts_with(root))
     }
 
     fn run_command(&self, incoming: &Incoming) -> bool {
@@ -191,13 +243,14 @@ impl ProjectReload {
             return false;
         }
         let reload = self.clone();
-        thread::Builder::new()
-            .name("build-file-actions".into())
-            .spawn(move || reload.answer_build_file_actions(&id, params))
-            .is_ok()
+        self.output
+            .respond_from_worker("build-file-actions", id, move || {
+                reload.build_file_action_list(params)
+            })
     }
 
-    fn answer_build_file_actions(&self, id: &Value, params: Value) {
+    /// The server's code actions for `params`, with the reload added.
+    fn build_file_action_list(&self, params: Value) -> Value {
         let response =
             self.channel
                 .send_request("textDocument/codeAction".into(), params, ACTIONS_TIMEOUT);
@@ -208,8 +261,7 @@ impl ProjectReload {
             RELOAD
         };
         actions.push(action(title));
-        self.output
-            .send_value(&json!({ "jsonrpc": "2.0", "id": id, "result": actions }));
+        Value::Array(actions)
     }
 
     /// The reload as a code action in a Java file, on its `package` line or
@@ -244,7 +296,10 @@ impl ProjectReload {
             .unwrap_or("A build file");
         let message = format!("{name} changed. Reload the project to apply the change?");
         let id = self.prompt(INFO, &message, &[RELOAD, DONT_ASK]);
-        self.state.lock().unwrap().save_prompt = Some(id);
+        self.state.lock().unwrap().save_prompt = Some(SavePrompt {
+            id,
+            outdated: false,
+        });
     }
 
     /// The editor answered one of the proxy's requests: act on the button
@@ -259,30 +314,40 @@ impl ProjectReload {
         let Some(id) = message["id"].as_str() else {
             return;
         };
-        let choice = {
+        let (choice, outdated) = {
             let mut state = self.state.lock().unwrap();
             if !state.open_prompts.remove(id) {
                 return;
             }
-            if state.save_prompt.as_deref() == Some(id) {
-                state.save_prompt = None;
-            }
+            let outdated = state
+                .save_prompt
+                .take_if(|prompt| prompt.id == id)
+                .is_some_and(|prompt| prompt.outdated);
             let choice = message.pointer("/result/title").and_then(Value::as_str);
             if choice == Some(DONT_ASK) {
                 state.asks_on_save = AskOnSave::Never;
             }
-            choice.map(str::to_string)
+            (choice.map(str::to_string), outdated)
         };
-        if matches!(choice.as_deref(), Some(RELOAD | CHOOSE_BUILD_TOOL)) {
-            self.reload();
+        if !matches!(choice.as_deref(), Some(RELOAD | CHOOSE_BUILD_TOOL)) {
+            return;
         }
+        if outdated {
+            lsp_info!("No reload: the project was imported again after the build file was saved");
+            return;
+        }
+        self.reload();
     }
 
-    /// Server side: a new import started.
+    /// Server side: a new import started. It reads the build files as they
+    /// are now, so a question about a saved one is answered by it.
     pub fn import_started(&self) {
         let mut state = self.state.lock().unwrap();
         state.import_failed = false;
         state.build_file_edited = false;
+        if let Some(prompt) = &mut state.save_prompt {
+            prompt.outdated = true;
+        }
     }
 
     /// Server side: the import of the whole workspace is done.
@@ -371,8 +436,15 @@ impl ProjectReload {
 
     fn report(&self, response: &Value) {
         let Some(error) = response.get("error") else {
-            self.state.lock().unwrap().build_file_edited = false;
-            self.show(INFO, "Project reloaded.");
+            let import_failed = {
+                let mut state = self.state.lock().unwrap();
+                state.build_file_edited = false;
+                state.import_failed
+            };
+            // A failed import has its own message.
+            if !import_failed {
+                self.show(INFO, "Project reloaded.");
+            }
             return;
         };
         let code = error["code"].as_i64();
@@ -398,6 +470,17 @@ fn action(title: &str) -> Value {
         "title": title,
         "command": { "title": title, "command": RELOAD_COMMAND }
     })
+}
+
+/// The paths of LSP `WorkspaceFolder`s.
+fn folder_paths(folders: &Value) -> Vec<PathBuf> {
+    folders
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|folder| folder["uri"].as_str())
+        .filter_map(file_uri_to_path)
+        .collect()
 }
 
 fn is_build_file(uri: &str) -> bool {
@@ -720,6 +803,65 @@ mod tests {
             [RELOAD, DONT_ASK]
         );
         assert_eq!(received[1]["id"], json!("abc-proxy-prompt-2"));
+    }
+
+    #[test]
+    fn a_save_question_answered_after_the_next_import_does_not_reload() {
+        let session = Session::start();
+        let pom = "file:///p/pom.xml";
+        session.editor_sends(notification("textDocument/didChange", pom));
+        session.editor_sends(notification("textDocument/didSave", pom));
+        session.reload.import_started();
+        session.editor_answers("abc-proxy-prompt-1", Some(RELOAD));
+        assert!(session.to_server.try_recv().is_err());
+
+        // The next question is a new one, and "Don't ask again" still counts
+        // when it is answered late.
+        session.editor_sends(notification("textDocument/didChange", pom));
+        session.editor_sends(notification("textDocument/didSave", pom));
+        session.reload.import_started();
+        session.editor_answers("abc-proxy-prompt-2", Some(DONT_ASK));
+        session.editor_sends(notification("textDocument/didChange", pom));
+        session.editor_sends(notification("textDocument/didSave", pom));
+        assert_eq!(session.editor_received().len(), 2);
+    }
+
+    #[test]
+    fn a_reload_that_ends_in_a_failed_import_is_not_called_reloaded() {
+        let session = Session::start();
+        session.reload.import_finished(true);
+        session.reload.report(&json!({ "result": null }));
+        assert!(session.editor_received().is_empty());
+    }
+
+    #[test]
+    fn the_workspace_is_the_folders_the_editor_names() {
+        let session = Session::start();
+        let inside = |path: &str| session.reload.is_in_workspace(Path::new(path));
+        assert!(!inside("/p/pom.xml"), "no folder is known yet");
+        session.editor_sends(json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {
+                "rootUri": "file:///p",
+                "workspaceFolders": [{ "uri": "file:///q/my%20app", "name": "app" }]
+            }
+        }));
+        assert!(inside("/p/pom.xml"));
+        assert!(inside("/q/my app/sub/build.gradle"));
+        assert!(!inside("/q/pom.xml"));
+        assert!(!inside("/pom.xml"));
+        assert!(!inside("/p/../etc/pom.xml"));
+        assert!(!inside("/px/pom.xml"));
+
+        assert!(!session.editor_sends(json!({
+            "jsonrpc": "2.0", "method": FOLDERS_CHANGED,
+            "params": { "event": {
+                "added": [{ "uri": "file:///r", "name": "r" }],
+                "removed": [{ "uri": "file:///p", "name": "p" }]
+            } }
+        })));
+        assert!(inside("/r/pom.xml"));
+        assert!(!inside("/p/pom.xml"));
     }
 
     #[test]

@@ -19,6 +19,7 @@ mod javadoc;
 mod library_jobs;
 mod library_sources;
 mod maven_pom;
+mod message_text;
 mod method_items;
 mod navigation_links;
 mod process_input;

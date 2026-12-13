@@ -19,10 +19,13 @@
 //! last folder is done: one that fails does not end it for the others.
 //!
 //! A failed import is shown as a message with its first error lines and a
-//! button that reloads the project. The errors that name a line of a build
-//! file ([`crate::build_errors`]) also become diagnostics on that file,
-//! until the next import starts. For that the proxy keeps the last lines of
-//! the build output.
+//! button that reloads the project; when more folders fail in the same
+//! import, only the first one is shown that way. The errors that name a
+//! line of a build file ([`crate::build_errors`]) also become diagnostics
+//! on that file, until the next import starts, when the file is in a folder
+//! of the workspace. For that the proxy keeps the last lines of the build
+//! output. The error lines are the build tool's text, so the message shows
+//! them as a code block.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -39,6 +42,7 @@ use serde_json::{json, Value};
 
 use crate::{
     build_errors,
+    message_text::{code_block, cut},
     output::Output,
     project_reload::{ProjectReload, ERROR},
 };
@@ -212,20 +216,24 @@ impl ImportProgress {
     }
 
     /// The import of a folder failed; the progress ends with the last
-    /// folder.
+    /// folder. The lines kept so far are this folder's, so the next one
+    /// starts without them.
     fn folder_failed(&self, text: &str, tool: Option<&str>) {
-        let (is_last, lines) = {
+        let (is_first, is_last, lines) = {
             let mut state = self.state.lock().unwrap();
+            let is_first = !state.has_failure;
             state.has_failure = true;
             state.importing = state.importing.saturating_sub(1);
-            let lines: Vec<String> = state.recent.iter().cloned().collect();
-            (state.importing == 0, lines)
+            let lines: Vec<String> = state.recent.drain(..).collect();
+            (is_first, state.importing == 0, lines)
         };
         self.publish_errors(&lines, tool.unwrap_or(DEFAULT_SOURCE));
         if is_last {
             self.end();
         }
-        self.show_failure(text, &lines);
+        if is_first {
+            self.show_failure(text, &lines);
+        }
     }
 
     /// End the progress shown, if any: the whole workspace is done.
@@ -253,18 +261,23 @@ impl ImportProgress {
             errors.join("\n")
         };
         let message = format!(
-            "The project import failed: {}\nSee the build output in the server's log \
+            "The project import failed:\n{}\nSee the build output in the server's log \
              (dev: open language server logs).",
-            cut(&cause, MAX_FAILURE_CHARS)
+            code_block(&cut(&cause, MAX_FAILURE_CHARS))
         );
         self.reload.ask_after_failure(&message);
     }
 
-    /// The errors at a line of a build file, as diagnostics on that file.
+    /// The errors at a line of a build file of the workspace, as
+    /// diagnostics on that file.
     fn publish_errors(&self, lines: &[String], source: &str) {
         let mut by_file: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         for error in build_errors::located(lines) {
-            let uri = path_to_file_uri(Path::new(&error.path));
+            let path = Path::new(&error.path);
+            if !self.reload.is_in_workspace(path) {
+                continue;
+            }
+            let uri = path_to_file_uri(path);
             by_file
                 .entry(uri)
                 .or_default()
@@ -306,7 +319,7 @@ fn diagnostic(error: &build_errors::Located, source: &str) -> Value {
     json!({
         "range": {
             "start": { "line": error.line, "character": 0 },
-            "end": { "line": error.line + 1, "character": 0 }
+            "end": { "line": u64::from(error.line) + 1, "character": 0 }
         },
         "severity": ERROR,
         "source": source,
@@ -339,19 +352,11 @@ fn first_line(text: &str) -> &str {
     text.trim().lines().next().unwrap_or_default()
 }
 
-/// `text`, with `…` in place of what comes after `max` characters.
-fn cut(text: &str, max: usize) -> String {
-    match text.char_indices().nth(max) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pending::PendingResponses;
-    use proxy_common::{parse_lsp_content, side_channel::LspChannel, LspReader};
+    use crate::{incoming::Incoming, pending::PendingResponses};
+    use proxy_common::{encode_lsp, parse_lsp_content, side_channel::LspChannel, LspReader};
     use std::{
         io::{self, BufReader, Write},
         sync::{mpsc, Arc},
@@ -392,6 +397,11 @@ mod tests {
             owned_id_prefix: "abc-proxy-".into(),
         };
         let reload = ProjectReload::new(channel, output.clone());
+        let initialize = encode_lsp(&json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": { "rootUri": "file:///p" }
+        }));
+        reload.handle(&Incoming::new(initialize.as_bytes()));
         let progress = ImportProgress::new(output.clone(), "abc-proxy-", reload);
         for notification in notifications {
             assert!(progress.handle(notification));
@@ -536,10 +546,44 @@ mod tests {
         assert_eq!(
             shown["params"]["message"],
             json!(
-                "The project import failed: The project dev.example:basic:1.0 (/p/pom.xml) has 1 error\n\
+                "The project import failed:\n\
+                 ```\n\
+                 The project dev.example:basic:1.0 (/p/pom.xml) has 1 error\n\
                  'dependencies.dependency.version' for g:a:jar is missing. @ line 20, column 21\n\
+                 ```\n\
                  See the build output in the server's log (dev: open language server logs)."
             )
+        );
+    }
+
+    #[test]
+    fn build_files_outside_the_workspace_get_no_diagnostics() {
+        let sent = sent_for(&[
+            import_log("Importing with Maven: /p", Some("started")),
+            import_log(
+                "[ERROR] 'version' is missing. @ /other/pom.xml, line 3, column 1",
+                None,
+            ),
+            import_log(
+                "[ERROR] 'version' is missing. @ /p/../other/pom.xml, line 3, column 1",
+                None,
+            ),
+            import_log("Failed to import Maven project in /p", Some("failed")),
+        ]);
+        assert!(!methods(&sent).contains(&"textDocument/publishDiagnostics".to_string()));
+    }
+
+    #[test]
+    fn build_output_cannot_format_the_message() {
+        let sent = sent_for(&[
+            import_log("Importing with Maven: /p", Some("started")),
+            import_log("[ERROR] ``` [fix it](http://example.invalid)", None),
+            import_log("Failed to import Maven project in /p", Some("failed")),
+        ]);
+        let shown = sent.last().unwrap()["params"]["message"].as_str().unwrap();
+        assert!(
+            shown.contains("```\n''' [fix it](http://example.invalid)\n```"),
+            "{shown}"
         );
     }
 
@@ -590,6 +634,41 @@ mod tests {
     }
 
     #[test]
+    fn only_the_first_failed_folder_of_an_import_is_asked_about() {
+        let sent = sent_for(&[
+            import_log("Importing with Maven: /p/a", Some("started")),
+            import_log("Importing with Maven: /p/b", Some("started")),
+            import_log(
+                "[ERROR] 'version' is missing. @ /p/a/pom.xml, line 3, column 1",
+                None,
+            ),
+            import_log("Failed to import Maven project in /p/a", Some("failed")),
+            import_log(
+                "[ERROR] 'groupId' is missing. @ /p/b/pom.xml, line 4, column 1",
+                None,
+            ),
+            import_log("Failed to import Maven project in /p/b", Some("failed")),
+        ]);
+        let asked: Vec<&Value> = sent
+            .iter()
+            .filter(|message| message["method"] == "window/showMessageRequest")
+            .collect();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0]["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("'version' is missing."));
+        // Each folder's errors are its own: the second one's diagnostics do
+        // not repeat the first one's.
+        let published: Vec<&str> = sent
+            .iter()
+            .filter(|message| message["method"] == "textDocument/publishDiagnostics")
+            .map(|message| message["params"]["uri"].as_str().unwrap())
+            .collect();
+        assert_eq!(published, ["file:///p/a/pom.xml", "file:///p/b/pom.xml"]);
+    }
+
+    #[test]
     fn the_next_import_starts_a_progress_of_its_own() {
         let sent = sent_for(&[
             import_log("Importing with Maven: /p", Some("started")),
@@ -620,7 +699,7 @@ mod tests {
         let shown = sent.last().unwrap()["params"]["message"].as_str().unwrap();
         assert!(
             shown.starts_with(
-                "The project import failed: Failed to import Maven project in /p:\nSee"
+                "The project import failed:\n```\nFailed to import Maven project in /p:\n```\nSee"
             ),
             "{shown}"
         );
@@ -637,7 +716,7 @@ mod tests {
         let sent = sent_for(&[import_log("Importing", Some("started")), failure]);
         let shown = sent.last().unwrap()["params"]["message"].as_str().unwrap();
         assert!(shown.chars().count() < MAX_FAILURE_CHARS + 200, "{shown}");
-        assert!(shown.contains("…\nSee the build output"), "{shown}");
+        assert!(shown.contains("…\n```\nSee the build output"), "{shown}");
     }
 
     #[test]
