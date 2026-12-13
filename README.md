@@ -347,7 +347,7 @@ Then point the extension to them, each in its server's settings:
 | IntelliJ server | Over HTTPS, the version that JetBrains' newest extension on Open VSX pins. The version name is checked before it is used in a path or URL. The archive's SHA-256 must match the `.sha256` file JetBrains publishes next to it before it is unpacked. Servers installed before this check are kept as they are, see [Download check](docs/intellij.md#download-check) |
 | JDTLS, Lombok, JDK, java-debug, Java Test Runner, Gradle Language Server | Downloaded over HTTPS as in upstream, without a checksum |
 
-A download that does not match its checksum is deleted and not started. Restarting the language server downloads it again. A path you set yourself (`lsp_proxy_path`, `intellij_server_path` and others) is used as it is.
+A download that does not match its checksum is deleted and not started. Restarting the language server downloads it again (the IntelliJ server after an hour at the earliest). A path you set yourself (`lsp_proxy_path`, `intellij_server_path` and others) is used as it is.
 
 ## Changes compared to upstream
 

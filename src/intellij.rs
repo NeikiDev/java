@@ -12,19 +12,24 @@
 //! JetBrains publishes the SHA-256 of every archive next to it
 //! (`<archive>.sha256`). The archive is downloaded as one file, compared with
 //! that hash, and only then unpacked ([`crate::archive`]); an archive that
-//! does not match is deleted. The hash in `server-bundle.json` is not used:
-//! it belongs to the macOS Apple Silicon archive only.
+//! does not match is deleted, and that version is not downloaded again for
+//! an hour. The hash in `server-bundle.json` is not used: it belongs to the
+//! macOS Apple Silicon archive only. The `.sha256` file comes from the same
+//! host as the archive (which redirects to a CDN), so the check catches a
+//! damaged or swapped download, not a compromised `download.jetbrains.com`.
 
 use std::{
-    fs,
+    fs::{self, File},
+    io::Seek,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use sha2::{Digest, Sha256};
 use zed_extension_api::{
     self as zed, Architecture, DownloadedFileType, LanguageServerId, Os, Worktree,
     current_platform, download_file,
-    http_client::{HttpMethod, HttpRequest, RedirectPolicy, fetch},
+    http_client::{HttpMethod, HttpRequest, fetch},
     make_file_executable,
     serde_json::{self, Value},
 };
@@ -33,7 +38,7 @@ use crate::{
     archive::{ArchiveFormat, unpack},
     config::get_intellij_server_path,
     downloadable::Downloadable,
-    integrity::{parse_checksum_file, verify_file},
+    integrity::{mismatch_message, parse_checksum_file, sha256_reader},
     util::{
         create_path_if_not_exists, is_valid_version, promote_staged, staging_path,
         with_download_status,
@@ -47,6 +52,12 @@ const OPEN_VSX_EXTENSION: &str = "JetBrains/intellij-server";
 const DOWNLOAD_BASE: &str = "https://download.jetbrains.com/language-server/intellij-server";
 /// Number of hex characters of the EULA's SHA-256 the server expects in `--eula`.
 const EULA_HASH_LEN: usize = 16;
+/// How long a version is not downloaded again after its archive failed the
+/// check against the same published hash.
+const REJECTED_RETRY_SECONDS: u64 = 60 * 60;
+/// How old a staging directory or archive file must be to count as left
+/// behind by an install that was cut off, for example because Zed quit.
+const STALE_STAGING_SECONDS: u64 = 24 * 60 * 60;
 
 pub struct Intellij;
 
@@ -96,11 +107,11 @@ impl Downloadable for Intellij {
         let server_dir = version_dir.join(SERVER_DIR);
         let os = current_platform().0;
 
-        let is_complete = |root: &Path| launcher_path(root, os).is_file();
-        if is_complete(&server_dir) {
+        if has_launcher(os)(&server_dir) {
             return Ok(server_dir);
         }
 
+        remove_stale_staging(Path::new(INSTALL_PATH), unix_seconds());
         let archive = ServerArchive::new(version, current_platform())?;
         let staging = staging_path(Path::new(INSTALL_PATH), version)?;
         // A hidden sibling of the staging directory, so it never ends up in
@@ -126,6 +137,11 @@ impl Downloadable for Intellij {
     ) -> Option<String> {
         get_intellij_server_path(configuration, worktree)
     }
+}
+
+/// Whether a server root holds the launcher, which marks a complete install.
+fn has_launcher(os: Os) -> impl Fn(&Path) -> bool {
+    move |root| launcher_path(root, os).is_file()
 }
 
 /// Path of the server launcher inside a server root.
@@ -192,6 +208,14 @@ fn install(
     os: Os,
 ) -> zed::Result<()> {
     let expected = expected_sha256(archive)?;
+    let rejected = rejected_marker(&archive.version);
+    if recently_rejected(&rejected, &expected, unix_seconds()) {
+        return Err(format!(
+            "The {} was not downloaded again: its last download did not match its expected \
+             checksum less than an hour ago. If this keeps happening, please open an issue.",
+            archive.label()
+        ));
+    }
     let url = archive.url();
     download_file(
         &url,
@@ -199,7 +223,11 @@ fn install(
         DownloadedFileType::Uncompressed,
     )
     .map_err(|err| format!("Failed to download IntelliJ server from {url}: {err}"))?;
-    let (root, executables) = unpack_verified(archive, archive_file, &expected, staging, os)?;
+    let Some((root, executables)) = unpack_verified(archive, archive_file, &expected, staging, os)?
+    else {
+        record_rejected(&rejected, &expected, unix_seconds());
+        return Err(mismatch_message(&archive.label()));
+    };
     // Fix permissions before the install becomes visible as `server/`,
     // so an interrupted pass is retried by the next download instead
     // of leaving a half-executable install that `find_local` accepts.
@@ -207,31 +235,55 @@ fn install(
         make_executable(&executables)?;
         restore_executable_bits(&root)?;
     }
-    let is_complete = |root: &Path| launcher_path(root, os).is_file();
-    promote_staged(&root, server_dir, is_complete, "IntelliJ server")
+    promote_staged(&root, server_dir, has_launcher(os), "IntelliJ server")?;
+    let _ = fs::remove_file(rejected);
+    Ok(())
 }
 
 /// Check the downloaded `archive_file` against `expected`, unpack it into
-/// `staging` and return the server root with the files to make executable.
-/// The archive file is deleted either way; nothing is unpacked from an
-/// archive that does not match.
+/// `staging` and return the server root with the files to make executable,
+/// or `None` when the archive does not match. The archive file is deleted
+/// either way; nothing is unpacked from an archive that does not match.
 fn unpack_verified(
     archive: &ServerArchive,
     archive_file: &Path,
     expected: &str,
     staging: &Path,
     os: Os,
-) -> zed::Result<(PathBuf, Vec<PathBuf>)> {
-    let unpacked = verify_file(archive_file, expected, &archive.label())
-        .and_then(|()| unpack(archive_file, staging, archive.format));
+) -> zed::Result<Option<(PathBuf, Vec<PathBuf>)>> {
+    let unpacked = unpack_if_matching(archive, archive_file, expected, staging);
     let _ = fs::remove_file(archive_file);
-    let executables = unpacked?;
+    let Some(executables) = unpacked? else {
+        return Ok(None);
+    };
 
     // Archives wrap the server in a single top-level directory
     // (e.g. `intellij-server-2027.1/`); promote it to a stable name.
     let root = find_server_root(staging, os)
         .ok_or("Downloaded IntelliJ server archive did not contain bin/intellij-server")?;
-    Ok((root, executables))
+    Ok(Some((root, executables)))
+}
+
+/// Unpack `archive_file` into `staging` when its SHA-256 is `expected`. The
+/// file is opened once, so the bytes that are unpacked are the bytes that
+/// were checked, whatever happens to the name in between.
+fn unpack_if_matching(
+    archive: &ServerArchive,
+    archive_file: &Path,
+    expected: &str,
+    staging: &Path,
+) -> zed::Result<Option<Vec<PathBuf>>> {
+    let label = archive.label();
+    let check_failed = |err: std::io::Error| format!("Failed to check {label}: {err}");
+    let mut file = File::open(archive_file).map_err(check_failed)?;
+    let actual = sha256_reader(&mut file).map_err(check_failed)?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Ok(None);
+    }
+    file.rewind().map_err(check_failed)?;
+    unpack(file, staging, archive.format)
+        .map(Some)
+        .map_err(|err| format!("Failed to unpack {label}: {err}"))
 }
 
 /// The SHA-256 JetBrains publishes for `archive`.
@@ -245,12 +297,92 @@ fn expected_sha256(archive: &ServerArchive) -> zed::Result<String> {
         .map_err(|err| format!("Unexpected IntelliJ server checksum at {url}: {err}"))
 }
 
+/// Where a failed check of `version` is recorded. Hidden, so the pruning
+/// helpers leave it alone.
+fn rejected_marker(version: &str) -> PathBuf {
+    let version_hash = proxy_common::contract::sha1_hex(version);
+    Path::new(INSTALL_PATH).join(format!(".{version_hash}.rejected"))
+}
+
+/// Note that the archive published with the hash `expected` failed its check.
+fn record_rejected(marker: &Path, expected: &str, now_seconds: u64) {
+    if let Err(err) = fs::write(marker, format!("{expected} {now_seconds}")) {
+        println!("Failed to record the failed IntelliJ server check: {err}");
+    }
+}
+
+/// Whether the archive published with the hash `expected` failed its check
+/// less than an hour ago. A new published hash is tried at once.
+fn recently_rejected(marker: &Path, expected: &str, now_seconds: u64) -> bool {
+    let Ok(record) = fs::read_to_string(marker) else {
+        return false;
+    };
+    let mut fields = record.split_whitespace();
+    let same_hash = fields.next() == Some(expected);
+    let age = fields
+        .next()
+        .and_then(|recorded| recorded.parse::<u64>().ok())
+        .and_then(|recorded| now_seconds.checked_sub(recorded));
+    same_hash && age.is_some_and(|age| age < REJECTED_RETRY_SECONDS)
+}
+
+/// Delete staging directories and archive files that an interrupted install
+/// left in `install_path`. Their names carry the time they were created
+/// (see [`staging_path`]), so a running install of another window is left
+/// alone.
+fn remove_stale_staging(install_path: &Path, now_seconds: u64) {
+    let Ok(entries) = fs::read_dir(install_path) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let stale = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| is_stale_staging(name, now_seconds));
+        if !stale {
+            continue;
+        }
+        let path = entry.path();
+        let removed = if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        if let Err(err) = removed {
+            println!("Failed to remove {}: {err}", path.display());
+        }
+    }
+}
+
+/// Whether `name` is a staging name (`.<hash>.<nanoseconds>.<attempt>.tmp`
+/// or the same with `.archive`) created more than a day ago.
+fn is_stale_staging(name: &str, now_seconds: u64) -> bool {
+    let fields: Vec<&str> = name.split('.').collect();
+    let ["", _version_hash, created, _attempt, "tmp" | "archive"] = fields[..] else {
+        return false;
+    };
+    created
+        .parse::<u128>()
+        .ok()
+        .and_then(|nanoseconds| u64::try_from(nanoseconds / 1_000_000_000).ok())
+        .and_then(|created| now_seconds.checked_sub(created))
+        .is_some_and(|age| age >= STALE_STAGING_SECONDS)
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// A GET that does not follow redirects. The checksum must come from
+/// `download.jetbrains.com` itself: if a redirect could send the request
+/// elsewhere, whoever serves the archive could serve its hash too.
 fn get(url: &str) -> zed::Result<Vec<u8>> {
     let response = fetch(
         &HttpRequest::builder()
             .method(HttpMethod::Get)
             .url(url)
-            .redirect_policy(RedirectPolicy::FollowAll)
             .build()?,
     )?;
     Ok(response.body)
@@ -468,7 +600,9 @@ mod tests {
         let staging = dir.join("staging");
 
         let (root, executables) =
-            unpack_verified(&archive, &archive_file, &expected, &staging, Os::Mac).unwrap();
+            unpack_verified(&archive, &archive_file, &expected, &staging, Os::Mac)
+                .unwrap()
+                .unwrap();
 
         assert_eq!(root, staging.join("intellij-server-2027.1"));
         assert_eq!(executables, [launcher_path(&root, Os::Mac)]);
@@ -485,14 +619,78 @@ mod tests {
         write_server_zip(&archive_file);
         let staging = dir.join("staging");
 
-        let err = unpack_verified(&archive, &archive_file, &"0".repeat(64), &staging, Os::Mac)
-            .unwrap_err();
+        let unpacked =
+            unpack_verified(&archive, &archive_file, &"0".repeat(64), &staging, Os::Mac).unwrap();
 
-        assert!(err.contains("IntelliJ server 271.1"), "{err}");
-        assert!(err.contains("did not match its expected checksum"), "{err}");
+        assert!(unpacked.is_none());
         assert!(!archive_file.exists());
         assert!(!staging.exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_check_is_not_repeated_for_an_hour() {
+        let dir = temp_dir("rejected");
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join(".version.rejected");
+        let expected = "a".repeat(64);
+        assert!(!recently_rejected(&marker, &expected, 1_000));
+
+        record_rejected(&marker, &expected, 1_000);
+
+        assert!(recently_rejected(&marker, &expected, 1_000));
+        assert!(recently_rejected(
+            &marker,
+            &expected,
+            1_000 + REJECTED_RETRY_SECONDS - 1
+        ));
+        assert!(!recently_rejected(
+            &marker,
+            &expected,
+            1_000 + REJECTED_RETRY_SECONDS
+        ));
+        // A new published hash, or a clock that went back, is tried at once.
+        assert!(!recently_rejected(&marker, &"b".repeat(64), 1_000));
+        assert!(!recently_rejected(&marker, &expected, 999));
+        fs::write(&marker, "not a record").unwrap();
+        assert!(!recently_rejected(&marker, &expected, 1_000));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_old_staging_leftovers_are_removed() {
+        let install = temp_dir("stale");
+        let day = STALE_STAGING_SECONDS;
+        let now = 10 * day;
+        let nanoseconds = |seconds: u64| u128::from(seconds) * 1_000_000_000;
+        let old = nanoseconds(now - day);
+        let fresh = nanoseconds(now - day + 1);
+        fs::create_dir_all(install.join(format!(".abc.{old}.0.tmp/server"))).unwrap();
+        fs::create_dir_all(install.join(format!(".abc.{fresh}.0.tmp"))).unwrap();
+        fs::write(install.join(format!(".abc.{old}.0.archive")), "x").unwrap();
+        fs::write(install.join(format!(".abc.{fresh}.1.archive")), "x").unwrap();
+        fs::write(install.join(".update_checked"), "x").unwrap();
+        fs::write(install.join(".abc.rejected"), "x").unwrap();
+        make_server(&install.join("271.1.0").join(SERVER_DIR));
+
+        remove_stale_staging(&install, now);
+
+        let mut left: Vec<_> = fs::read_dir(&install)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                format!(".abc.{fresh}.0.tmp"),
+                format!(".abc.{fresh}.1.archive"),
+                ".abc.rejected".to_string(),
+                ".update_checked".to_string(),
+                "271.1.0".to_string(),
+            ]
+        );
+        fs::remove_dir_all(install).unwrap();
     }
 
     #[test]

@@ -32,22 +32,23 @@ pub enum ArchiveFormat {
     GzipTar,
 }
 
-/// Unpack `archive` into `destination` and return the unpacked files the
-/// archive marks executable.
+/// A link target is a short relative path; anything longer is not read.
+const MAX_LINK_TARGET_BYTES: u64 = 4096;
+
+/// Unpack the open `archive` into `destination` and return the unpacked
+/// files the archive marks executable. It takes the open file, not a path,
+/// so a caller that checked the file's hash unpacks the bytes it checked.
 pub fn unpack(
-    archive: &Path,
+    archive: File,
     destination: &Path,
     format: ArchiveFormat,
 ) -> Result<Vec<PathBuf>, String> {
-    let file = File::open(archive)
-        .map_err(|err| format!("Failed to open {}: {err}", archive.display()))?;
-    let reader = BufReader::with_capacity(BUFFER_SIZE, file);
+    let reader = BufReader::with_capacity(BUFFER_SIZE, archive);
     let mut unpacked = Unpacked::new(destination);
     match format {
         ArchiveFormat::Zip => unpack_zip(reader, &mut unpacked),
         ArchiveFormat::GzipTar => unpack_tar_gz(reader, &mut unpacked),
-    }
-    .map_err(|err| format!("Failed to unpack {}: {err}", archive.display()))?;
+    }?;
     unpacked.copy_link_targets()?;
     Ok(unpacked.executables)
 }
@@ -62,7 +63,8 @@ fn unpack_zip(reader: BufReader<File>, unpacked: &mut Unpacked) -> Result<(), St
             EntryKind::Directory
         } else if entry.is_symlink() {
             let mut target = String::new();
-            entry
+            (&mut entry)
+                .take(MAX_LINK_TARGET_BYTES)
                 .read_to_string(&mut target)
                 .map_err(|err| format!("{name}: {err}"))?;
             EntryKind::Symlink(target)
@@ -163,11 +165,14 @@ impl Unpacked {
     fn copy_link_targets(&self) -> Result<(), String> {
         for (link, target) in &self.links {
             let source = link_source(link, target).map(|source| self.destination.join(source));
-            let Some(source) = source.filter(|source| source.is_file()) else {
+            let copy = self.destination.join(link);
+            // A link to itself has nothing to copy, and copying a file onto
+            // itself would empty it.
+            let source = source.filter(|source| source.is_file() && *source != copy);
+            let Some(source) = source else {
                 println!("Left out link {} to {target}", link.display());
                 continue;
             };
-            let copy = self.destination.join(link);
             if let Some(parent) = copy.parent() {
                 create_dir(parent)?;
             }
@@ -249,6 +254,15 @@ mod tests {
         dir
     }
 
+    fn unpack_path(
+        archive: &Path,
+        destination: &Path,
+        format: ArchiveFormat,
+    ) -> Result<Vec<PathBuf>, String> {
+        let file = File::open(archive).map_err(|err| err.to_string())?;
+        unpack(file, destination, format)
+    }
+
     fn write_zip(path: &Path, build: impl FnOnce(&mut ZipWriter<File>)) {
         let mut zip = ZipWriter::new(File::create(path).unwrap());
         build(&mut zip);
@@ -315,7 +329,7 @@ mod tests {
         });
         let out = dir.join("out");
 
-        let executables = unpack(&archive, &out, ArchiveFormat::Zip).unwrap();
+        let executables = unpack_path(&archive, &out, ArchiveFormat::Zip).unwrap();
 
         assert_eq!(executables, [out.join("server/bin/intellij-server")]);
         assert_eq!(
@@ -343,7 +357,7 @@ mod tests {
         });
         let out = dir.join("out");
 
-        let executables = unpack(&archive, &out, ArchiveFormat::GzipTar).unwrap();
+        let executables = unpack_path(&archive, &out, ArchiveFormat::GzipTar).unwrap();
 
         assert_eq!(executables, [out.join("server/bin/intellij-server")]);
         assert_eq!(
@@ -362,7 +376,7 @@ mod tests {
             zip_file(zip, "server/../../evil", 0o644, b"x")
         });
 
-        let err = unpack(&archive, &dir.join("out"), ArchiveFormat::Zip).unwrap_err();
+        let err = unpack_path(&archive, &dir.join("out"), ArchiveFormat::Zip).unwrap_err();
 
         assert!(err.contains("unsafe path"), "{err}");
         assert!(!dir.join("evil").exists());
@@ -375,10 +389,60 @@ mod tests {
         let archive = dir.join("evil.tar.gz");
         write_tar_gz(&archive, |tar| tar_file(tar, "../evil", 0o644, b"x"));
 
-        let err = unpack(&archive, &dir.join("out"), ArchiveFormat::GzipTar).unwrap_err();
+        let err = unpack_path(&archive, &dir.join("out"), ArchiveFormat::GzipTar).unwrap_err();
 
         assert!(err.contains("unsafe path"), "{err}");
         assert!(!dir.join("evil").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn zip_names_with_backslashes_are_refused() {
+        let dir = temp_dir("zip-backslash");
+        let archive = dir.join("evil.zip");
+        write_zip(&archive, |zip| {
+            zip_file(zip, r"server\..\..\evil", 0o644, b"x")
+        });
+
+        let err = unpack_path(&archive, &dir.join("out"), ArchiveFormat::Zip).unwrap_err();
+
+        assert!(err.contains("unsafe path"), "{err}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn links_to_themselves_and_to_directories_are_left_out() {
+        let dir = temp_dir("tar-links");
+        let archive = dir.join("server.tar.gz");
+        write_tar_gz(&archive, |tar| {
+            tar_file(tar, "server/legal/LICENSE", 0o644, b"license");
+            tar_link(tar, "server/legal/LICENSE", "LICENSE");
+            tar_link(tar, "server/loop", "loop");
+            tar_link(tar, "server/notices", "legal");
+        });
+        let out = dir.join("out");
+
+        unpack_path(&archive, &out, ArchiveFormat::GzipTar).unwrap();
+
+        assert_eq!(
+            fs::read(out.join("server/legal/LICENSE")).unwrap(),
+            b"license"
+        );
+        assert!(!out.join("server/loop").exists());
+        assert!(!out.join("server/notices").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_cannot_replace_a_directory() {
+        let dir = temp_dir("tar-conflict");
+        let archive = dir.join("server.tar.gz");
+        write_tar_gz(&archive, |tar| {
+            tar_file(tar, "server/bin/launcher", 0o755, b"launcher");
+            tar_file(tar, "server/bin", 0o644, b"x");
+        });
+
+        assert!(unpack_path(&archive, &dir.join("out"), ArchiveFormat::GzipTar).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -408,10 +472,10 @@ mod tests {
     fn missing_or_broken_archives_fail() {
         let dir = temp_dir("broken");
         let archive = dir.join("broken.zip");
-        assert!(unpack(&archive, &dir.join("out"), ArchiveFormat::Zip).is_err());
+        assert!(unpack_path(&archive, &dir.join("out"), ArchiveFormat::Zip).is_err());
         fs::write(&archive, b"not an archive").unwrap();
-        assert!(unpack(&archive, &dir.join("out"), ArchiveFormat::Zip).is_err());
-        assert!(unpack(&archive, &dir.join("out"), ArchiveFormat::GzipTar).is_err());
+        assert!(unpack_path(&archive, &dir.join("out"), ArchiveFormat::Zip).is_err());
+        assert!(unpack_path(&archive, &dir.join("out"), ArchiveFormat::GzipTar).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -51,12 +51,16 @@ The server is **opt-in**. It only starts when you list `intellij` in `language_s
 
 JetBrains publishes the SHA-256 of every server archive next to it on `download.jetbrains.com`, as `<archive>.sha256`. The extension installs a new server version like this:
 
-1. It reads the `.sha256` file over HTTPS. If it is missing or not in the expected format (`<hash> *<archive name>`), nothing is downloaded.
+1. It reads the `.sha256` file over HTTPS, without following redirects, so the hash always comes from `download.jetbrains.com` itself. If it is missing or not in the expected format (`<hash> *<archive name>`), nothing is downloaded.
 2. It downloads the archive as one file (about 390 MB).
-3. It computes the archive's SHA-256 and compares it with the published one. If they differ, the archive is deleted, nothing is unpacked and this version is not started. The error says "did not match its expected checksum".
-4. Only then it unpacks the archive (zip on macOS and Windows, `.tar.gz` on Linux). This runs inside the extension, because Zed's own unpacking happens during the download, before the extension could check anything. Entries that would land outside the install folder stop the install. The few symbolic links in the archive (license notices inside the bundled Java runtime) become copies of the files they point to.
+3. It computes the archive's SHA-256 and compares it with the published one. If they differ, the archive is deleted, nothing is unpacked and this version is not started. The error says "did not match its expected checksum". The same version is then not downloaded again for an hour, unless JetBrains publishes a new checksum for it.
+4. Only then it unpacks the archive (zip on macOS and Windows, `.tar.gz` on Linux), from the same open file it checked. This runs inside the extension, because Zed's own unpacking happens during the download, before the extension could check anything. Entries that would land outside the install folder stop the install. The few symbolic links in the archive (license notices inside the bundled Java runtime) become copies of the files they point to.
 
 The status bar shows "Downloading" for all four steps. Unpacking takes longer than before, see [The first start takes long](#troubleshooting).
+
+What the check covers: the `.sha256` file comes from the same host as the archive, and that host passes the archive download on to a content delivery network. So the check catches a download that broke or a copy that was swapped on the way. It does not help if `download.jetbrains.com` itself serves a bad archive together with a matching checksum.
+
+An install that was cut off, for example because Zed quit during the download, can leave a hidden archive file or staging folder in the `intellij` folder. The next install deletes the ones that are older than a day.
 
 What is not checked:
 
@@ -615,7 +619,7 @@ The XML extension must be installed, and the server must be listed for the `XML`
 The first start downloads about 390 MB, checks and unpacks it (see [Download check](#download-check)) and indexes the JDK and your dependencies. Later starts are much faster. Zed runs one request of an extension at a time, so while the server is downloaded and unpacked, other servers of this extension (JDTLS, Gradle) may start only after it.
 
 **"The downloaded IntelliJ server … did not match its expected checksum"**
-The downloaded archive is not the one JetBrains published the SHA-256 for, for example because the download broke off. It was deleted. Run `editor: restart language server` to download it again. If it keeps happening, [open an issue](https://github.com/NeikiDev/java/issues).
+The downloaded archive is not the one JetBrains published the SHA-256 for, for example because the download broke off. It was deleted. The extension waits an hour before it downloads the same version again, so that a wrong archive on JetBrains' side is not downloaded on every start; until then the message says "was not downloaded again". An installed older version keeps working in the meantime. If it keeps happening, [open an issue](https://github.com/NeikiDev/java/issues).
 
 **"Failed to download the IntelliJ server checksum" / "Unexpected IntelliJ server checksum"**
 The `.sha256` file next to the archive could not be read, so the archive was not downloaded. Check that `download.jetbrains.com` is reachable (company proxy, firewall). An installed older version keeps working in the meantime.

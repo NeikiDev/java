@@ -8,7 +8,7 @@
 
 use std::{
     fs,
-    io::{self, BufReader},
+    io::{self, BufReader, Read},
     path::Path,
 };
 
@@ -20,9 +20,14 @@ const READ_BUFFER_SIZE: usize = 1 << 20;
 
 /// SHA-256 of a file, as lowercase hex.
 pub fn sha256_file(path: &Path) -> io::Result<String> {
+    sha256_reader(fs::File::open(path)?)
+}
+
+/// SHA-256 of everything left in `reader`, as lowercase hex.
+pub fn sha256_reader(reader: impl Read) -> io::Result<String> {
     let mut hasher = Sha256::new();
-    let mut file = BufReader::with_capacity(READ_BUFFER_SIZE, fs::File::open(path)?);
-    io::copy(&mut file, &mut hasher)?;
+    let mut reader = BufReader::with_capacity(READ_BUFFER_SIZE, reader);
+    io::copy(&mut reader, &mut hasher)?;
     Ok(hex::encode(hasher.finalize()))
 }
 
