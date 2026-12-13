@@ -186,7 +186,7 @@ These use the same keys as the JetBrains VS Code extension.
 | `intellij.completion` | `{ "caseSensitivity": "firstLetter" }` | How strictly completion matches upper and lower case. |
 | `intellij.bazel.projectview` | `"tools/ide.bazelproject"` | The `.bazelproject` file to import a Bazel project with, relative to the project folder (or absolute, `~` works). Default: the server picks one itself. |
 | `intellij.bazel.build` | `false` | `false` imports a Bazel project with `bazel build --nobuild` (loading and analysis only). Default: `true`. |
-| `intellij.workspace.reloadOnBuildFileSave` | `"prompt"` | What happens when one of the settings above that the server reads at its start changes: `"always"` (default) reloads the project with the new values, `"prompt"` shows a message that a restart applies them, `"never"` does nothing. See [Settings changes while the server runs](docs/intellij.md#settings-changes-while-the-server-runs). |
+| `intellij.workspace.reloadOnBuildFileSave` | `"prompt"` | What happens when one of the settings above that the server reads at its start changes: `"always"` (default) reloads the project with the new values, `"prompt"` asks first, `"never"` does nothing until you reload the project yourself or restart. See [Settings changes while the server runs](docs/intellij.md#settings-changes-while-the-server-runs). |
 | `jetbrains.java.hints.types.local variable` | `false` | Inlay hint for the type of `var` variables. |
 | `jetbrains.java.hints.types.call chain` | `false` | Inlay hints for the types in a chain of method calls. |
 | `jetbrains.java.hints.settings.method parameter` | `false` | Inlay hints for parameter names at call sites. |

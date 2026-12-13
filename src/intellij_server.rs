@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use proxy_common::{
     contract::{
-        CURRENT_INITIALIZATION_OPTIONS_KEY, DECOMPILED_DIR, LIBRARY_SOURCES_DIR,
+        COMPLETION_OPTION, CURRENT_INITIALIZATION_OPTIONS_KEY, DECOMPILED_DIR, LIBRARY_SOURCES_DIR,
         METHOD_ARGUMENTS_ENV, MethodArguments, SERVER_MODE_ENV, ServerMode, TODO_TAGS_ENV,
         WORKSPACE_RELOAD_SETTING, WorkspaceReload, is_valid_todo_tag, todo_tags_env_value,
     },
@@ -192,11 +192,9 @@ impl LanguageServer for IntellijServer {
         worktree: &Worktree,
     ) -> zed::Result<Option<Value>> {
         let settings = lsp_settings(language_server_id, worktree);
-        let mut configuration = intellij_config::workspace_configuration(settings);
-        if let Ok(options) = current_initialization_options(language_server_id, worktree) {
-            configuration[CURRENT_INITIALIZATION_OPTIONS_KEY] = options;
-        }
-        Ok(Some(configuration))
+        let configuration = intellij_config::workspace_configuration(settings);
+        let options = current_initialization_options(language_server_id, worktree);
+        Ok(Some(with_current_options(configuration, options)))
     }
 
     /// The server puts IntelliJ's lookup presentation into `labelDetails`:
@@ -315,6 +313,21 @@ fn current_initialization_options(
     )
 }
 
+/// The workspace configuration with the current initialization options
+/// under their key. The key holds nothing else: when the options cannot be
+/// built from the settings, it is left out, also if the settings have a
+/// key of that name.
+fn with_current_options(mut configuration: Value, options: zed::Result<Value>) -> Value {
+    let Some(entries) = configuration.as_object_mut() else {
+        return configuration;
+    };
+    match options {
+        Ok(options) => entries.insert(CURRENT_INITIALIZATION_OPTIONS_KEY.into(), options),
+        Err(_) => entries.remove(CURRENT_INITIALIZATION_OPTIONS_KEY),
+    };
+    configuration
+}
+
 fn system_path_in(parent: &Path, worktree_root: &str) -> PathBuf {
     per_worktree_dir(parent, "intellij", worktree_root)
 }
@@ -358,7 +371,7 @@ fn initialization_options(
         options.insert("projects".into(), projects.clone());
     }
     if let Some(completion) = intellij.get("completion").filter(|value| value.is_object()) {
-        options.insert("completion".into(), completion.clone());
+        options.insert(COMPLETION_OPTION.into(), completion.clone());
     }
     if let Some(disable) = intellij
         .get("disableRocksDBWriteAheadLog")
@@ -850,6 +863,23 @@ mod tests {
             ["/ca/a.pem", "~/b.pem"]
         );
         assert!(ca_certificates(&Some(json!({ "ca_certificates": "/ca/a.pem" }))).is_err());
+    }
+
+    #[test]
+    fn the_current_options_key_holds_only_what_the_extension_built() {
+        let settings = json!({ CURRENT_INITIALIZATION_OPTIONS_KEY: { "buildTools": {} }, "a": 1 });
+        assert_eq!(
+            with_current_options(settings.clone(), Ok(json!({ "defaultSdk": "/jdk" }))),
+            json!({ CURRENT_INITIALIZATION_OPTIONS_KEY: { "defaultSdk": "/jdk" }, "a": 1 })
+        );
+        assert_eq!(
+            with_current_options(settings, Err("bad setting".into())),
+            json!({ "a": 1 })
+        );
+        assert_eq!(
+            with_current_options(Value::Null, Ok(json!({}))),
+            Value::Null
+        );
     }
 
     fn options_of(settings: Option<Value>, user_options: Option<Value>) -> zed::Result<Value> {

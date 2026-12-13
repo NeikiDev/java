@@ -148,6 +148,10 @@ pub const WORKSPACE_RELOAD_SETTING: &str = "intellij.workspace.reloadOnBuildFile
 /// the options the server has, to see when a reload would change anything.
 pub const CURRENT_INITIALIZATION_OPTIONS_KEY: &str = "zed.initializationOptions";
 
+/// The initialization option with the completion settings. The server reads
+/// it at its start only, so a change of it alone is no reason to reload.
+pub const COMPLETION_OPTION: &str = "completion";
+
 /// What happens when the initialization options in the settings change
 /// while the server runs ([`WORKSPACE_RELOAD_SETTING`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -155,7 +159,7 @@ pub enum WorkspaceReload {
     /// The proxy asks the server to reload the workspace with them.
     #[default]
     Always,
-    /// The proxy tells the user that a restart applies them.
+    /// The proxy asks the user whether to reload the workspace.
     Prompt,
     /// Nothing happens until the server restarts.
     Never,

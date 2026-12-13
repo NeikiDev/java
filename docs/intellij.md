@@ -139,15 +139,15 @@ They are not part of a debug configuration: the `intellij_bazel` debug adapter t
 
 ### Settings changes while the server runs
 
-The server reads `intellij.buildTool`, `intellij.jdkForSymbolResolution`, `intellij.projects`, `intellij.completion`, `intellij.forkFromWorkspace` and the `intellij.bazel.*` settings once, when it starts. Zed does not restart the server when `lsp.intellij.settings` change; it sends the new workspace configuration instead. The proxy compares the options in it with the ones the server started with and, when they differ, acts on `intellij.workspace.reloadOnBuildFileSave`:
+The server reads `intellij.buildTool`, `intellij.jdkForSymbolResolution`, `intellij.projects`, `intellij.completion`, `intellij.forkFromWorkspace` and the `intellij.bazel.*` settings once, when it starts. Zed does not restart the server when `lsp.intellij.settings` change; it sends the new workspace configuration instead. The proxy compares the options in it with the ones of the start or of the last reload and, when they differ, acts on `intellij.workspace.reloadOnBuildFileSave`:
 
-- `"always"` (default): it asks the server to reload the project with the new options (`intellij/reloadWorkspace`, the request JetBrains' VS Code extension sends). The import shows up in the status bar as usual. If the reload fails, Zed shows the server's message.
-- `"prompt"`: Zed shows a message once per change that `editor: restart language server` applies it. The proxy cannot ask a question and wait for the answer, so there is no "Reload" button as in VS Code.
-- `"never"`: nothing happens until the next restart.
+- `"always"` (default): it asks the server to reload the project with the new options (`intellij/reloadWorkspace`, the request JetBrains' VS Code extension sends). The import shows up in the status bar as usual, and "Project reloaded." is shown at the end. If the reload fails, Zed shows the server's message; the same settings are then not tried again by themselves, use [Reload project](#reloading-the-project) or change the setting again.
+- `"prompt"`: Zed asks once per change "The IntelliJ settings that are read at server start changed. Reload the project to apply them?" with a **Reload project** button.
+- `"never"`: nothing happens until you reload the project yourself or restart the server.
 
-Changes to other settings (a theme, a key binding) send the same configuration again and do not reload anything. `intellij.completion` is sent with the reload, but JetBrains says it needs a restart.
+Whatever the mode, every later reload uses the settings as they are then. When settings change while a reload runs, one more reload follows it. Changes to other settings (a theme, a key binding) send the same configuration again and do not reload anything. A change of `intellij.completion` alone does not reload either: it is sent with the next reload, but JetBrains says it needs a restart.
 
-The setting's name comes from JetBrains' extension. There it reacts to saving `.vscode/settings.json`, not to saving a build file. According to that extension, the server watches `pom.xml`, `build.gradle` and the other build files itself, and a second reload on their save would import the project twice. So the proxy does not react to build file saves either.
+The setting's name comes from JetBrains' extension. There it reacts to saving `.vscode/settings.json`, not to saving a build file, and that extension has no code for saved build files at all. So the server probably notices a changed `pom.xml` or `build.gradle` itself; this was not tried. The proxy asks after a saved `pom.xml` (see [Reloading the project](#reloading-the-project)) and drops the question's reload when an import has started in the meantime.
 
 ## Library sources
 
@@ -455,7 +455,7 @@ The server imports the project with Maven or Gradle when it starts. After you ch
 The import shows its progress in the status bar, as on start. When the server is done, "Project reloaded." is shown, or "Reloading the project failed" with the server's reason. If the import itself failed, only the message about the failed import is shown.
 
 - Zed does not send Gradle files (`build.gradle`, `build.gradle.kts`, `settings.gradle`) to the IntelliJ server: it only runs for Java, XML, properties and YAML files. So the proxy does not see a Gradle file change, and the code actions menu of a Gradle file has no reload. Use the `package` line of any Java file.
-- The reload uses the settings the language server was started with. After changing a setting such as `intellij.buildTool`, restart the language server instead.
+- The reload uses the settings as they are now, see [Settings changes while the server runs](#settings-changes-while-the-server-runs). `intellij.completion` and the settings outside "Project and editor" still need a restart of the language server.
 
 **Import errors.** When the import fails, the message shows the first error lines of the build output as a code block, not only "import failed". When several folders fail in one import, the message is shown for the first one; the others are in the log. Errors that name a line of a build file are also shown as diagnostics (source `Maven`, `Gradle` or `import`) on that line, in the editor and in the diagnostics panel (`cmd-shift-m`). They go away when the next import starts. Only build files (`.xml`, `.gradle`, `.gradle.kts`) inside a folder of the project get diagnostics: the paths come from the build output, so a path outside the project, such as a parent POM elsewhere, is left out. The proxy recognizes:
 
@@ -469,7 +469,7 @@ Errors without a place, such as a dependency that cannot be downloaded, are only
 
 **Clearing the caches** is not offered. JetBrains' VS Code extension does it by stopping the server, deleting its index folder and starting it again; the proxy cannot stop and start the server inside Zed. See [Troubleshooting](#troubleshooting) for the manual way.
 
-How it works: the proxy sends the server `intellij/reloadWorkspace` with the same `initializationOptions` Zed sent at the start, as JetBrains' extension does. Zed has no command for extensions, so the proxy offers it as a code action with a command of its own, and as buttons on its messages (`window/showMessageRequest`). It watches `intellij/importLog` for failures and `intellij/workspaceImportStatus` for folders that wait for a build tool, keeps the last lines of the build output, and sends the errors it finds as diagnostics (`textDocument/publishDiagnostics`).
+How it works: the proxy sends the server `intellij/reloadWorkspace` with the `initializationOptions` of the settings as they are now, as JetBrains' extension does. It has them from the start and from every settings change Zed reports. Only one reload runs at a time. Zed has no command for extensions, so the proxy offers it as a code action with a command of its own, and as buttons on its messages (`window/showMessageRequest`). It watches `intellij/importLog` for failures and `intellij/workspaceImportStatus` for folders that wait for a build tool, keeps the last lines of the build output, and sends the errors it finds as diagnostics (`textDocument/publishDiagnostics`).
 
 ## Debugging and tests
 

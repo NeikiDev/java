@@ -1,11 +1,16 @@
 //! Reload the project without restarting the server.
 //!
 //! The server imports the project again when it gets `intellij/reloadWorkspace`
-//! with the same `initializationOptions` as in `initialize` (what JetBrains'
-//! VS Code extension sends for "Reload Workspace"). Zed has no command for
-//! this, so the proxy offers it where it is needed, as a code action with a
-//! command only the proxy knows (named in the `initialize` result, see
-//! [`crate::related_tests`]) and as a button on its messages:
+//! with `initializationOptions` built from the settings as they are now
+//! (what JetBrains' VS Code extension sends for "Reload Workspace"). The
+//! proxy has them from `initialize` and, after a change of the settings,
+//! from [`crate::settings_reload`]. Every reload goes through this module,
+//! so two of them never run at once and each one sends the newest options.
+//!
+//! Zed has no command for a reload, so the proxy offers it where it is
+//! needed, as a code action with a command only the proxy knows (named in
+//! the `initialize` result, see [`crate::related_tests`]) and as a button
+//! on its messages:
 //!
 //! - In a build file the server gets (`pom.xml`; Gradle files are not sent
 //!   to it), always. The server answers code actions there with nothing,
@@ -39,7 +44,8 @@ use std::{
 };
 
 use proxy_common::{
-    contains_subslice, file_uri_to_path, parse_lsp_content, side_channel::LspChannel,
+    contains_subslice, contract::COMPLETION_OPTION, file_uri_to_path, parse_lsp_content,
+    side_channel::LspChannel,
 };
 use serde_json::{json, Value};
 
@@ -90,8 +96,13 @@ pub struct ProjectReload {
 
 #[derive(Default)]
 struct State {
-    /// From the editor's `initialize` request.
-    initialization_options: Value,
+    /// The initialization options as the settings are now: from the
+    /// editor's `initialize` request, then from every change of the
+    /// settings.
+    current_options: Value,
+    /// The options of `initialize` or of the last reload asked for: what
+    /// the server has, unless that reload failed.
+    requested_options: Value,
     /// The folders of the workspace, from `initialize` and the editor's
     /// changes to them.
     workspace_roots: Vec<PathBuf>,
@@ -106,6 +117,8 @@ struct State {
     open_prompts: HashSet<String>,
     save_prompt: Option<SavePrompt>,
     reloading: bool,
+    /// The settings changed while a reload ran: another one follows it.
+    reload_again: bool,
 }
 
 /// The open question after a build file was saved.
@@ -113,6 +126,13 @@ struct SavePrompt {
     id: String,
     /// An import started since it was asked.
     outdated: bool,
+}
+
+/// What a reload that is asked for while another one runs leads to.
+#[derive(PartialEq)]
+enum AfterRunningReload {
+    Nothing,
+    ReloadAgain,
 }
 
 #[derive(Default, PartialEq)]
@@ -163,9 +183,19 @@ impl ProjectReload {
         let mut roots = folder_paths(&params["workspaceFolders"]);
         roots.extend(params["rootUri"].as_str().and_then(file_uri_to_path));
         let mut state = self.state.lock().unwrap();
-        state.initialization_options = params["initializationOptions"].clone();
+        state.current_options = params["initializationOptions"].clone();
+        state.requested_options = state.current_options.clone();
         state.workspace_roots = roots;
         true
+    }
+
+    /// The settings changed: `options` are the initialization options the
+    /// server would start with now. Returns whether a reload with them
+    /// would change what the server has.
+    pub fn options_changed(&self, options: &Value) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.current_options = options.clone();
+        read_by_reload(options) != read_by_reload(&state.requested_options)
     }
 
     /// The editor added or removed folders of the workspace.
@@ -381,6 +411,12 @@ impl ProjectReload {
         self.prompt(ERROR, message, &[RELOAD]);
     }
 
+    /// The settings changed: ask `question` with a button that reloads the
+    /// project.
+    pub fn ask_after_settings_change(&self, question: &str) {
+        self.prompt(INFO, question, &[RELOAD]);
+    }
+
     /// Ask the editor `message` with a button per action; returns the id of
     /// the question.
     fn prompt(&self, kind: u64, message: &str, actions: &[&str]) -> String {
@@ -405,32 +441,59 @@ impl ProjectReload {
     }
 
     /// Ask the server to import the project again, unless it is already
-    /// asked. The answer comes when the import is done, so it is awaited on
-    /// a thread of its own.
+    /// asked.
     pub fn reload(&self) {
-        let options = {
+        self.start_reload(AfterRunningReload::Nothing);
+    }
+
+    /// Ask the server to import the project again because the settings
+    /// changed. While a reload runs, another one follows it, so the change
+    /// is not lost.
+    pub fn reload_for_settings(&self) {
+        self.start_reload(AfterRunningReload::ReloadAgain);
+    }
+
+    /// The answer of a reload comes when the import is done, so it is
+    /// awaited on a thread of its own.
+    fn start_reload(&self, when_busy: AfterRunningReload) {
+        {
             let mut state = self.state.lock().unwrap();
             if state.reloading {
+                state.reload_again |= when_busy == AfterRunningReload::ReloadAgain;
                 return;
             }
             state.reloading = true;
-            state.initialization_options.clone()
-        };
+        }
         let reload = self.clone();
         let spawned = thread::Builder::new()
             .name("project-reload".into())
-            .spawn(move || {
-                let response = reload.channel.send_request(
-                    RELOAD_WORKSPACE.into(),
-                    json!({ "initializationOptions": options }),
-                    RELOAD_TIMEOUT,
-                );
-                reload.report(&response);
-                reload.state.lock().unwrap().reloading = false;
-            });
+            .spawn(move || reload.run_reloads());
         if let Err(error) = spawned {
             lsp_warn!("Cannot start the project reload: {error}");
             self.state.lock().unwrap().reloading = false;
+        }
+    }
+
+    /// Reload with the options as they are now, and once more for as long
+    /// as the settings changed while the last reload ran.
+    fn run_reloads(&self) {
+        loop {
+            let options = {
+                let mut state = self.state.lock().unwrap();
+                state.requested_options = state.current_options.clone();
+                state.requested_options.clone()
+            };
+            let response = self.channel.send_request(
+                RELOAD_WORKSPACE.into(),
+                json!({ "initializationOptions": options }),
+                RELOAD_TIMEOUT,
+            );
+            self.report(&response);
+            let mut state = self.state.lock().unwrap();
+            if !std::mem::take(&mut state.reload_again) {
+                state.reloading = false;
+                return;
+            }
         }
     }
 
@@ -470,6 +533,16 @@ fn action(title: &str) -> Value {
         "title": title,
         "command": { "title": title, "command": RELOAD_COMMAND }
     })
+}
+
+/// The part of the initialization options a reload makes the server read
+/// again.
+fn read_by_reload(options: &Value) -> Value {
+    let mut options = options.clone();
+    if let Some(options) = options.as_object_mut() {
+        options.remove(COMPLETION_OPTION);
+    }
+    options
 }
 
 /// The paths of LSP `WorkspaceFolder`s.
@@ -717,10 +790,7 @@ mod tests {
     fn the_command_reloads_with_the_options_of_initialize() {
         let session = Session::start();
         let options = json!({ "buildTools": { "file:///p": "maven" } });
-        assert!(!session.editor_sends(json!({
-            "jsonrpc": "2.0", "id": 0, "method": "initialize",
-            "params": { "rootUri": "file:///p", "initializationOptions": options }
-        })));
+        initialize(&session, &options);
         assert!(session.editor_sends(json!({
             "jsonrpc": "2.0", "id": 8, "method": "workspace/executeCommand",
             "params": { "command": RELOAD_COMMAND }
@@ -737,11 +807,7 @@ mod tests {
 
         let answer = json!({ "jsonrpc": "2.0", "id": request["id"], "result": null });
         assert!(session.pending.route(answer).is_none());
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while session.reload.state.lock().unwrap().reloading {
-            assert!(std::time::Instant::now() < deadline);
-            thread::yield_now();
-        }
+        wait_until_reloaded(&session);
         let received = session.editor_received();
         assert_eq!(
             received[0],
@@ -749,6 +815,85 @@ mod tests {
         );
         assert_eq!(received[1]["method"], json!("window/showMessage"));
         assert_eq!(received[1]["params"]["message"], json!("Project reloaded."));
+    }
+
+    fn initialize(session: &Session, options: &Value) {
+        session.editor_sends(json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": { "rootUri": "file:///p", "initializationOptions": options }
+        }));
+    }
+
+    fn wait_until_reloaded(session: &Session) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while session.reload.state.lock().unwrap().reloading {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_reload_sends_the_options_of_the_settings_as_they_are_now() {
+        let session = Session::start();
+        let maven = json!({ "buildTools": { "file:///p": "maven" } });
+        let gradle = json!({ "buildTools": { "file:///p": "gradle" } });
+        initialize(&session, &maven);
+        assert!(!session.reload.options_changed(&maven));
+        assert!(session.reload.options_changed(&gradle));
+        // Still true: nothing was reloaded yet.
+        assert!(session.reload.options_changed(&gradle));
+
+        session.reload.reload();
+        let request = session.server_receives();
+        assert_eq!(
+            request["params"],
+            json!({ "initializationOptions": gradle })
+        );
+        assert!(!session.reload.options_changed(&gradle));
+        assert!(session.reload.options_changed(&maven));
+    }
+
+    #[test]
+    fn the_completion_settings_alone_are_no_reason_to_reload() {
+        let session = Session::start();
+        let options = |case: &str, tool: &str| {
+            json!({
+                "completion": { "caseSensitivity": case },
+                "buildTools": { "file:///p": tool }
+            })
+        };
+        initialize(&session, &options("firstLetter", "maven"));
+        assert!(!session.reload.options_changed(&options("all", "maven")));
+        assert!(session.reload.options_changed(&options("all", "gradle")));
+    }
+
+    #[test]
+    fn settings_that_change_during_a_reload_are_reloaded_after_it() {
+        let session = Session::start();
+        let options = |tool: &str| json!({ "buildTools": { "file:///p": tool } });
+        initialize(&session, &options("maven"));
+        session.reload.options_changed(&options("gradle"));
+        session.reload.reload_for_settings();
+        let first = session.server_receives();
+
+        session.reload.options_changed(&options("bazel"));
+        session.reload.reload_for_settings();
+        session.reload.reload_for_settings();
+        assert!(session.to_server.try_recv().is_err(), "one at a time");
+
+        session
+            .pending
+            .route(json!({ "jsonrpc": "2.0", "id": first["id"], "result": null }));
+        let second = session.server_receives();
+        assert_eq!(
+            second["params"],
+            json!({ "initializationOptions": options("bazel") })
+        );
+        session
+            .pending
+            .route(json!({ "jsonrpc": "2.0", "id": second["id"], "result": null }));
+        wait_until_reloaded(&session);
+        assert!(session.to_server.try_recv().is_err(), "no third reload");
     }
 
     #[test]

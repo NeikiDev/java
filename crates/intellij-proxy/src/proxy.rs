@@ -80,7 +80,7 @@ struct StdinContext {
     /// The completion and resolve requests at the end of a statement.
     semicolons: VoidSemicolons,
     /// Reloads the workspace when the settings read at server start change.
-    reload: Option<SettingsReload<Box<dyn Write + Send>>>,
+    settings: Option<SettingsReload>,
 }
 
 struct StdoutContext {
@@ -189,7 +189,7 @@ pub fn run(launch: Launch, output: Output) {
         resolves: (method_arguments == MethodArguments::ParameterNames).then(|| resolves.clone()),
         parentheses: parentheses.clone(),
         semicolons: semicolons.clone(),
-        reload: Some(SettingsReload::new(http_channel.clone(), output.clone())),
+        settings: Some(SettingsReload::new(reload.clone())),
     };
     // The stdio threads wake the main thread when they end, so it does not
     // have to poll the child to notice a closed transport.
@@ -310,8 +310,8 @@ fn kept_from_server(context: &StdinContext, raw: &[u8]) -> bool {
     }
     // Parsed at most once, by the first feature that needs the JSON.
     let incoming = Incoming::new(raw);
-    if let Some(reload) = &context.reload {
-        reload.observe(&incoming);
+    if let Some(settings) = &context.settings {
+        settings.observe(&incoming);
     }
     if answered_by_proxy(context, &incoming) {
         return true;
@@ -558,7 +558,7 @@ mod tests {
                 resolves: Some(self.resolves.clone()),
                 parentheses: self.parentheses.clone(),
                 semicolons: self.semicolons.clone(),
-                reload: None,
+                settings: None,
             }
         }
 
