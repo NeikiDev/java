@@ -9,15 +9,27 @@
 //!   the whole workspace is done, also when a folder of it failed.
 //! - `intellij/workspaceImportState`: the state of the import, `phase`
 //!   `FINISHED` once the whole workspace is done.
+//! - `intellij/workspaceImportStatus`: the folders whose import waits for
+//!   the user, see [`crate::project_reload`].
 //!
 //! The proxy turns them into standard work done progress (`$/progress`,
 //! after `window/workDoneProgress/create`), which Zed shows in its status
 //! bar, and passes every log line on as `window/logMessage`, so the build
-//! output is readable in the server's log. A failed import is also shown as
-//! a message. The progress lasts until the last folder is done: one that
-//! fails does not end it for the others.
+//! output is readable in the server's log. The progress lasts until the
+//! last folder is done: one that fails does not end it for the others.
+//!
+//! A failed import is shown as a message with its first error lines and a
+//! button that reloads the project; when more folders fail in the same
+//! import, only the first one is shown that way. The errors that name a
+//! line of a build file ([`crate::build_errors`]) also become diagnostics
+//! on that file, until the next import starts, when the file is in a folder
+//! of the workspace. For that the proxy keeps the last lines of the build
+//! output. The error lines are the build tool's text, so the message shows
+//! them as a code block.
 
 use std::{
+    collections::{BTreeMap, VecDeque},
+    path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
         Mutex,
@@ -25,13 +37,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-use proxy_common::contains_subslice;
+use proxy_common::{contains_subslice, path_to_file_uri};
 use serde_json::{json, Value};
 
-use crate::output::Output;
+use crate::{
+    build_errors,
+    message_text::{code_block, cut},
+    output::Output,
+    project_reload::{ProjectReload, ERROR},
+};
 
 const IMPORT_LOG: &str = "intellij/importLog";
 const IMPORT_STATE: &str = "intellij/workspaceImportState";
+const IMPORT_STATUS: &str = "intellij/workspaceImportStatus";
 const TITLE: &str = "Importing project";
 /// Log lines shown in the status bar at most this often; a Maven import
 /// writes hundreds of them per second.
@@ -40,16 +58,24 @@ const REPORT_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_REPORT_CHARS: usize = 120;
 /// The most of a failure's text shown as a message.
 const MAX_FAILURE_CHARS: usize = 500;
-/// LSP `MessageType.Error`.
-const ERROR: u64 = 1;
+/// The most error lines shown in that message.
+const MAX_SUMMARY_LINES: usize = 3;
+/// The last lines of the build output kept to find the errors in. Maven and
+/// Gradle write them at the end.
+const MAX_RECENT_LINES: usize = 300;
 /// LSP `MessageType.Info`.
 const INFO: u64 = 3;
+/// The diagnostics' source when the server does not name the build tool.
+const DEFAULT_SOURCE: &str = "import";
 
 pub struct ImportProgress {
     output: Output,
     id_prefix: String,
     counter: AtomicU64,
     state: Mutex<State>,
+    reload: ProjectReload,
+    /// The build files that got diagnostics from the last failure.
+    files_with_errors: Mutex<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -60,17 +86,21 @@ struct State {
     /// The folders that started importing and have not failed.
     importing: usize,
     has_failure: bool,
+    /// The last lines of the build output.
+    recent: VecDeque<String>,
 }
 
 impl ImportProgress {
     /// `owned_id_prefix` is the start of every request id the proxy owns
     /// (`<proxy id>-proxy-`).
-    pub fn new(output: Output, owned_id_prefix: &str) -> Self {
+    pub fn new(output: Output, owned_id_prefix: &str, reload: ProjectReload) -> Self {
         Self {
             output,
             id_prefix: format!("{owned_id_prefix}progress-"),
             counter: AtomicU64::new(1),
             state: Mutex::new(State::default()),
+            reload,
+            files_with_errors: Mutex::new(Vec::new()),
         }
     }
 
@@ -78,6 +108,7 @@ impl ImportProgress {
     pub fn may_concern(raw: &[u8]) -> bool {
         contains_subslice(raw, IMPORT_LOG.as_bytes())
             || contains_subslice(raw, IMPORT_STATE.as_bytes())
+            || contains_subslice(raw, IMPORT_STATUS.as_bytes())
     }
 
     /// Handle a server notification; returns whether it was one of the
@@ -87,6 +118,7 @@ impl ImportProgress {
         match message.get("method").and_then(Value::as_str) {
             Some(IMPORT_LOG) => self.log_line(params),
             Some(IMPORT_STATE) => self.state_changed(params),
+            Some(IMPORT_STATUS) => self.reload.import_status(params),
             _ => return false,
         }
         true
@@ -103,12 +135,26 @@ impl ImportProgress {
         }));
         if flag("started") {
             self.begin(text);
+            self.remember(text);
         } else if flag("succeeded") {
             self.end();
         } else if flag("failed") {
-            self.folder_failed(text);
+            self.remember(text);
+            self.folder_failed(text, params["tool"].as_str());
         } else {
+            self.remember(text);
             self.report(text);
+        }
+    }
+
+    /// Keep the lines of `text` among the last ones of the build output.
+    fn remember(&self, text: &str) {
+        let mut state = self.state.lock().unwrap();
+        for line in text.lines() {
+            if state.recent.len() == MAX_RECENT_LINES {
+                state.recent.pop_front();
+            }
+            state.recent.push_back(line.to_string());
         }
     }
 
@@ -128,6 +174,9 @@ impl ImportProgress {
             self.report(text);
             return;
         }
+        state.recent.clear();
+        self.clear_errors();
+        self.reload.import_started();
         let token = format!(
             "{}{}",
             self.id_prefix,
@@ -167,18 +216,24 @@ impl ImportProgress {
     }
 
     /// The import of a folder failed; the progress ends with the last
-    /// folder.
-    fn folder_failed(&self, text: &str) {
-        let is_last = {
+    /// folder. The lines kept so far are this folder's, so the next one
+    /// starts without them.
+    fn folder_failed(&self, text: &str, tool: Option<&str>) {
+        let (is_first, is_last, lines) = {
             let mut state = self.state.lock().unwrap();
+            let is_first = !state.has_failure;
             state.has_failure = true;
             state.importing = state.importing.saturating_sub(1);
-            state.importing == 0
+            let lines: Vec<String> = state.recent.drain(..).collect();
+            (is_first, state.importing == 0, lines)
         };
+        self.publish_errors(&lines, tool.unwrap_or(DEFAULT_SOURCE));
         if is_last {
             self.end();
         }
-        self.show_failure(text);
+        if is_first {
+            self.show_failure(text, &lines);
+        }
     }
 
     /// End the progress shown, if any: the whole workspace is done.
@@ -187,6 +242,7 @@ impl ImportProgress {
         let Some(token) = ended.token else {
             return;
         };
+        self.reload.import_finished(ended.has_failure);
         let text = if ended.has_failure {
             "Import finished with errors"
         } else {
@@ -195,22 +251,80 @@ impl ImportProgress {
         self.send(progress(&token, json!({ "kind": "end", "message": text })));
     }
 
-    fn show_failure(&self, text: &str) {
+    /// Show the failure with its first error lines, or its own first line
+    /// when the build output has none.
+    fn show_failure(&self, text: &str, lines: &[String]) {
+        let errors = build_errors::summary(lines, MAX_SUMMARY_LINES);
+        let cause = if errors.is_empty() {
+            first_line(text).to_string()
+        } else {
+            errors.join("\n")
+        };
         let message = format!(
-            "The project import failed: {}\nSee the build output in the server's log \
+            "The project import failed:\n{}\nSee the build output in the server's log \
              (dev: open language server logs).",
-            cut(first_line(text), MAX_FAILURE_CHARS)
+            code_block(&cut(&cause, MAX_FAILURE_CHARS))
         );
+        self.reload.ask_after_failure(&message);
+    }
+
+    /// The errors at a line of a build file of the workspace, as
+    /// diagnostics on that file.
+    fn publish_errors(&self, lines: &[String], source: &str) {
+        let mut by_file: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        for error in build_errors::located(lines) {
+            let path = Path::new(&error.path);
+            if !self.reload.is_in_workspace(path) {
+                continue;
+            }
+            let uri = path_to_file_uri(path);
+            by_file
+                .entry(uri)
+                .or_default()
+                .push(diagnostic(&error, source));
+        }
+        for (uri, diagnostics) in &by_file {
+            self.publish(uri, diagnostics);
+        }
+        self.files_with_errors
+            .lock()
+            .unwrap()
+            .extend(by_file.into_keys());
+    }
+
+    /// Take the diagnostics of the last failure away again.
+    fn clear_errors(&self) {
+        let files = std::mem::take(&mut *self.files_with_errors.lock().unwrap());
+        for uri in &files {
+            self.publish(uri, &[]);
+        }
+    }
+
+    fn publish(&self, uri: &str, diagnostics: &[Value]) {
         self.send(json!({
             "jsonrpc": "2.0",
-            "method": "window/showMessage",
-            "params": { "type": ERROR, "message": message },
+            "method": "textDocument/publishDiagnostics",
+            "params": { "uri": uri, "diagnostics": diagnostics },
         }));
     }
 
     fn send(&self, message: Value) {
         self.output.send_value(&message);
     }
+}
+
+/// The diagnostic of an error: the whole line, since Maven's column points
+/// behind the element and Gradle names none.
+fn diagnostic(error: &build_errors::Located, source: &str) -> Value {
+    json!({
+        "range": {
+            "start": { "line": error.line, "character": 0 },
+            "end": { "line": u64::from(error.line) + 1, "character": 0 }
+        },
+        "severity": ERROR,
+        "source": source,
+        "message": error.message,
+    })
 }
 
 fn progress(token: &str, value: Value) -> Value {
@@ -238,21 +352,14 @@ fn first_line(text: &str) -> &str {
     text.trim().lines().next().unwrap_or_default()
 }
 
-/// `text`, with `…` in place of what comes after `max` characters.
-fn cut(text: &str, max: usize) -> String {
-    match text.char_indices().nth(max) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proxy_common::{parse_lsp_content, LspReader};
+    use crate::{incoming::Incoming, pending::PendingResponses};
+    use proxy_common::{encode_lsp, parse_lsp_content, side_channel::LspChannel, LspReader};
     use std::{
         io::{self, BufReader, Write},
-        sync::mpsc,
+        sync::{mpsc, Arc},
     };
 
     struct ChannelWriter(mpsc::Sender<Vec<u8>>);
@@ -282,7 +389,20 @@ mod tests {
     fn sent_for(notifications: &[Value]) -> Vec<Value> {
         let (frames, received) = mpsc::channel();
         let output = Output::start_with_writer(ChannelWriter(frames));
-        let progress = ImportProgress::new(output.clone(), "abc-proxy-");
+        let to_server: Box<dyn Write + Send> = Box::new(io::sink());
+        let channel = LspChannel {
+            writer: Arc::new(Mutex::new(to_server)),
+            pending: Arc::new(PendingResponses::new()),
+            counter: Arc::new(AtomicU64::new(1)),
+            owned_id_prefix: "abc-proxy-".into(),
+        };
+        let reload = ProjectReload::new(channel, output.clone());
+        let initialize = encode_lsp(&json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": { "rootUri": "file:///p" }
+        }));
+        reload.handle(&Incoming::new(initialize.as_bytes()));
+        let progress = ImportProgress::new(output.clone(), "abc-proxy-", reload);
         for notification in notifications {
             assert!(progress.handle(notification));
         }
@@ -360,7 +480,7 @@ mod tests {
                 "$/progress begin",
                 "window/logMessage",
                 "$/progress end",
-                "window/showMessage",
+                "window/showMessageRequest",
             ]
         );
         assert_eq!(sent[3]["params"]["type"], json!(1));
@@ -368,6 +488,116 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("no model"));
+        assert_eq!(sent[5]["id"], json!("abc-proxy-prompt-1"));
+        assert_eq!(
+            sent[5]["params"]["actions"],
+            json!([{ "title": "Reload project" }])
+        );
+    }
+
+    #[test]
+    fn a_failure_shows_its_error_lines_and_marks_the_build_file() {
+        let sent = sent_for(&[
+            import_log("Importing with Maven: /p", Some("started")),
+            import_log("[INFO] Scanning for projects...", None),
+            import_log(
+                "[ERROR]   The project dev.example:basic:1.0 (/p/pom.xml) has 1 error",
+                None,
+            ),
+            import_log(
+                "[ERROR]     'dependencies.dependency.version' for g:a:jar is missing. @ line 20, column 21",
+                None,
+            ),
+            import_log("[ERROR] -> [Help 1]", None),
+            {
+                let mut failure =
+                    import_log("Failed to import Maven project in /p", Some("failed"));
+                failure["params"]["tool"] = json!("Maven");
+                failure
+            },
+            import_log("Importing with Maven: /p", Some("started")),
+        ]);
+        let published: Vec<&Value> = sent
+            .iter()
+            .filter(|message| message["method"] == "textDocument/publishDiagnostics")
+            .collect();
+        assert_eq!(published.len(), 2);
+        assert_eq!(published[0]["params"]["uri"], json!("file:///p/pom.xml"));
+        assert_eq!(
+            published[0]["params"]["diagnostics"],
+            json!([{
+                "range": {
+                    "start": { "line": 19, "character": 0 },
+                    "end": { "line": 20, "character": 0 }
+                },
+                "severity": 1,
+                "source": "Maven",
+                "message": "'dependencies.dependency.version' for g:a:jar is missing."
+            }])
+        );
+        // Taken away when the next import starts.
+        assert_eq!(published[1]["params"]["uri"], json!("file:///p/pom.xml"));
+        assert_eq!(published[1]["params"]["diagnostics"], json!([]));
+
+        let shown = sent
+            .iter()
+            .find(|message| message["method"] == "window/showMessageRequest")
+            .unwrap();
+        assert_eq!(
+            shown["params"]["message"],
+            json!(
+                "The project import failed:\n\
+                 ```\n\
+                 The project dev.example:basic:1.0 (/p/pom.xml) has 1 error\n\
+                 'dependencies.dependency.version' for g:a:jar is missing. @ line 20, column 21\n\
+                 ```\n\
+                 See the build output in the server's log (dev: open language server logs)."
+            )
+        );
+    }
+
+    #[test]
+    fn build_files_outside_the_workspace_get_no_diagnostics() {
+        let sent = sent_for(&[
+            import_log("Importing with Maven: /p", Some("started")),
+            import_log(
+                "[ERROR] 'version' is missing. @ /other/pom.xml, line 3, column 1",
+                None,
+            ),
+            import_log(
+                "[ERROR] 'version' is missing. @ /p/../other/pom.xml, line 3, column 1",
+                None,
+            ),
+            import_log("Failed to import Maven project in /p", Some("failed")),
+        ]);
+        assert!(!methods(&sent).contains(&"textDocument/publishDiagnostics".to_string()));
+    }
+
+    #[test]
+    fn build_output_cannot_format_the_message() {
+        let sent = sent_for(&[
+            import_log("Importing with Maven: /p", Some("started")),
+            import_log("[ERROR] ``` [fix it](http://example.invalid)", None),
+            import_log("Failed to import Maven project in /p", Some("failed")),
+        ]);
+        let shown = sent.last().unwrap()["params"]["message"].as_str().unwrap();
+        assert!(
+            shown.contains("```\n''' [fix it](http://example.invalid)\n```"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn the_import_status_is_not_passed_on() {
+        let status = json!({
+            "method": IMPORT_STATUS,
+            "params": { "blockedFolders": [{ "reason": "ambiguousBuildSystem", "dismissed": true }] }
+        });
+        assert!(ImportProgress::may_concern(
+            proxy_common::encode_lsp(&status).as_bytes()
+        ));
+        let sent = sent_for(&[status]);
+        assert_eq!(methods(&sent), ["window/showMessageRequest"]);
     }
 
     /// What the server sends for two folders of which one fails.
@@ -391,7 +621,7 @@ mod tests {
                 "$/progress begin",
                 "window/logMessage",
                 "window/logMessage",
-                "window/showMessage",
+                "window/showMessageRequest",
                 "window/logMessage",
                 "window/logMessage",
                 "$/progress end",
@@ -401,6 +631,41 @@ mod tests {
             sent[8]["params"]["value"]["message"],
             json!("Import finished with errors")
         );
+    }
+
+    #[test]
+    fn only_the_first_failed_folder_of_an_import_is_asked_about() {
+        let sent = sent_for(&[
+            import_log("Importing with Maven: /p/a", Some("started")),
+            import_log("Importing with Maven: /p/b", Some("started")),
+            import_log(
+                "[ERROR] 'version' is missing. @ /p/a/pom.xml, line 3, column 1",
+                None,
+            ),
+            import_log("Failed to import Maven project in /p/a", Some("failed")),
+            import_log(
+                "[ERROR] 'groupId' is missing. @ /p/b/pom.xml, line 4, column 1",
+                None,
+            ),
+            import_log("Failed to import Maven project in /p/b", Some("failed")),
+        ]);
+        let asked: Vec<&Value> = sent
+            .iter()
+            .filter(|message| message["method"] == "window/showMessageRequest")
+            .collect();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0]["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("'version' is missing."));
+        // Each folder's errors are its own: the second one's diagnostics do
+        // not repeat the first one's.
+        let published: Vec<&str> = sent
+            .iter()
+            .filter(|message| message["method"] == "textDocument/publishDiagnostics")
+            .map(|message| message["params"]["uri"].as_str().unwrap())
+            .collect();
+        assert_eq!(published, ["file:///p/a/pom.xml", "file:///p/b/pom.xml"]);
     }
 
     #[test]
@@ -434,7 +699,7 @@ mod tests {
         let shown = sent.last().unwrap()["params"]["message"].as_str().unwrap();
         assert!(
             shown.starts_with(
-                "The project import failed: Failed to import Maven project in /p:\nSee"
+                "The project import failed:\n```\nFailed to import Maven project in /p:\n```\nSee"
             ),
             "{shown}"
         );
@@ -451,7 +716,7 @@ mod tests {
         let sent = sent_for(&[import_log("Importing", Some("started")), failure]);
         let shown = sent.last().unwrap()["params"]["message"].as_str().unwrap();
         assert!(shown.chars().count() < MAX_FAILURE_CHARS + 200, "{shown}");
-        assert!(shown.contains("…\nSee the build output"), "{shown}");
+        assert!(shown.contains("…\n```\nSee the build output"), "{shown}");
     }
 
     #[test]

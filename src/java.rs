@@ -1,3 +1,4 @@
+mod archive;
 mod config;
 mod debug_locator;
 mod debugger;

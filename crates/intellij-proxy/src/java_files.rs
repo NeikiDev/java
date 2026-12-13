@@ -1,7 +1,7 @@
 //! What the proxy adds in Java files: completion items
 //! ([`crate::spring_data`], [`crate::file_templates`], [`crate::javadoc`])
 //! and code actions ([`crate::code_generation`], [`crate::related_tests`],
-//! [`crate::implement_methods`]).
+//! [`crate::implement_methods`], [`crate::project_reload`]).
 //!
 //! Where one of them applies, the editor's request is not forwarded. The
 //! proxy sends the same request to the server itself, builds its own part
@@ -42,6 +42,7 @@ use crate::{
     incoming::Incoming,
     javadoc::{javadoc_at, Javadoc},
     output::Output,
+    project_reload::ProjectReload,
     related_tests::{self, RelatedTests},
     spring_data::{method_name_at, MethodName},
     todo_comments::{Tags, TodoDiagnostics},
@@ -68,6 +69,7 @@ pub struct JavaFiles<W> {
     related_tests: RelatedTests,
     implement_methods: ImplementMethods,
     todo: Option<TodoDiagnostics>,
+    reload: Option<ProjectReload>,
 }
 
 /// The server's `documentSymbol` result of each open Java file, kept until
@@ -178,7 +180,13 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
             related_tests: RelatedTests::default(),
             implement_methods: ImplementMethods::default(),
             todo: None,
+            reload: None,
         }
+    }
+
+    /// Offer to reload the project in the code actions while it helps.
+    pub fn offer_reload(&mut self, reload: ProjectReload) {
+        self.reload = Some(reload);
     }
 
     /// Takes the second pair of parentheses off the server's completions in
@@ -325,6 +333,11 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
         let symbols = self.symbols.clone();
         let related_tests = self.related_tests.clone();
         let implement_methods = self.implement_methods.clone();
+        let on_package_line = is_package_line(&text, &params);
+        let reload = self
+            .reload
+            .as_ref()
+            .and_then(|reload| reload.code_action(&params, on_package_line));
         self.output
             .respond_from_worker("java-code-actions", id.clone(), move || {
                 let (implemented, generated, mut response) = thread::scope(|scope| {
@@ -354,11 +367,30 @@ impl<W: Write + Send + 'static> JavaFiles<W> {
                     )
                 });
                 // The quick fix comes right after the server's, before the
-                // generated members.
-                let actions = implemented.into_iter().chain(generated).collect();
+                // generated members. The reload comes last.
+                let actions = implemented
+                    .into_iter()
+                    .chain(generated)
+                    .chain(reload)
+                    .collect();
                 with_actions(response["result"].take(), actions)
             })
     }
+}
+
+/// Whether the code actions of `params` are asked for on the `package` line
+/// of `text`.
+fn is_package_line(text: &str, params: &Value) -> bool {
+    let Some(line) = params
+        .pointer("/range/start/line")
+        .and_then(Value::as_u64)
+        .and_then(|line| usize::try_from(line).ok())
+    else {
+        return false;
+    };
+    text.lines()
+        .nth(line)
+        .is_some_and(|line| line.trim_start().starts_with("package "))
 }
 
 /// The server's code actions (a list, or nothing) followed by `actions`.
@@ -422,6 +454,7 @@ mod tests {
     use crate::{
         documents::{position, position_after},
         pending::PendingResponses,
+        project_reload::RELOAD,
         tcp::connected_streams,
     };
     use proxy_common::{encode_lsp, parse_lsp_content, LspReader};
@@ -751,6 +784,52 @@ mod tests {
             answer_code_action(&mut session, 2),
             ["textDocument/codeAction", "textDocument/documentSymbol"]
         );
+    }
+
+    #[test]
+    fn the_reload_comes_last_after_a_failed_import() {
+        let uri = "file:///p/A.java";
+        let mut session = Session::start();
+        let to_server: Box<dyn Write + Send> = Box::new(std::io::sink());
+        let reload = ProjectReload::new(
+            LspChannel {
+                writer: Arc::new(Mutex::new(to_server)),
+                pending: Arc::new(PendingResponses::new()),
+                counter: Arc::new(AtomicU64::new(1)),
+                owned_id_prefix: "test-".into(),
+            },
+            session.output.clone(),
+        );
+        reload.import_finished(true);
+        session.completions.offer_reload(reload);
+        session.open(uri, "class A {\n    int x;\n}\n");
+        assert!(session.editor_sends(code_action_request(uri, None)));
+        for _ in 0..3 {
+            session.server_answers(|request| match request["method"].as_str() {
+                Some("intellij/relatedTests") => no_related_tests(),
+                Some("textDocument/documentSymbol") => class_a_symbols(),
+                Some("textDocument/codeAction") => json!([]),
+                other => panic!("unexpected request {other:?}"),
+            });
+        }
+        let response = session.editor_receives();
+        let actions = response["result"].as_array().unwrap();
+        assert_eq!(
+            actions[0]["title"],
+            json!("Generate getter and setter for 'x'")
+        );
+        assert_eq!(actions.last().unwrap()["title"], json!(RELOAD));
+    }
+
+    #[test]
+    fn the_package_line_is_found_by_the_cursor() {
+        let text = "// header\npackage shop;\n\nclass A {}\n";
+        let at = |line: u64| json!({ "range": { "start": position(line, 0), "end": position(line, 0) } });
+        assert!(is_package_line(text, &at(1)));
+        assert!(!is_package_line(text, &at(0)));
+        assert!(!is_package_line(text, &at(3)));
+        assert!(!is_package_line(text, &at(9)));
+        assert!(!is_package_line(text, &json!({})));
     }
 
     #[test]
