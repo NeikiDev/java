@@ -478,9 +478,10 @@ A program started with the debugger can read from `System.in`, for example with 
 
 - While the program runs (no thread is stopped), every line goes to the program, with a line break at its end. An empty line sends just the line break, for a program that waits for `enter`.
 - While the program is stopped at a breakpoint, the line is evaluated as an expression, as before. To send a line to the program then, start it with `<`, for example `< 42`. The `<` and one space after it are left out. The program reads the line once it runs again. `<` works while the program runs too.
-- Hovers, watches and the variables list never send input.
+- Hovers, the watch list and the variables list never send input. Two Zed actions count as typed lines, because Zed sends them the same way: "watch expression" in the console and "evaluate selected text" in the editor. While the program runs, their text goes to the program.
+- In a session attached to a running JVM the debugger does not own the program's input. There only a line that starts with `<` is sent, and the server answers it with an error.
 
-Zed writes the typed line into the console as `> 42`, followed by an empty `<` line, the empty result of the "evaluation". If the line did not reach the program (for example after the program ended, or in a session attached to a JVM, whose input the debugger does not own), the console shows the server's error instead.
+Zed writes the typed line into the console as `> 42`, followed by an empty `<` line, the empty result of the "evaluation". If the line did not reach the program (for example after the program ended), the console shows the server's error instead.
 
 Limits:
 
@@ -489,7 +490,7 @@ Limits:
 - A line typed before the program asks for it is kept in the program's input until it reads it.
 - Not tried with a real server and Zed yet; see `examples/basic/TESTING.md`.
 
-How it works: the IntelliJ server starts the program itself, also with `"console": "integratedTerminal"`, and holds its standard input. JetBrains' VS Code extension sends what is typed in its terminal with the debugger request `intellij/processInput`. Zed's console sends every line as an `evaluate` request (context `repl`), also while the program runs. The debug relay in the proxy follows whether a thread is stopped (from the `stopped` and `continued` events and the answers to continue and step requests) and turns a line meant for the program into `intellij/processInput`. It answers Zed's `evaluate` with the server's answer to that request.
+How it works: the IntelliJ server starts the program itself, also with `"console": "integratedTerminal"`, and holds its standard input. JetBrains' VS Code extension sends what is typed in its terminal with the debugger request `intellij/processInput`. Zed's console sends every line as an `evaluate` request (context `repl`), also while the program runs. The debug relay in the proxy follows whether a thread is stopped (from the `stopped` and `continued` events and the editor's continue and step requests) and turns a line meant for the program into `intellij/processInput`. It answers Zed's `evaluate` with the server's answer to that request.
 
 ## What works and what does not
 

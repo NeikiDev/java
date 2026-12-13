@@ -72,5 +72,6 @@ Logs: `zed: open log` and, for the server, the language server log view
 - [ ] "Debug Ask (IntelliJ, internal console)" from `.zed/debug.json`: input works the same. If the console shows an error from the server instead, note its text
 - [ ] Restart the session (restart button) while stopped at the breakpoint: in the new session, typed lines go to the program again
 - [ ] If the input line is still there after `Ask` ended, type a line: the console shows an error or nothing, Zed does not hang
-- [ ] Attach to a JVM (`Attach to JVM` example in docs) and type a line: the console shows the server's error (an attached JVM has no input from the debugger)
+- [ ] Attach to a JVM (`Attach to JVM` example in docs) and type a line while it runs: it is evaluated as before (the debugger's error), nothing is sent. Type `< x`: the console shows the server's error (an attached JVM has no input from the debugger)
+- [ ] While `Ask` waits for the name, step over a line at a breakpoint and type an expression right after the step: it is evaluated, not sent to the program
 - [ ] The proxy log has no `debug session relay ended` warning after these steps
