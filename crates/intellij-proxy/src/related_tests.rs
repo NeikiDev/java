@@ -222,6 +222,12 @@ pub fn may_declare(raw: &[u8]) -> bool {
 /// Server → editor: add the proxy's command to those the server names in
 /// its `initialize` result. Returns whether `message` changed.
 pub fn declare_command(message: &mut Value) -> bool {
+    add_command(message, OPEN_COMMAND)
+}
+
+/// Add `command` to those the server names in its `initialize` result.
+/// Returns whether `message` changed.
+pub fn add_command(message: &mut Value, command: &str) -> bool {
     let Some(capabilities) = message
         .pointer_mut("/result/capabilities")
         .and_then(Value::as_object_mut)
@@ -238,10 +244,10 @@ pub fn declare_command(message: &mut Value) -> bool {
     else {
         return false;
     };
-    if commands.iter().any(|command| command == OPEN_COMMAND) {
+    if commands.iter().any(|named| named == command) {
         return false;
     }
-    commands.push(json!(OPEN_COMMAND));
+    commands.push(json!(command));
     true
 }
 
