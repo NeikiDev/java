@@ -20,16 +20,24 @@
 //! Cancel, or closing a notification, answers `{}`, which cancels the
 //! refactoring. When the server finds a value invalid, it sends the form
 //! again with `errors`, which the first notification lists.
+//!
+//! Labels and values are the server's text: they are escaped and cut, and
+//! a long form lists its first options only.
 
 use std::collections::HashSet;
 
 use serde_json::{json, Map, Value};
 
-use crate::refactoring_dialogs::{bold, text_or, Prompt, INFO};
+use crate::{
+    message_text::inline,
+    refactoring_dialogs::{bold, text_or, Prompt, INFO, MAX_TEXT_CHARS},
+};
 
 const CHANGE: &str = "Change options";
 const YES: &str = "Yes";
 const NO: &str = "No";
+/// The most options listed in one notification.
+const MAX_LISTED: usize = 30;
 
 /// How the value of a control is asked for.
 #[derive(Debug, PartialEq)]
@@ -57,23 +65,23 @@ pub fn edit(params: &Value, mut ask: impl FnMut(&Prompt) -> Option<String>) -> V
     let mut fields = Vec::new();
     collect(&params["components"], None, &mut fields);
     let mut values = params["values"].as_object().cloned().unwrap_or_default();
-    let ok = text_or(params, "okLabel", "OK");
-    let cancel = text_or(params, "cancelLabel", "Cancel");
     let can_change = fields.iter().any(Field::is_asked);
-    let mut actions = vec![ok.to_string()];
+    // OK comes first and, when something can be changed, "Change options"
+    // second; the answer is matched by that order.
+    let mut buttons = vec![text_or(params, "okLabel", "OK")];
     if can_change {
-        actions.push(CHANGE.to_string());
+        buttons.push(CHANGE);
     }
-    actions.push(cancel.to_string());
+    buttons.push(text_or(params, "cancelLabel", "Cancel"));
     loop {
-        let summary = Prompt {
-            level: INFO,
-            message: summary(params, &fields, &values),
-            actions: actions.clone(),
-        };
-        match ask(&summary).as_deref() {
-            Some(title) if title == ok => return json!({ "values": values }),
-            Some(CHANGE) if can_change => {
+        let summary = Prompt::new(
+            INFO,
+            summary(params, &fields, &values),
+            buttons.iter().copied(),
+        );
+        match ask(&summary).and_then(|title| summary.index_of(&title)) {
+            Some(0) => return json!({ "values": values }),
+            Some(1) if can_change => {
                 if !change(params, &fields, &mut values, &mut ask) {
                     return json!({});
                 }
@@ -104,7 +112,10 @@ fn change(
         let Some(answer) = ask(&prompt) else {
             return false;
         };
-        if let Some(value) = field.value_for(&answer) {
+        let value = prompt
+            .index_of(&answer)
+            .and_then(|choice| field.value_at(choice));
+        if let Some(value) = value {
             values.insert(field.bind_id.to_string(), value);
         }
     }
@@ -126,17 +137,24 @@ fn summary(params: &Value, fields: &[Field], values: &Map<String, Value>) -> Str
     let mut lines = vec![bold(text_or(params, "title", "Options")), String::new()];
     let mut disabled = HashSet::new();
     let mut keeps_text = false;
+    let mut listed = 0;
     for field in fields {
         if !is_enabled(field, values, &disabled) {
             disabled.insert(field.bind_id);
             continue;
         }
         keeps_text |= !field.is_asked();
-        lines.push(format!(
-            "- {}: {}",
-            field.label,
-            field.describe(values.get(field.bind_id))
-        ));
+        listed += 1;
+        if listed <= MAX_LISTED {
+            lines.push(format!(
+                "- {}: {}",
+                field.shown_label(),
+                field.describe(values.get(field.bind_id))
+            ));
+        }
+    }
+    if listed > MAX_LISTED {
+        lines.push(format!("- and {} more", listed - MAX_LISTED));
     }
     lines.extend(problems(params, fields));
     if keeps_text {
@@ -162,10 +180,10 @@ fn problems(params: &Value, fields: &[Field]) -> Vec<String> {
         let label = fields
             .iter()
             .find(|field| field.bind_id == bind_id)
-            .map_or(bind_id.as_str(), |field| field.label.as_str());
+            .map_or_else(|| shown(bind_id), Field::shown_label);
         lines.push(format!(
             "- {label}: {}",
-            message.as_str().unwrap_or_default()
+            shown(message.as_str().unwrap_or_default())
         ));
     }
     lines
@@ -176,55 +194,67 @@ impl Field<'_> {
         matches!(self.control, Control::Checkbox | Control::Dropdown(_))
     }
 
+    /// The label as the notification shows it.
+    fn shown_label(&self) -> String {
+        shown(&self.label)
+    }
+
     /// The question for this field, with its value now in `values`.
     fn prompt(&self, title: &str, values: &Map<String, Value>) -> Option<Prompt> {
-        let actions = match self.control {
-            Control::Checkbox => vec![YES.to_string(), NO.to_string()],
-            Control::Dropdown(choices) => choices
-                .iter()
-                .filter_map(|choice| choice["label"].as_str())
-                .map(str::to_string)
-                .collect(),
-            Control::Selector(_) | Control::Kept => return None,
-        };
+        let choices = self.choices();
         // Zed closes a notification without buttons on its own.
-        if actions.is_empty() {
+        if choices.is_empty() {
             return None;
         }
         let now = self.describe(values.get(self.bind_id));
-        Some(Prompt {
-            level: INFO,
-            message: format!("{}\n\n{}\n\nNow: {now}", bold(title), self.label),
-            actions,
-        })
+        let message = format!("{}\n\n{}\n\nNow: {now}", bold(title), self.shown_label());
+        Some(Prompt::new(INFO, message, choices))
     }
 
-    /// The value the button titled `answer` stands for.
-    fn value_for(&self, answer: &str) -> Option<Value> {
+    /// The titles of the buttons that set this field, in the order
+    /// [`Field::value_at`] counts them.
+    fn choices(&self) -> Vec<&str> {
         match self.control {
-            Control::Checkbox => Some(Value::Bool(answer == YES)),
-            Control::Dropdown(choices) => choices
-                .iter()
-                .find(|choice| choice["label"].as_str() == Some(answer))
-                .map(|choice| choice["key"].clone()),
+            Control::Checkbox => vec![YES, NO],
+            Control::Dropdown(choices) => labelled(choices).map(|(label, _)| label).collect(),
+            Control::Selector(_) | Control::Kept => Vec::new(),
+        }
+    }
+
+    /// The value the button at `choice` stands for.
+    fn value_at(&self, choice: usize) -> Option<Value> {
+        match self.control {
+            Control::Checkbox => Some(Value::Bool(choice == 0)),
+            Control::Dropdown(choices) => labelled(choices).nth(choice).map(|(_, key)| key.clone()),
             Control::Selector(_) | Control::Kept => None,
         }
     }
 
-    /// `value` as the user reads it.
+    /// `value` as the user reads it, for a notification.
     fn describe(&self, value: Option<&Value>) -> String {
         let value = value.unwrap_or(&Value::Null);
-        match self.control {
+        let text = match self.control {
             Control::Checkbox => if value == &Value::Bool(true) { YES } else { NO }.to_string(),
-            Control::Dropdown(choices) => choices
-                .iter()
-                .find(|choice| &choice["key"] == value)
-                .and_then(|choice| choice["label"].as_str())
-                .map_or_else(|| plain(value), str::to_string),
+            Control::Dropdown(choices) => labelled(choices)
+                .find(|(_, key)| *key == value)
+                .map_or_else(|| plain(value), |(label, _)| label.to_string()),
             Control::Selector(elements) => selected(elements, value),
             Control::Kept => plain(value),
-        }
+        };
+        shown(&text)
     }
+}
+
+/// The choices of a dropdown that have a label, each with its value.
+fn labelled(choices: &[Value]) -> impl Iterator<Item = (&str, &Value)> {
+    choices
+        .iter()
+        .filter_map(|choice| Some((choice["label"].as_str()?, &choice["key"])))
+}
+
+/// A text of the server as a notification shows it.
+fn shown(text: &str) -> String {
+    inline(text, MAX_TEXT_CHARS)
 }
 
 /// The texts of the selected `elements`, whose indexes `value` lists.
@@ -488,6 +518,51 @@ mod tests {
                 .contains("- Pass fields as parameters: Yes"),
             "the options are listed again: {}",
             asked[5].message
+        );
+    }
+
+    #[test]
+    fn choices_with_the_same_label_keep_their_own_value() {
+        let form = json!({
+            "components": [{ "kind": "dropdown", "bindId": "target", "label": "Target", "options": [
+                { "key": "a.List", "label": "List" },
+                { "key": "nameless" },
+                { "key": "b.List", "label": "List" }
+            ] }],
+            "values": { "target": "a.List" },
+            "okLabel": "Change options"
+        });
+        let mut asked = Vec::new();
+        let clicks = ["Change options (2)", "List (2)", "Change options"];
+        let answer = edit(&form, script(&clicks, &mut asked));
+        assert_eq!(answer, json!({ "values": { "target": "b.List" } }));
+        assert_eq!(
+            asked[0].actions,
+            ["Change options", "Change options (2)", "Cancel"]
+        );
+        assert_eq!(asked[1].actions, ["List", "List (2)"]);
+    }
+
+    #[test]
+    fn the_servers_text_is_escaped_and_a_long_form_is_shortened() {
+        let components: Vec<Value> = (0..MAX_LISTED + 5)
+            .map(|n| json!({ "kind": "string", "bindId": format!("f{n}"), "label": "Type <T>:" }))
+            .collect();
+        let form = json!({
+            "title": "Change [Signature](http://x)",
+            "components": components,
+            "values": { "f0": "List<String> `a`" },
+            "errors": { "f0": "not *valid*" }
+        });
+        let mut asked = Vec::new();
+        edit(&form, script(&["OK"], &mut asked));
+        let lines: Vec<&str> = asked[0].message.lines().collect();
+        assert_eq!(lines[0], "**Change \\[Signature\\](http://x)**");
+        assert_eq!(lines[2], "- Type \\<T\\>: List\\<String\\> \\`a\\`");
+        assert_eq!(lines[2 + MAX_LISTED], "- and 5 more");
+        assert!(
+            lines.contains(&"- Type \\<T\\>: not \\*valid\\*"),
+            "{lines:?}"
         );
     }
 

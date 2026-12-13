@@ -309,7 +309,7 @@ Options:
 - Change options asks for each checkbox (Yes or No) and each dropdown (one button per choice) in turn, then lists the options again. Options under a checkbox that is off are skipped, as in IntelliJ IDEA's dialog.
 - Text fields, numbers, lists, tables and selections keep the server's values, since a notification has no text field. This includes the name of a new method and the parameters of Extract method. Rename afterwards with `F2`.
 - When the server rejects a value, it asks again and the notification lists the problem. If the problem is in a text field, only Cancel helps.
-- Cancel, or closing any of these notifications, cancels the refactoring.
+- Cancel, or closing any of these notifications, cancels the refactoring. So does a question that gets no answer within ten minutes.
 
 Limits:
 
@@ -317,13 +317,16 @@ Limits:
 - Zed waits for a code action it started at most `global_lsp_settings.request_timeout` seconds (default 120). Answer the questions of that action within this time.
 - After Extract method, IntelliJ IDEA starts renaming the new method, and some fixes copy text to the clipboard. The server asks the editor for that with `intellij/runEditorCommand` and `intellij/copyToClipboard`. A language server cannot do either in Zed, so the proxy does not announce them.
 - JetBrains' extension closes the conflicts question as soon as a file is edited. The proxy does not watch for that. The server compares the files again after your answer and stops the change if they changed.
+- When the server gives up a question itself, the notification stays until you close it. Its buttons then do nothing.
+- A notification shows at most 12 buttons, 20 conflicts and 30 options, and says how many it left out. A choice past the twelfth cannot be picked. Long names are cut. Two choices with the same name get a number (`List`, `List (2)`), in the server's order.
+- The names in a question are the server's and come from your project. They are shown as plain text: characters that Markdown would read as formatting or as a link are escaped.
 
 How it works:
 
 - The server sends these questions only to an editor that announces them. The proxy adds `actionChooser`, `conflictView` and `editOptions` to the experimental client capabilities of the `initialize` request, as JetBrains' extension does.
-- It also sets `lazyIntentions: true` in the initialization options, unless your `initialization_options` set it. With it, the server offers a code action without carrying it out, and carries it out when you choose it in the code actions menu (Zed runs the action's command with `workspace/executeCommand`). Only then can the action ask something.
+- The extension also sets `lazyIntentions: true` in the initialization options, unless your `initialization_options` set it. With it, the server offers a code action without carrying it out, and carries it out when you choose it in the code actions menu (Zed runs the action's command with `workspace/executeCommand`). Only then can the action ask something. A [project reload](#reloading-the-project) sends the same option again.
 - Each question is a `window/showMessageRequest`. The proxy waits for the button you click and sends the server the answer it expects. For a chosen action, the proxy runs its command itself.
-- `"interactive_refactorings": false` turns all of this off. The server then gets Zed's capabilities and initialization options unchanged, as before this feature.
+- `"interactive_refactorings": false` turns all of this off. The server then gets Zed's capabilities unchanged and no `lazyIntentions`, as before this feature. It is read when the language server starts, so restart it after a change.
 
 ## Lombok
 

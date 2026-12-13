@@ -43,7 +43,7 @@ use std::{
     time::Duration,
 };
 
-use proxy_common::{contract::COMPLETION_OPTION, file_uri_to_path, side_channel::LspChannel};
+use proxy_common::{contract::START_ONLY_OPTIONS, file_uri_to_path, side_channel::LspChannel};
 use serde_json::{json, Value};
 
 use crate::{
@@ -529,7 +529,9 @@ fn action(title: &str) -> Value {
 fn read_by_reload(options: &Value) -> Value {
     let mut options = options.clone();
     if let Some(options) = options.as_object_mut() {
-        options.remove(COMPLETION_OPTION);
+        for option in START_ONLY_OPTIONS {
+            options.remove(option);
+        }
     }
     options
 }
@@ -843,11 +845,12 @@ mod tests {
     }
 
     #[test]
-    fn the_completion_settings_alone_are_no_reason_to_reload() {
+    fn options_read_at_the_start_only_are_no_reason_to_reload() {
         let session = Session::start();
         let options = |case: &str, tool: &str| {
             json!({
                 "completion": { "caseSensitivity": case },
+                "lazyIntentions": case == "all",
                 "buildTools": { "file:///p": tool }
             })
         };

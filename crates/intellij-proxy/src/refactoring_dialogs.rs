@@ -20,24 +20,35 @@
 //! JetBrains' extension also sets `lazyIntentions` in the initialization
 //! options. The server then offers a code action without carrying it out,
 //! and carries it out when the editor runs the action's command. Only then
-//! can an action ask the user something. The proxy sets it too, unless the
-//! user's `initialization_options` set it already.
+//! can an action ask the user something. The Zed extension sets it with
+//! the other initialization options, so a reload of the workspace sends
+//! it again.
 //!
 //! Zed has no picker or form an extension could open, so the proxy asks
 //! with `window/showMessageRequest`, which Zed shows as a notification with
 //! one button per action, and answers the server once the user clicked
-//! one. Closing the notification answers nothing, which counts as a cancel.
-//! Each question waits on its own thread: the user may take minutes.
+//! one. Closing the notification answers nothing, which counts as a cancel,
+//! and so does no answer within ten minutes. Each question waits on its
+//! own thread: the user may take minutes.
+//!
+//! The text of a question is the server's, and it quotes names from the
+//! project. Zed renders it as Markdown, so the proxy escapes it and limits
+//! its length and the number of buttons ([`Prompt::new`]).
 //!
 //! The setting `interactive_refactorings` (`false`) turns all of this off;
 //! the server then gets the capabilities of Zed alone, as before.
 
-use std::{io::Write, sync::Arc, thread, time::Duration};
+use std::{collections::HashSet, io::Write, sync::Arc, thread, time::Duration};
 
 use proxy_common::{contains_subslice, file_uri_to_path, send_lsp};
 use serde_json::{json, Map, Value};
 
-use crate::{edit_options, lsp_warn, output::Output, pending::PendingResponses};
+use crate::{
+    edit_options, lsp_warn,
+    message_text::{inline, one_line},
+    output::Output,
+    pending::PendingResponses,
+};
 use proxy_common::side_channel::LspChannel;
 
 const CHOOSE_ACTION: &str = "intellij/chooseAction";
@@ -46,13 +57,24 @@ const EDIT_OPTIONS: &str = "intellij/editOptions";
 const MESSAGES: [&str; 3] = [CHOOSE_ACTION, SHOW_CONFLICTS, EDIT_OPTIONS];
 /// The experimental client capabilities that let the server send them.
 const CAPABILITIES: [&str; 3] = ["actionChooser", "conflictView", "editOptions"];
-const LAZY_INTENTIONS: &str = "lazyIntentions";
 /// LSP `MessageType`s.
 pub const WARNING: u8 = 2;
 pub const INFO: u8 = 3;
 /// How long the server may take to carry out a chosen action. It may ask
 /// for options on the way, so this leaves the user time to answer.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long a question waits for its answer. Afterwards it counts as
+/// closed, so the server's request does not stay open for good.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// LSP `InternalError`.
+const INTERNAL_ERROR: i64 = -32603;
+/// The most buttons of one question, and the most characters of a button.
+const MAX_BUTTONS: usize = 12;
+const MAX_BUTTON_CHARS: usize = 60;
+/// The most characters of one text of the server (a title, a label, a
+/// value, a conflict) in a question, and the most conflicts listed.
+pub const MAX_TEXT_CHARS: usize = 200;
+const MAX_CONFLICTS: usize = 20;
 
 /// A question for the user: a message and the titles of its buttons.
 #[derive(Debug, PartialEq)]
@@ -64,6 +86,39 @@ pub struct Prompt {
 }
 
 impl Prompt {
+    /// A question with one button per title, in their order. A title is
+    /// cut to one short line, and a repeated one gets a number, so every
+    /// button says which title it stands for ([`Prompt::index_of`]). Past
+    /// [`MAX_BUTTONS`] the rest is left out, which the message then says.
+    pub fn new<'a>(
+        level: u8,
+        mut message: String,
+        titles: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let titles: Vec<&str> = titles.into_iter().collect();
+        let left_out = titles.len().saturating_sub(MAX_BUTTONS);
+        if left_out > 0 {
+            message.push_str(&format!("\n\n{left_out} more choices are not shown."));
+        }
+        let mut actions: Vec<String> = Vec::new();
+        let mut taken = HashSet::new();
+        for title in titles.into_iter().take(MAX_BUTTONS) {
+            let action = unused_title(&one_line(title, MAX_BUTTON_CHARS), &taken);
+            taken.insert(action.clone());
+            actions.push(action);
+        }
+        Self {
+            level,
+            message,
+            actions,
+        }
+    }
+
+    /// Which of the titles the button titled `answer` stands for.
+    pub fn index_of(&self, answer: &str) -> Option<usize> {
+        self.actions.iter().position(|action| action == answer)
+    }
+
     /// The `window/showMessageRequest` request with `id` that asks it.
     fn request(&self, id: &Value) -> Value {
         let actions: Vec<Value> = self
@@ -78,6 +133,17 @@ impl Prompt {
             "params": { "type": self.level, "message": self.message, "actions": actions }
         })
     }
+}
+
+/// `title`, or `title (2)`, `title (3)` and so on when it is `taken`.
+fn unused_title(title: &str, taken: &HashSet<String>) -> String {
+    let mut candidate = title.to_string();
+    let mut number = 1;
+    while taken.contains(&candidate) {
+        number += 1;
+        candidate = format!("{title} ({number})");
+    }
+    candidate
 }
 
 /// Carries the server's questions to the editor and the answers back.
@@ -116,14 +182,30 @@ impl<W: Write + Send + 'static> RefactoringDialogs<W> {
         if !is_question {
             return false;
         }
+        let id = message.get("id").cloned();
         let dialogs = self.clone();
         let spawned = thread::Builder::new()
             .name("refactoring-dialog".into())
             .spawn(move || dialogs.ask_server_question(&message));
         if let Err(error) = spawned {
             lsp_warn!("[refactoring] cannot start a dialog: {error}");
+            self.refuse(id);
         }
         true
+    }
+
+    /// Answer the server's request `id` with an error, so it does not wait
+    /// for a question that was never asked.
+    fn refuse(&self, id: Option<Value>) {
+        let Some(id) = id else {
+            return;
+        };
+        let response = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": INTERNAL_ERROR, "message": "The question could not be asked" }
+        });
+        send_lsp(&self.channel.writer, &response);
     }
 
     /// Editor → proxy: the editor's answer to one of the proxy's questions.
@@ -147,7 +229,7 @@ impl<W: Write + Send + 'static> RefactoringDialogs<W> {
     }
 
     /// Ask the user and wait for the title of the button they clicked;
-    /// `None` when they closed the question.
+    /// `None` when they closed the question or did not answer in time.
     fn ask(&self, prompt: &Prompt) -> Option<String> {
         let id = self.channel.next_id("prompt");
         let answer = self.answers.register(id.clone());
@@ -155,7 +237,10 @@ impl<W: Write + Send + 'static> RefactoringDialogs<W> {
             self.answers.remove(&id);
             return None;
         }
-        let response = answer.recv().ok()?;
+        let Ok(response) = answer.recv_timeout(ANSWER_TIMEOUT) else {
+            self.answers.remove(&id);
+            return None;
+        };
         response
             .pointer("/result/title")?
             .as_str()
@@ -195,8 +280,7 @@ pub fn may_be_initialize(raw: &[u8]) -> bool {
 }
 
 /// Editor → server: announce the questions the proxy can ask in the
-/// `initialize` request, and ask for lazy code actions. Returns whether
-/// `message` changed.
+/// `initialize` request. Returns whether `message` changed.
 pub fn announce(message: &mut Value) -> bool {
     if message["method"] != "initialize" {
         return false;
@@ -210,9 +294,6 @@ pub fn announce(message: &mut Value) -> bool {
         for capability in CAPABILITIES {
             experimental.insert(capability.into(), json!(true));
         }
-    }
-    if let Some(options) = object_at(params, "initializationOptions") {
-        options.entry(LAZY_INTENTIONS).or_insert(json!(true));
     }
     true
 }
@@ -230,25 +311,21 @@ fn object_at<'a>(map: &'a mut Map<String, Value>, key: &str) -> Option<&'a mut M
 /// Ask which entry of an `intellij/chooseAction` to run; the
 /// `workspace/executeCommand` parameters of the chosen one.
 fn choose_action(params: &Value, mut ask: impl FnMut(&Prompt) -> Option<String>) -> Option<Value> {
-    let entries = params["entries"].as_array()?;
-    let names: Vec<String> = entries
+    let entries: Vec<(&str, &Value)> = params["entries"]
+        .as_array()?
         .iter()
-        .filter_map(|entry| entry["name"].as_str())
-        .map(str::to_string)
+        .filter_map(|entry| Some((entry["name"].as_str()?, &entry["command"])))
         .collect();
-    if names.is_empty() {
+    if entries.is_empty() {
         return None;
     }
-    let prompt = Prompt {
-        level: INFO,
-        message: bold(text_or(params, "title", "Choose an action")),
-        actions: names,
-    };
-    let chosen = ask(&prompt)?;
-    let entry = entries
-        .iter()
-        .find(|entry| entry["name"].as_str() == Some(chosen.as_str()))?;
-    let command = &entry["command"];
+    let prompt = Prompt::new(
+        INFO,
+        bold(text_or(params, "title", "Choose an action")),
+        entries.iter().map(|(name, _)| *name),
+    );
+    let chosen = prompt.index_of(&ask(&prompt)?)?;
+    let (_, command) = entries.get(chosen)?;
     Some(json!({
         "command": command["command"],
         "arguments": command.get("arguments").cloned().unwrap_or_else(|| json!([])),
@@ -260,12 +337,9 @@ fn choose_action(params: &Value, mut ask: impl FnMut(&Prompt) -> Option<String>)
 fn show_conflicts(params: &Value, mut ask: impl FnMut(&Prompt) -> Option<String>) -> Value {
     let proceed = text_or(params, "continueLabel", "Continue");
     let cancel = text_or(params, "cancelLabel", "Cancel");
-    let prompt = Prompt {
-        level: WARNING,
-        message: conflicts_message(params),
-        actions: vec![proceed.to_string(), cancel.to_string()],
-    };
-    let decision = if ask(&prompt).as_deref() == Some(proceed) {
+    let prompt = Prompt::new(WARNING, conflicts_message(params), [proceed, cancel]);
+    let answer = ask(&prompt).and_then(|title| prompt.index_of(&title));
+    let decision = if answer == Some(0) {
         "continue"
     } else {
         "cancel"
@@ -273,11 +347,16 @@ fn show_conflicts(params: &Value, mut ask: impl FnMut(&Prompt) -> Option<String>
     json!({ "decision": decision })
 }
 
-/// The title, then one line per conflict.
+/// The title, then one line per conflict, up to [`MAX_CONFLICTS`].
 fn conflicts_message(params: &Value) -> String {
     let mut lines = vec![bold(text_or(params, "title", "Conflicts")), String::new()];
-    if let Some(conflicts) = params["conflicts"].as_array() {
-        lines.extend(conflicts.iter().map(conflict_line));
+    let conflicts = params["conflicts"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    lines.extend(conflicts.iter().take(MAX_CONFLICTS).map(conflict_line));
+    let left_out = conflicts.len().saturating_sub(MAX_CONFLICTS);
+    if left_out > 0 {
+        lines.push(format!("- and {left_out} more"));
     }
     lines.join("\n")
 }
@@ -290,11 +369,9 @@ fn conflict_line(conflict: &Value) -> String {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .flat_map(str::lines)
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
+    let message = inline(&message, MAX_TEXT_CHARS);
     match conflict_place(&conflict["location"]) {
         Some(place) => format!("- {place}: {message}"),
         None => format!("- {message}"),
@@ -304,9 +381,9 @@ fn conflict_line(conflict: &Value) -> String {
 /// The file name and line (counted from 1) of a conflict's location.
 fn conflict_place(location: &Value) -> Option<String> {
     let path = file_uri_to_path(location["uri"].as_str()?)?;
-    let name = path.file_name()?.to_str()?.to_string();
+    let name = inline(path.file_name()?.to_str()?, MAX_TEXT_CHARS);
     let line = location.pointer("/range/start/line")?.as_u64()?;
-    Some(format!("{name}:{}", line + 1))
+    Some(format!("{name}:{}", line.saturating_add(1)))
 }
 
 /// The non-empty string under `key` of `params`, or `fallback`.
@@ -317,9 +394,9 @@ pub fn text_or<'a>(params: &'a Value, key: &str, fallback: &'a str) -> &'a str {
         .unwrap_or(fallback)
 }
 
-/// `text` in bold Markdown.
+/// `text` of the server as one bold line of Markdown.
 pub fn bold(text: &str) -> String {
-    format!("**{}**", text.trim())
+    format!("**{}**", inline(text, MAX_TEXT_CHARS))
 }
 
 #[cfg(test)]
@@ -447,35 +524,99 @@ mod tests {
                 "editOptions": true
             })
         );
+        // The options are the extension's: a reload sends the same ones.
         assert_eq!(
             params["initializationOptions"],
-            json!({ "importInspectionProfile": true, "lazyIntentions": true })
+            json!({ "importInspectionProfile": true })
         );
     }
 
     #[test]
-    fn the_users_lazy_intentions_win() {
-        let mut initialize = json!({ "id": 0, "method": "initialize", "params": {
-            "capabilities": {},
-            "initializationOptions": { "lazyIntentions": false }
-        } });
-        assert!(announce(&mut initialize));
-        assert_eq!(
-            initialize["params"]["initializationOptions"]["lazyIntentions"],
-            json!(false)
+    fn buttons_are_short_unique_and_limited() {
+        let long = "x".repeat(2 * MAX_BUTTON_CHARS);
+        let prompt = Prompt::new(
+            INFO,
+            "Pick".into(),
+            ["List", "List", "List (2)", "a\nb", long.as_str()],
         );
         assert_eq!(
-            initialize["params"]["capabilities"]["experimental"]["editOptions"],
-            json!(true)
+            prompt.actions[..4],
+            ["List", "List (2)", "List (2) (2)", "a b"]
         );
+        assert_eq!(prompt.actions[4].chars().count(), MAX_BUTTON_CHARS + 1);
+        assert_eq!(prompt.index_of("List (2)"), Some(1));
+        assert_eq!(prompt.index_of("other"), None);
+        assert_eq!(prompt.message, "Pick");
 
-        let mut without_options = json!({ "id": 0, "method": "initialize", "params": {
-            "capabilities": {}, "initializationOptions": null
-        } });
-        assert!(announce(&mut without_options));
+        let many: Vec<String> = (0..MAX_BUTTONS + 3)
+            .map(|n| format!("choice {n}"))
+            .collect();
+        let prompt = Prompt::new(INFO, "Pick".into(), many.iter().map(String::as_str));
+        assert_eq!(prompt.actions.len(), MAX_BUTTONS);
+        assert_eq!(prompt.message, "Pick\n\n3 more choices are not shown.");
+    }
+
+    #[test]
+    fn entries_with_the_same_name_run_their_own_command() {
+        let params = json!({ "title": "Import", "entries": [
+            { "name": "List", "command": { "command": "first" } },
+            { "command": { "command": "nameless" } },
+            { "name": "List", "command": { "command": "second", "arguments": [1] } }
+        ] });
+        let chosen = choose_action(&params, |prompt| {
+            assert_eq!(prompt.actions, ["List", "List (2)"]);
+            Some("List (2)".into())
+        });
         assert_eq!(
-            without_options["params"]["initializationOptions"],
-            json!({ "lazyIntentions": true })
+            chosen,
+            Some(json!({ "command": "second", "arguments": [1] }))
+        );
+    }
+
+    #[test]
+    fn the_servers_text_cannot_format_a_question() {
+        let conflicts: Vec<Value> = (0..MAX_CONFLICTS + 2)
+            .map(|n| json!({ "messages": [format!("Conflict <b>{n}</b>\nwith [a](http://b)")] }))
+            .collect();
+        let params = json!({ "title": "**Rename** `x`", "conflicts": conflicts });
+        let message = conflicts_message(&params);
+        let lines: Vec<&str> = message.lines().collect();
+        assert_eq!(lines[0], "**\\*\\*Rename\\*\\* \\`x\\`**");
+        assert_eq!(
+            lines[2],
+            "- Conflict \\<b\\>0\\</b\\> with \\[a\\](http://b)"
+        );
+        assert_eq!(lines.len(), 2 + MAX_CONFLICTS + 1);
+        assert_eq!(lines.last(), Some(&"- and 2 more"));
+    }
+
+    #[test]
+    fn equal_labels_still_tell_continue_from_cancel() {
+        let params = json!({ "continueLabel": "OK", "cancelLabel": "OK" });
+        let decide = |title: &str| {
+            show_conflicts(&params, |prompt| {
+                assert_eq!(prompt.actions, ["OK", "OK (2)"]);
+                Some(title.to_string())
+            })
+        };
+        assert_eq!(decide("OK"), json!({ "decision": "continue" }));
+        assert_eq!(decide("OK (2)"), json!({ "decision": "cancel" }));
+    }
+
+    #[test]
+    fn only_the_initialize_request_is_changed() {
+        let mut without_capabilities = json!({ "id": 0, "method": "initialize", "params": {
+            "capabilities": null, "initializationOptions": null
+        } });
+        assert!(announce(&mut without_capabilities));
+        assert_eq!(
+            without_capabilities["params"],
+            json!({
+                "capabilities": { "experimental": {
+                    "actionChooser": true, "conflictView": true, "editOptions": true
+                } },
+                "initializationOptions": null
+            })
         );
 
         let mut other = json!({ "id": 1, "method": "shutdown" });
