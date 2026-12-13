@@ -13,9 +13,11 @@ use crate::maven_pom::MavenPom;
 use crate::navigation_cache::{self, Foreign};
 use crate::output::Output;
 use crate::pending::PendingResponses;
+use crate::project_reload::{self, ProjectReload};
 use crate::refactoring_dialogs::{self, RefactoringDialogs};
 #[cfg(unix)]
 use crate::server_guard;
+use crate::settings_reload::SettingsReload;
 use crate::spring_properties::SpringProperties;
 use crate::todo_comments::TodoDiagnostics;
 use crate::void_semicolons::VoidSemicolons;
@@ -69,6 +71,8 @@ struct StdinContext {
     maven: Option<MavenPom>,
     /// The proxy's own completions in Java files.
     java: Option<JavaFiles<Box<dyn Write + Send>>>,
+    /// Reloading the project.
+    reload: Option<ProjectReload>,
     /// The characters the proxy added to those that start completion.
     triggers: AddedTriggers,
     /// With parameter names: the methods the editor asks to resolve.
@@ -79,6 +83,8 @@ struct StdinContext {
     semicolons: VoidSemicolons,
     /// Asks the user what refactorings need to know; `None` when turned off.
     dialogs: Option<RefactoringDialogs<Box<dyn Write + Send>>>,
+    /// Reloads the workspace when the settings read at server start change.
+    settings: Option<SettingsReload>,
 }
 
 struct StdoutContext {
@@ -155,7 +161,9 @@ pub fn run(launch: Launch, output: Output) {
     let (listener, port_file, endpoint) = PortFile::publish(&launch.workdir, &port_file_name);
 
     let triggers = AddedTriggers::default();
+    let reload = ProjectReload::new(http_channel.clone(), output.clone());
     let mut java = JavaFiles::new(http_channel.clone(), output.clone());
+    java.offer_reload(reload.clone());
     let method_arguments =
         MethodArguments::from_env_value(env::var(METHOD_ARGUMENTS_ENV).ok().as_deref());
     lsp_info!(
@@ -187,11 +195,13 @@ pub fn run(launch: Launch, output: Output) {
         )),
         maven: Some(MavenPom::new(output.clone())),
         java: Some(java),
+        reload: Some(reload.clone()),
         triggers: triggers.clone(),
         resolves: (method_arguments == MethodArguments::ParameterNames).then(|| resolves.clone()),
         parentheses: parentheses.clone(),
         semicolons: semicolons.clone(),
         dialogs: dialogs.clone(),
+        settings: Some(SettingsReload::new(reload.clone())),
     };
     // The stdio threads wake the main thread when they end, so it does not
     // have to poll the child to notice a closed transport.
@@ -211,7 +221,11 @@ pub fn run(launch: Launch, output: Output) {
         library,
         triggers,
         todo,
-        import: Some(ImportProgress::new(output.clone(), &owned_id_prefix)),
+        import: Some(ImportProgress::new(
+            output.clone(),
+            &owned_id_prefix,
+            reload,
+        )),
         method_arguments,
         resolves,
         parentheses,
@@ -305,6 +319,9 @@ fn proxy_request_answer(raw: &[u8]) -> Option<Value> {
 /// the answer with.
 fn kept_from_server(context: &StdinContext, raw: &[u8]) -> bool {
     if let Some(answer) = proxy_request_answer(raw) {
+        if let Some(reload) = &context.reload {
+            reload.answered(&answer);
+        }
         if let Some(dialogs) = &context.dialogs {
             dialogs.answered(answer);
         }
@@ -312,6 +329,9 @@ fn kept_from_server(context: &StdinContext, raw: &[u8]) -> bool {
     }
     // Parsed at most once, by the first feature that needs the JSON.
     let incoming = Incoming::new(raw);
+    if let Some(settings) = &context.settings {
+        settings.observe(&incoming);
+    }
     if answered_by_proxy(context, &incoming) {
         return true;
     }
@@ -331,7 +351,9 @@ fn answered_by_proxy(context: &StdinContext, incoming: &Incoming) -> bool {
     let spring = context.spring.as_ref();
     let maven = context.maven.as_ref();
     let java = context.java.as_ref();
-    java.is_some_and(|java| java.handle(incoming))
+    let reload = context.reload.as_ref();
+    reload.is_some_and(|reload| reload.handle(incoming))
+        || java.is_some_and(|java| java.handle(incoming))
         || context
             .triggers
             .answer_unrequested(incoming, &context.output)
@@ -461,6 +483,7 @@ fn route_intellij_output(context: &StdoutContext, raw: Vec<u8>) -> OutputRoute {
     }
     changed |= declares_triggers && context.triggers.add_to(&mut message);
     changed |= declares_commands && related_tests::declare_command(&mut message);
+    changed |= declares_commands && project_reload::declare_command(&mut message);
     changed |= has_completions && completions::remove_repeated_items(&mut message);
     changed |= has_completions && completions::demote_unlikely_types(&mut message);
     changed |= has_completions && completions::mark_overloaded_constructors(&mut message);
@@ -579,11 +602,13 @@ mod tests {
                 spring: None,
                 maven: None,
                 java: None,
+                reload: None,
                 triggers: AddedTriggers::default(),
                 resolves: Some(self.resolves.clone()),
                 parentheses: self.parentheses.clone(),
                 semicolons: self.semicolons.clone(),
                 dialogs: None,
+                settings: None,
             }
         }
 
@@ -643,7 +668,11 @@ mod tests {
         );
         assert_eq!(
             capabilities["executeCommandProvider"]["commands"],
-            json!(["start_debug_server", related_tests::OPEN_COMMAND])
+            json!([
+                "start_debug_server",
+                related_tests::OPEN_COMMAND,
+                project_reload::RELOAD_COMMAND
+            ])
         );
     }
 

@@ -7,6 +7,26 @@ Logs: `zed: open log` and, for the server, the language server log view
 - [ ] Opening `App.java` starts `intellij` (download ~390 MB on first start)
 - [ ] Maven import finishes, no red squiggles on `import com.google.gson...`
 
+## Server download check
+The server lives in the extension's work folder, `intellij/<version>/server/` (macOS: `~/Library/Application Support/Zed/extensions/work/java/`, Linux: `~/.local/share/zed/extensions/work/java/`, Windows: `%LOCALAPPDATA%\Zed\extensions\work\java\`).
+- [ ] With a server installed before this check existed: rebuild the extension and restart the language server. The old server starts again, nothing is downloaded
+- [ ] Quit Zed, move the `intellij` folder away, open Zed and `App.java`: the status bar shows "Downloading", then the server starts and works. Note how long it took from "Downloading" to the Maven import
+- [ ] Afterwards `intellij/` holds only `<version>/` and `.update_checked`: no `.archive` file and no `.tmp` folder is left
+- [ ] `intellij/<version>/server/bin/intellij-server` and `server/EULA.txt` exist. macOS: `jbr/Contents/Home/legal/java.se/LICENSE` is a normal file with the license text. Linux: `ls -l server/jbr/lib/jexec server/jbr/lib/jspawnhelper` shows both as executable
+- [ ] Debugging `main` still works (needs the bundled Java runtime's executable helpers)
+- [ ] Optional, needs a local change: in `src/intellij.rs`, let `expected_sha256` return `Ok("0".repeat(64))`, rebuild, move `intellij/` away, restart. Expected: the error says the downloaded IntelliJ server "did not match its expected checksum", the server does not start, and `intellij/` holds no `.archive` file, no `.tmp` folder and no `server/` folder, but a hidden `.<hash>.rejected` file. Restart the language server once more: the error now says "was not downloaded again" and nothing is downloaded. Undo the change and delete the `.rejected` file
+- [ ] Optional, the same change with an older server still installed: the older server starts, and `zed: open log` shows "Failed to update intellij, falling back to local installation" with the checksum error
+- [ ] `intellij_server_path` pointing to a server folder still starts that server, with no download
+
+## Reloading the project
+- [ ] Code actions (cmd-.) on the `package` line of `App.java` offer "Reload project" (last in the list). Picking it shows "Importing project" in the status bar, then "Project reloaded."
+- [ ] Code actions elsewhere in `App.java` do not offer it while the import is fine
+- [ ] Break `pom.xml` outside Zed (remove the `<version>` of the gson dependency), then pick "Reload project" on the `package` line: the message "The project import failed:" shows the Maven error lines as a code block and a "Reload project" button, and no "Project reloaded." follows. `pom.xml` shows the error on the line of the dependency. Code actions anywhere in `App.java` now offer "Reload project"
+- [ ] Restore `pom.xml` and press "Reload project" on the message: the import succeeds and the error in `pom.xml` is gone
+- [ ] Change `pom.xml` in Zed (add a blank line) and save: "pom.xml changed. Reload the project to apply the change?" appears. Note whether "Importing project" shows in the status bar before you answer (then the server imports on its own, and "Reload project" on the question does nothing). Otherwise "Reload project" starts the import
+- [ ] With a Gradle project: add a `build.gradle` error (`implementatio 'x:y:1'`), reload from the `package` line: the message shows Gradle's "What went wrong" text, and opening `build.gradle` shows the error on that line
+- [ ] Add an empty `build.gradle` next to `pom.xml`, without `intellij.buildTool`, and restart the server: the server asks which build tool to use with one button per tool. Close the question: "Choose a build tool to start the project import." appears with "Choose build tool", which asks again. Remove `build.gradle` afterwards
+
 ## Editing
 - [ ] Completion on `greeter.` in `App.java` lists `greet`, `shout`
 - [ ] Pick `greet` from that list: `greet(person)` is inserted with `person` selected, type to replace it
@@ -64,6 +84,24 @@ Logs: `zed: open log` and, for the server, the language server log view
 - [ ] `Person.java` has no test: no "Go to test" action
 - [ ] Create `src/test/java/dev/example/demo/PersonTest.java` with an empty class: within 10 seconds, `Person.java` offers "Go to test PersonTest"
 
+## Settings changes while the server runs
+Edit `.zed/settings.json` of this example and save it each time. Watch the status bar and the server log (`dev: open language server logs`, `intellij`).
+- [ ] Startup: in the RPC messages of the server log, `initialize` carries `"bazelSettings": { "file:///…/basic": { "build": true } }` in its `initializationOptions`, and the server starts normally
+- [ ] Add `"lsp": { "intellij": { "settings": { "accept_eula": true, "intellij.buildTool": "maven" } } }`: the log shows `The IntelliJ settings changed: reloading the project`, the server answers `intellij/reloadWorkspace` without an error, "Importing project" shows up in the status bar again, and "Project reloaded." is shown at the end
+- [ ] Save the file again without a change, or change a setting outside `lsp.intellij` (a theme): no reload
+- [ ] After the reload: completion, diagnostics and go to definition still work in `App.java`
+- [ ] Add `"intellij.workspace.reloadOnBuildFileSave": "prompt"`, then change `intellij.jdkForSymbolResolution`: a question asks whether to reload the project, shown once, and nothing is reloaded. Save again: no second question. Press "Reload project" on it: the project is reloaded, and the RPC messages show the new `defaultSdk` in `intellij/reloadWorkspace`
+- [ ] Switch to `"never"` and change `intellij.jdkForSymbolResolution` again: no question, no reload. "Reload project" on the `package` line of `App.java` reloads with the new value
+- [ ] Switch back to `"always"` and change `intellij.jdkForSymbolResolution` once more: it is reloaded by itself
+- [ ] Change only `intellij.completion` (`"caseSensitivity": "all"`): no reload
+- [ ] Set `"intellij.workspace.reloadOnBuildFileSave": "sometimes"` and restart the server: it does not start, and the message names the allowed values
+- [ ] Set `"intellij.bazel.build": "no"` and restart: the server does not start, and the message says the setting must be true or false. Same for `"intellij.bazel.projectview": 1`
+
+## Bazel (needs a Bazel project of your own)
+- [ ] Set `"intellij.bazel.projectview"` to a `.bazelproject` file relative to the project folder and restart: the import uses it (server log)
+- [ ] The same with an absolute path and with a path starting with `~/`
+- [ ] Set `"intellij.bazel.build": false` and restart: the import runs `bazel build --nobuild` (server log)
+
 ## Debugging
 - [ ] Breakpoint in `App.main`, gutter Debug button stops there
 - [ ] Variables and call stack are shown
@@ -74,3 +112,17 @@ Logs: `zed: open log` and, for the server, the language server log view
 - [ ] Stack traces: add `throw new IllegalStateException("boom");` at the end of `App.main` and debug App. In the Console tab, the `at dev.example.demo.App.main(App.java:…)` line ends with a dimmed `zed://file/…/App.java:…` link; cmd-click opens `App.java` at that line. JDK lines (`at java.base/…`) have no link
 - [ ] Gutter Debug on `GreeterTest.greetsByName` runs the single test
 - [ ] Gutter Debug on the parameterized test runs both cases
+
+## Input for debugged programs
+- [ ] Gutter Debug on `Ask.main`: the Console tab shows `What is your name?`. Type `Ada` in the console's input line and press `enter`: the console shows `> Ada` and an empty `<` line (no error), then `Hello, Ada!`
+- [ ] Answer `How old are you?` with `36`: `Ada is 36 years old.`, then the session ends
+- [ ] Press `enter` on an empty input line while `Ask` waits: the program gets an empty line (`Hello, !`)
+- [ ] Breakpoint on the `How old are you?` line, debug `Ask`, answer the name: it stops there. Type `name.length()`: the console shows the value (evaluated, not sent to the program). Type `< 36` and continue (F5): `Ada is 36 years old.`
+- [ ] Stopped at that breakpoint, type `36` without `<` and continue: it was evaluated (the console shows the value or an evaluation error), the program still waits; type `36` now: it reaches the program
+- [ ] Hover a variable and add a watch while stopped: values as before, nothing reaches the program
+- [ ] "Debug Ask (IntelliJ, internal console)" from `.zed/debug.json`: input works the same. If the console shows an error from the server instead, note its text
+- [ ] Restart the session (restart button) while stopped at the breakpoint: in the new session, typed lines go to the program again
+- [ ] If the input line is still there after `Ask` ended, type a line: the console shows an error or nothing, Zed does not hang
+- [ ] Attach to a JVM (`Attach to JVM` example in docs) and type a line while it runs: it is evaluated as before (the debugger's error), nothing is sent. Type `< x`: the console shows the server's error (an attached JVM has no input from the debugger)
+- [ ] While `Ask` waits for the name, step over a line at a breakpoint and type an expression right after the step: it is evaluated, not sent to the program
+- [ ] The proxy log has no `debug session relay ended` warning after these steps

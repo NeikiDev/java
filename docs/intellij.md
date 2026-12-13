@@ -19,6 +19,7 @@ This page explains everything about the IntelliJ mode in detail. For a quick set
 - [Spring Boot properties files](#spring-boot-properties-files)
 - [Spring Data query methods](#spring-data-query-methods)
 - [Maven pom.xml files](#maven-pomxml-files)
+- [Reloading the project](#reloading-the-project)
 - [Debugging and tests](#debugging-and-tests)
 - [What works and what does not](#what-works-and-what-does-not)
 - [Resource use](#resource-use)
@@ -46,10 +47,31 @@ Zed  ──LSP──>  intellij-lsp-proxy  ──LSP──>  intellij-server
                   └─ relays the debugger and fixes its source paths
 ```
 
-- **intellij-server** is the engine behind JetBrains' "Java and Kotlin by IntelliJ IDEA" extension for VS Code. The extension downloads it directly from `download.jetbrains.com` (about 390 MB, about 1.6 GB unpacked). The version is the one pinned by the latest JetBrains extension on [Open VSX](https://open-vsx.org/extension/JetBrains/intellij-server).
+- **intellij-server** is the engine behind JetBrains' "Java and Kotlin by IntelliJ IDEA" extension for VS Code. The extension downloads it directly from `download.jetbrains.com` (about 390 MB, about 1.6 GB unpacked). The version is the one pinned by the latest JetBrains extension on [Open VSX](https://open-vsx.org/extension/JetBrains/intellij-server). The download is checked before it is used, see [Download check](#download-check).
 - **intellij-lsp-proxy** is a small native program from this repository. It is downloaded from this repository's GitHub releases, or you build it yourself (see [Building the proxy](../README.md#building-the-proxy-yourself)). JDTLS has its own proxy, `java-lsp-proxy`; both share their base in `crates/proxy-common`.
 
 The server is **opt-in**. It only starts when you list `intellij` in `language_servers` and accept the JetBrains User Agreement in the settings.
+
+### Download check
+
+JetBrains publishes the SHA-256 of every server archive next to it on `download.jetbrains.com`, as `<archive>.sha256`. The extension installs a new server version like this:
+
+1. It reads the `.sha256` file over HTTPS, without following redirects, so the hash always comes from `download.jetbrains.com` itself. If it is missing or not in the expected format (`<hash> *<archive name>`), nothing is downloaded.
+2. It downloads the archive as one file (about 390 MB).
+3. It computes the archive's SHA-256 and compares it with the published one. If they differ, the archive is deleted, nothing is unpacked and this version is not started. The error says "did not match its expected checksum". The same version is then not downloaded again for an hour, unless JetBrains publishes a new checksum for it.
+4. Only then it unpacks the archive (zip on macOS and Windows, `.tar.gz` on Linux), from the same open file it checked. This runs inside the extension, because Zed's own unpacking happens during the download, before the extension could check anything. Entries that would land outside the install folder stop the install. The few symbolic links in the archive (license notices inside the bundled Java runtime) become copies of the files they point to.
+
+The status bar shows "Downloading" for all four steps. Unpacking takes longer than before, see [The first start takes long](#troubleshooting).
+
+What the check covers: the `.sha256` file comes from the same host as the archive, and that host passes the archive download on to a content delivery network. So the check catches a download that broke or a copy that was swapped on the way. It does not help if `download.jetbrains.com` itself serves a bad archive together with a matching checksum.
+
+An install that was cut off, for example because Zed quit during the download, can leave a hidden archive file or staging folder in the `intellij` folder. The next install deletes the ones that are older than a day.
+
+What is not checked:
+
+- **Servers installed before this check existed** are kept and still used. Their archive is gone, so they cannot be checked afterwards. The next server version JetBrains publishes is downloaded and checked. To check now, delete the `intellij` folder in the extension's work folder (see [Files on disk](#files-on-disk)) and restart the language server.
+- **A server you point to with `intellij_server_path`** is used as it is.
+- When an update fails its check and an older server version is still installed, the extension starts the older one, as it does for any failed update. The error is then only in Zed's log (`zed: open log`).
 
 ## Turning it on
 
@@ -111,6 +133,25 @@ The server does **not** bring its own Maven or Gradle. To import a project it ru
 Check with `mvn -v` in a terminal inside your project. Zed starts the server with the environment of your project's shell, so tools from mise, direnv or SDKMAN are found too. Zed reads that environment once, so **quit Zed completely and open it again** after installing Maven.
 
 The server runs on its own bundled Java runtime, so you do not need a special JDK for the server. Your project still needs a JDK for its own Java version. If the server picks the wrong one, set `intellij.jdkForSymbolResolution`.
+
+For **Bazel** projects the server has two settings of its own, sent at start like in JetBrains' VS Code extension (`bazelSettings` in the initialization options):
+
+- `intellij.bazel.projectview`: the `.bazelproject` file to import with. A relative path starts at the project folder, an absolute one is used as it is, and a leading `~` is your home folder. Without it the server picks one itself. A `project-path` in an `intellij.projects` entry wins over it.
+- `intellij.bazel.build`: `false` runs only loading and analysis (`bazel build --nobuild`) during the import. Default: `true`.
+
+They are not part of a debug configuration: the `intellij_bazel` debug adapter takes the target and Bazel options in its own fields.
+
+### Settings changes while the server runs
+
+The server reads `intellij.buildTool`, `intellij.jdkForSymbolResolution`, `intellij.projects`, `intellij.completion`, `intellij.forkFromWorkspace` and the `intellij.bazel.*` settings once, when it starts. Zed does not restart the server when `lsp.intellij.settings` change; it sends the new workspace configuration instead. The proxy compares the options in it with the ones of the start or of the last reload and, when they differ, acts on `intellij.workspace.reloadOnBuildFileSave`:
+
+- `"always"` (default): it asks the server to reload the project with the new options (`intellij/reloadWorkspace`, the request JetBrains' VS Code extension sends). The import shows up in the status bar as usual, and "Project reloaded." is shown at the end. If the reload fails, Zed shows the server's message; the same settings are then not tried again by themselves, use [Reload project](#reloading-the-project) or change the setting again.
+- `"prompt"`: Zed asks once per change "The IntelliJ settings that are read at server start changed. Reload the project to apply them?" with a **Reload project** button.
+- `"never"`: nothing happens until you reload the project yourself or restart the server.
+
+Whatever the mode, every later reload uses the settings as they are then. When settings change while a reload runs, one more reload follows it. Changes to other settings (a theme, a key binding) send the same configuration again and do not reload anything. A change of `intellij.completion` alone does not reload either: it is sent with the next reload, but JetBrains says it needs a restart.
+
+The setting's name comes from JetBrains' extension. There it reacts to saving `.vscode/settings.json`, not to saving a build file, and that extension has no code for saved build files at all. So the server probably notices a changed `pom.xml` or `build.gradle` itself; this was not tried. The proxy asks after a saved `pom.xml` (see [Reloading the project](#reloading-the-project)) and drops the question's reload when an import has started in the meantime.
 
 ## Library sources
 
@@ -435,6 +476,37 @@ The dependencies come from your **local Maven repository** (`~/.m2/repository`, 
 
 Properties inherited from a parent POM (for example the version properties of `spring-boot-starter-parent`) are not offered.
 
+## Reloading the project
+
+The server imports the project with Maven or Gradle when it starts. After you change `pom.xml` or `build.gradle` (a dependency, a plugin, the Java version), it has to import it again. **Reload project** does that without restarting the language server. You find it:
+
+| Where | When |
+|---|---|
+| Code actions menu (`cmd-.` on macOS, `ctrl-.` on Linux and Windows) in `pom.xml` | Always. Needs the server listed for `XML`, see [Maven pom.xml files](#maven-pomxml-files) |
+| Code actions menu on the `package` line of a Java file | Always. This is the place to use after a change to a Gradle file |
+| Code actions menu anywhere in a Java file | After a build file was changed in Zed, and after an import failed, until the next import starts |
+| Message "pom.xml changed. Reload the project to apply the change?" | When you save a `pom.xml` you changed. **Don't ask again** stops the question until the language server restarts. If an import starts before you answer, the server has read the saved file already and the button does nothing |
+| Button on the message about a failed import | Fix the build file, then press it |
+
+The import shows its progress in the status bar, as on start. When the server is done, "Project reloaded." is shown, or "Reloading the project failed" with the server's reason. If the import itself failed, only the message about the failed import is shown.
+
+- Zed does not send Gradle files (`build.gradle`, `build.gradle.kts`, `settings.gradle`) to the IntelliJ server: it only runs for Java, XML, properties and YAML files. So the proxy does not see a Gradle file change, and the code actions menu of a Gradle file has no reload. Use the `package` line of any Java file.
+- The reload uses the settings as they are now, see [Settings changes while the server runs](#settings-changes-while-the-server-runs). `intellij.completion` and the settings outside "Project and editor" still need a restart of the language server.
+
+**Import errors.** When the import fails, the message shows the first error lines of the build output as a code block, not only "import failed". When several folders fail in one import, the message is shown for the first one; the others are in the log. Errors that name a line of a build file are also shown as diagnostics (source `Maven`, `Gradle` or `import`) on that line, in the editor and in the diagnostics panel (`cmd-shift-m`). They go away when the next import starts. Only build files (`.xml`, `.gradle`, `.gradle.kts`) inside a folder of the project get diagnostics: the paths come from the build output, so a path outside the project, such as a parent POM elsewhere, is left out. The proxy recognizes:
+
+- Maven problems in a POM: `'dependencies.dependency.version' for g:a:jar is missing. @ line 20, column 21`, with the POM named in that line or in the `The project ... (/p/pom.xml) has 1 error` line above it
+- Gradle: `Build file '/p/build.gradle' line: 12` (or `Settings file`), with the text under "What went wrong"
+- Kotlin build scripts: `e: file:///p/build.gradle.kts:12:5: Unresolved reference: x`
+
+Errors without a place, such as a dependency that cannot be downloaded, are only in the message and in the log. The whole build output is in the language server log (`dev: open language server logs`, `intellij`), each line starting with `[import]`. Only the last 300 lines of an import are searched for errors.
+
+**Projects with Maven and Gradle.** When a folder has both a `pom.xml` and a Gradle build and `intellij.buildTool` is not set, the server asks which build tool to use, with one button per tool. If you close that question, the import of the folder waits, and the proxy shows "Choose a build tool to start the project import." with a **Choose build tool** button, which makes the server ask again. Until then the code actions menu offers **Choose build tool** in place of **Reload project**. To skip the question for good, set `intellij.buildTool` (see [Settings](../README.md#settings)).
+
+**Clearing the caches** is not offered. JetBrains' VS Code extension does it by stopping the server, deleting its index folder and starting it again; the proxy cannot stop and start the server inside Zed. See [Troubleshooting](#troubleshooting) for the manual way.
+
+How it works: the proxy sends the server `intellij/reloadWorkspace` with the `initializationOptions` of the settings as they are now, as JetBrains' extension does. It has them from the start and from every settings change Zed reports. Only one reload runs at a time. Zed has no command for extensions, so the proxy offers it as a code action with a command of its own, and as buttons on its messages (`window/showMessageRequest`). It watches `intellij/importLog` for failures and `intellij/workspaceImportStatus` for folders that wait for a build tool, keeps the last lines of the build output, and sends the errors it finds as diagnostics (`textDocument/publishDiagnostics`).
+
 ## Debugging and tests
 
 The server has its own debugger. This extension exposes it as three debug adapters:
@@ -508,6 +580,26 @@ Hold `cmd` (`ctrl` on Linux) and click the link to open the file at that line.
 - Not on Windows: a `zed://file` link cannot carry a drive letter path.
 - The server looks up each class once. While it is busy (for example indexing), output waits at most 2 seconds for it, and after 3 failed lookups in a row the links stay off until you start the debugger again. Zed's restart button keeps them off, because it reconnects to the same debug session.
 
+### Input for the program
+
+A program started with the debugger can read from `System.in`, for example with a `Scanner` or a `BufferedReader`. Type the text into the input line at the bottom of the **Console** tab and press `enter`:
+
+- While the program runs (no thread is stopped), every line goes to the program, with a line break at its end. An empty line sends just the line break, for a program that waits for `enter`.
+- While the program is stopped at a breakpoint, the line is evaluated as an expression, as before. To send a line to the program then, start it with `<`, for example `< 42`. The `<` and one space after it are left out. The program reads the line once it runs again. `<` works while the program runs too.
+- Hovers, the watch list and the variables list never send input. Two Zed actions count as typed lines, because Zed sends them the same way: "watch expression" in the console and "evaluate selected text" in the editor. While the program runs, their text goes to the program.
+- In a session attached to a running JVM the debugger does not own the program's input. There only a line that starts with `<` is sent, and the server answers it with an error.
+
+Zed writes the typed line into the console as `> 42`, followed by an empty `<` line, the empty result of the "evaluation". If the line did not reach the program (for example after the program ended), the console shows the server's error instead.
+
+Limits:
+
+- There is no end of input (`ctrl-d`): the server offers no way to close the program's `System.in`, so a loop that reads until the input ends (`while (scanner.hasNextLine())`) never finishes by itself. Stop the session, or let the program end on a word such as `quit`.
+- Input is sent line by line. A program that reads single key presses, or hides a password, gets the whole line only after `enter`.
+- A line typed before the program asks for it is kept in the program's input until it reads it.
+- Not tried with a real server and Zed yet; see `examples/basic/TESTING.md`.
+
+How it works: the IntelliJ server starts the program itself, also with `"console": "integratedTerminal"`, and holds its standard input. JetBrains' VS Code extension sends what is typed in its terminal with the debugger request `intellij/processInput`. Zed's console sends every line as an `evaluate` request (context `repl`), also while the program runs. The debug relay in the proxy follows whether a thread is stopped (from the `stopped` and `continued` events and the editor's continue and step requests) and turns a line meant for the program into `intellij/processInput`. It answers Zed's `evaluate` with the server's answer to that request.
+
 ## What works and what does not
 
 Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](../examples)).
@@ -532,6 +624,7 @@ Tested on macOS with Maven projects, Spring Boot 4.2 and JPA (see [`examples/`](
 - JPQL: completion of entity fields inside `@Query`
 - `application.properties` and `application.yml`: completion of Spring Boot keys, and go to definition on a key in properties files (see [Spring Boot properties files](#spring-boot-properties-files))
 - Progress of the Maven or Gradle import in the status bar, with the build output in the language server log
+- Reloading the project without a restart, and the errors of a failed import as a message and as diagnostics on the build file (see [Reloading the project](#reloading-the-project))
 - Links in hover documentation to classes without sources open their signature stub
 - `pom.xml`: completion of dependency coordinates from the local Maven repository and of `${...}` properties (see [Maven pom.xml files](#maven-pomxml-files))
 - Lombok: completion, diagnostics and go to definition on generated members, and debugging (see [Lombok](#lombok))
@@ -605,13 +698,33 @@ This is a bug in Zed, not in the extension or the server: Zed does not redraw th
 The server is only used for `.properties` and `.yml` files if you list it for the `Properties` and `YAML` languages too (see [Spring Boot properties files](#spring-boot-properties-files)). Listing it for `Java` is not enough. Add the block, then run `editor: restart language server`.
 
 **The status bar shows nothing while the project imports**
-The proxy turns the server's import notifications into progress ("Importing project"). Older proxies did not. The build tool's output is in the language server log, each line starting with `[import]`. A failed import also shows a message. With several folders the progress stays until the last one is done, also when one of them fails.
+The proxy turns the server's import notifications into progress ("Importing project"). Older proxies did not. The build tool's output is in the language server log, each line starting with `[import]`. A failed import also shows a message with its first error lines and a **Reload project** button. With several folders the progress stays until the last one is done, also when one of them fails.
+
+**A dependency added to `pom.xml` or `build.gradle` is unknown**
+The server has not imported the changed build file yet. Pick **Reload project** from the code actions menu, in `pom.xml` or on the `package` line of a Java file (see [Reloading the project](#reloading-the-project)). Older proxies had no reload; there, run `editor: restart language server`.
+
+**The import waits for a build tool**
+The folder has both Maven and Gradle files. Press **Choose build tool** on the message, or pick it from the code actions menu, and answer the server's question. Or set `intellij.buildTool` and run `editor: restart language server`.
+
+**Clearing the caches**
+If the server keeps showing errors that are not there, or the index seems broken, delete the project's index and let the server build it again. Zed cannot do this while the server runs:
+
+1. Find the index folder: the language server log names it at the start, `Index directory of this project: ...`.
+2. Quit Zed, so the server stops.
+3. Delete that folder. Without that log line, delete the indexes folder from [Files on disk](#files-on-disk); every project is then indexed again.
+4. Open Zed again. The first start indexes the JDK and the dependencies again, which takes some minutes.
 
 **No completion in `pom.xml`**
 The XML extension must be installed, and the server must be listed for the `XML` language (see [Maven pom.xml files](#maven-pomxml-files)). Only artifacts that are already in your local Maven repository are offered.
 
 **The first start takes long**
-The first start downloads about 390 MB and indexes the JDK and your dependencies. Later starts are much faster.
+The first start downloads about 390 MB, checks and unpacks it (see [Download check](#download-check)) and indexes the JDK and your dependencies. Later starts are much faster. Zed runs one request of an extension at a time, so while the server is downloaded and unpacked, other servers of this extension (JDTLS, Gradle) may start only after it.
+
+**"The downloaded IntelliJ server … did not match its expected checksum"**
+The downloaded archive is not the one JetBrains published the SHA-256 for, for example because the download broke off. It was deleted. The extension waits an hour before it downloads the same version again, so that a wrong archive on JetBrains' side is not downloaded on every start; until then the message says "was not downloaded again". An installed older version keeps working in the meantime. If it keeps happening, [open an issue](https://github.com/NeikiDev/java/issues).
+
+**"Failed to download the IntelliJ server checksum" / "Unexpected IntelliJ server checksum"**
+The `.sha256` file next to the archive could not be read, so the archive was not downloaded. Check that `download.jetbrains.com` is reachable (company proxy, firewall). An installed older version keeps working in the meantime.
 
 **Completion shows up later than with other language servers (TypeScript, for example)**
 The time goes to the server, not to the proxy: the proxy adds about 1 ms for a list of 100 suggestions. The server marks every list as incomplete, so Zed asks it again on each key you type and cancels the request it was still waiting for. Each request runs IntelliJ's completion from the start, and the answer comes only when all of it is done. A server like TypeScript's answers once with the whole list, and Zed filters that list while you type. So while you type quickly, the list appears one server answer after your last key. Once it is open, Zed filters it at once and replaces it when the next answer arrives. To see how long the server takes, add `"log": { "lsp": "trace" }` to your Zed settings, type in a Java file and run `zed: open log`: the lines `Took … to receive response to "textDocument/completion"` show the time of each answered request. The times are higher right after the start, while the server still indexes.
@@ -628,4 +741,4 @@ Right after opening a project the server indexes, which uses a lot of CPU for so
 | Indexes | `~/Library/Caches/JetBrains/IntelliJServer/` | about 1 GB for a small Spring project, grows with projects |
 | Library sources cache | `$TMPDIR/intellij_library_sources-<uid>/` | small |
 
-On Linux the extension folder is `~/.local/share/zed/extensions/work/java/`, on Windows `%LOCALAPPDATA%\Zed\extensions\work\java\`. After an update the extension keeps the new and the previous server version and deletes older ones. To free all space, delete the folders above.
+On Linux the extension folder is `~/.local/share/zed/extensions/work/java/`, on Windows `%LOCALAPPDATA%\Zed\extensions\work\java\`. After an update the extension keeps the new and the previous server version and deletes older ones. While a version is installed, its archive (about 400 MB) is kept in a hidden file in the `intellij` folder until it is unpacked, so an install needs about 1.7 GB of free space. To free all space, delete the folders above. The index folder of one project is named in the language server log (`Index directory of this project: ...`), see [Clearing the caches](#troubleshooting).

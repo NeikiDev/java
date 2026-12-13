@@ -40,11 +40,13 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | ✅ | `pom.xml`: completion of `groupId`, `artifactId` and `version` from your local Maven repository, and of `${...}` properties |
 | ✅ | Clickable stack traces in the debug console: frames of your code link to the file and line |
 | ✅ | Go to test, and from a test to the class it tests, from the code actions menu |
+| ✅ | Typing input (`System.in`) into a program started with the debugger, in the debug console |
+| ✅ | The IntelliJ server download is checked against the SHA-256 JetBrains publishes before it is unpacked |
 | ✅ | Refactorings that ask for a choice or for options (Extract method, Change signature, which import), and the list of conflicts before a change, as notifications with buttons |
-| ❌ | Typing input (`System.in`) into a program started with the debugger |
-| ❌ | Reload the project or clear the caches without restarting the server, and build errors shown in the status bar |
+| ✅ | "Reload project" after a change to `pom.xml` or `build.gradle`, without restarting the server, from the code actions menu or the message after a failed import |
+| ✅ | A failed import shows its first error lines, and errors with a line number are marked in `pom.xml` or `build.gradle` |
+| ❌ | Clearing the server's caches from Zed (delete the index folder by hand, see [Troubleshooting](docs/intellij.md#troubleshooting)); the server cannot do it while it runs |
 | ❌ | IntelliJ tools for the AI agent: find usages, refactorings, diagnostics, Spring and the debugger |
-| ❌ | Checksum check of the IntelliJ server download |
 
 ❌ means planned but not built yet, see the [Roadmap](#roadmap). The full list and the reasons are in [docs/intellij.md](docs/intellij.md#what-works-and-what-does-not).
 
@@ -149,7 +151,7 @@ Then click **Rebuild** next to the extension in Zed's extensions panel (`zed: ex
 
 ## Settings
 
-Everything goes under `lsp.intellij.settings` in your Zed settings. Only `accept_eula` is required. After changing a setting, run `editor: restart language server`.
+Everything goes under `lsp.intellij.settings` in your Zed settings. Only `accept_eula` is required. After changing a setting, run `editor: restart language server`. Most settings under "Project and editor" also apply without a restart, see there.
 
 **General**
 
@@ -183,13 +185,16 @@ These use the same keys as the JetBrains VS Code extension.
 | `intellij.jdkForSymbolResolution` | `"/path/to/jdk"` | The JDK the server resolves your code against, if it picks the wrong one. |
 | `intellij.projects` | `[]` | Externally configured projects. |
 | `intellij.completion` | `{ "caseSensitivity": "firstLetter" }` | How strictly completion matches upper and lower case. |
+| `intellij.bazel.projectview` | `"tools/ide.bazelproject"` | The `.bazelproject` file to import a Bazel project with, relative to the project folder (or absolute, `~` works). Default: the server picks one itself. |
+| `intellij.bazel.build` | `false` | `false` imports a Bazel project with `bazel build --nobuild` (loading and analysis only). Default: `true`. |
+| `intellij.workspace.reloadOnBuildFileSave` | `"prompt"` | What happens when one of the settings above that the server reads at its start changes: `"always"` (default) reloads the project with the new values, `"prompt"` asks first, `"never"` does nothing until you reload the project yourself or restart. See [Settings changes while the server runs](docs/intellij.md#settings-changes-while-the-server-runs). |
 | `jetbrains.java.hints.types.local variable` | `false` | Inlay hint for the type of `var` variables. |
 | `jetbrains.java.hints.types.call chain` | `false` | Inlay hints for the types in a chain of method calls. |
 | `jetbrains.java.hints.settings.method parameter` | `false` | Inlay hints for parameter names at call sites. |
 | `jetbrains.java.settings.types.lambda parameter` | `false` | Inlay hints for the types of lambda parameters. |
 | `jetbrains.java.hints.collapse complex types` | `false` | Shorten long generic types in inlay hints. |
 
-The inlay hint settings are on by default and are read live. The other settings in this group are applied when the server starts.
+The inlay hint settings are on by default and are read live. The server reads the other settings in this group when it starts. When you change one of them while it runs, the proxy asks the server to reload the project with the new values (see `intellij.workspace.reloadOnBuildFileSave`). `intellij.completion` still needs a restart, as in JetBrains' VS Code extension.
 
 **Development**
 
@@ -253,11 +258,18 @@ All of them in one block:
       "eula_hash": "…",
 
       // Server settings, using the same keys as the VS Code extension.
-      // Applied when the server starts (restart it after changing them):
+      // Read when the server starts. A change while it runs reloads the
+      // project (see intellij.workspace.reloadOnBuildFileSave), except
+      // for intellij.completion, which needs a restart:
       "intellij.buildTool": "gradle",                 // when both Maven and Gradle files exist
       "intellij.jdkForSymbolResolution": "/path/to/jdk",
       "intellij.projects": [],                        // externally configured projects
       "intellij.completion": { "caseSensitivity": "firstLetter" },
+      "intellij.bazel.projectview": "tools/ide.bazelproject", // relative to the project folder
+      "intellij.bazel.build": true,                   // false: bazel build --nobuild
+      // What a change of the settings above does while the server runs:
+      // "always" (default, reload the project) | "prompt" | "never".
+      "intellij.workspace.reloadOnBuildFileSave": "always",
       // Read live:
       "jetbrains.java.hints.types.local variable": false
     }
@@ -279,7 +291,7 @@ All of them already switch to IntelliJ in their `.zed/settings.json`. Open one i
 
 ## Roadmap
 
-None of this is built yet. "Seen" means the server or JetBrains' own VS Code extension (version 1.0.162) uses the feature, but it has not been tried from Zed. "Tried" means the command was called and returned useful data.
+Unless its status says otherwise, none of this is built yet. "Seen" means the server or JetBrains' own VS Code extension (version 1.0.162) uses the feature, but it has not been tried from Zed. "Tried" means the command was called and returned useful data.
 
 ### Planned
 
@@ -287,10 +299,7 @@ In the order we want to build them:
 
 | Feature | What the server offers | Status |
 |---|---|---|
-| Checksum of the server download | A `.sha256` file next to every server archive on `download.jetbrains.com`. The hash in Open VSX's `server-bundle.json` is only right for macOS on Apple Silicon | Tried: the files exist for every platform and match JetBrains' extension |
-| Input for debugged programs | `intellij/processInput` sends typed text to the program's `System.in` | Seen |
-| Reload the project, clear caches, build errors | `intellij/reloadWorkspace`, `intellij/workspaceImportStatus` (also asks which build tool to use when a project has more than one) and `intellij/importLog` with a "failed" flag | Partly: import progress is shown, the rest is seen |
-| Missing settings | `intellij.workspace.reloadOnBuildFileSave`, `intellij.bazel.projectview`, `intellij.bazel.build` | Seen |
+| Reload the project, clear caches, build errors | `intellij/reloadWorkspace`, `intellij/workspaceImportStatus` (also asks which build tool to use when a project has more than one) and `intellij/importLog` with a "failed" flag | Built, not yet tried with the server: reload, error lines and diagnostics, see [Reloading the project](docs/intellij.md#reloading-the-project). Clearing the caches is not possible from the proxy: JetBrains' extension deletes the index folder while the server is stopped |
 | IntelliJ tools for the AI agent | 23 tools reachable through the server. JetBrains' extension also bundles an `ide` command line tool for agents: find symbol, usages, implementations, rename, move file, diagnostics, reformat, Spring beans, endpoints and config keys, and the debugger (stack, variables, evaluate) | Tried: the list of server tools is returned. Would need a bridge to a Zed context server |
 
 ### Ideas
@@ -314,6 +323,7 @@ Want one of these, or something else? [Open an issue](https://github.com/NeikiDe
 |---|---|
 | `Cannot run program "mvn"`, dependencies unknown | Install Maven, then **quit Zed completely** and open it again |
 | `Another language server already uses the instance directory` | Wait a few seconds, then `editor: restart language server` |
+| A dependency added to `pom.xml` is unknown | Pick "Reload project" from the code actions menu, see [Reloading the project](docs/intellij.md#reloading-the-project) |
 | Asks you to set `accept_eula` | Do step 3 and 4 |
 | Starts, but nothing works | Activate your license (step 6) |
 | High CPU or memory use | Normal for some minutes after opening a project (indexing). Set a memory limit with `jvm_args`, see [Resource use](docs/intellij.md#resource-use) |
@@ -350,10 +360,10 @@ Then point the extension to them, each in its server's settings:
 | Download | Check |
 |---|---|
 | `java-lsp-proxy`, `intellij-lsp-proxy`, `gradle-lsp-bridge` | SHA-256 from [`release-checksums.json`](release-checksums.json), recorded by the release workflow |
-| IntelliJ server | Over HTTPS, the version that JetBrains' newest extension on Open VSX pins. The version name is checked before it is used in a path or URL. No checksum yet ([planned](#planned)) |
+| IntelliJ server | Over HTTPS, the version that JetBrains' newest extension on Open VSX pins. The version name is checked before it is used in a path or URL. The archive's SHA-256 must match the `.sha256` file JetBrains publishes next to it before it is unpacked. Servers installed before this check are kept as they are, see [Download check](docs/intellij.md#download-check) |
 | JDTLS, Lombok, JDK, java-debug, Java Test Runner, Gradle Language Server | Downloaded over HTTPS as in upstream, without a checksum |
 
-A download that does not match its checksum is deleted and not started. Restarting the language server downloads it again. A path you set yourself (`lsp_proxy_path`, `intellij_server_path` and others) is used as it is.
+A download that does not match its checksum is deleted and not started. Restarting the language server downloads it again (the IntelliJ server after an hour at the earliest). A path you set yourself (`lsp_proxy_path`, `intellij_server_path` and others) is used as it is.
 
 ## Changes compared to upstream
 
@@ -361,10 +371,10 @@ This fork is based on [zed-extensions/java](https://github.com/zed-extensions/ja
 
 - The opt-in `intellij` language server: download, license and privacy settings, configuration
 - IntelliJ debug adapters (`intellij_jvm`, `intellij_gradle`, `intellij_bazel`) and gutter debugging of mains and tests
-- A proxy of its own for IntelliJ (`intellij-lsp-proxy`, in `crates/intellij-proxy`), next to the JDTLS proxy, which stays close to upstream. Both share `crates/proxy-common`. The IntelliJ proxy adds: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion, templates for new Java files, code actions that generate getters, setters, constructors, `equals()` and `hashCode()` (leaving out what Lombok writes), Javadoc completion after `/**`, "Add unimplemented methods", go to test, the questions of refactorings as notifications, clickable stack traces in the debug console, and file renames when a class rename only changes case
+- A proxy of its own for IntelliJ (`intellij-lsp-proxy`, in `crates/intellij-proxy`), next to the JDTLS proxy, which stays close to upstream. Both share `crates/proxy-common`. The IntelliJ proxy adds: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion, templates for new Java files, code actions that generate getters, setters, constructors, `equals()` and `hashCode()` (leaving out what Lombok writes), Javadoc completion after `/**`, "Add unimplemented methods", go to test, the questions of refactorings as notifications, clickable stack traces in the debug console, input for debugged programs, and file renames when a class rename only changes case
 - Completion labels that show the package (`List (java.util)`), with rarely wanted types (`java.awt`, JDK internals) sorted last
 - Parameter names as placeholders in methods and constructors picked from the completion list, as JDTLS inserts them, a `;` after `void` methods that end a statement, and items the server lists twice shown once
-- Native binaries downloaded from this repository's releases and checked against SHA-256 checksums
+- Native binaries downloaded from this repository's releases and checked against SHA-256 checksums, and the IntelliJ server archive checked against the SHA-256 JetBrains publishes
 
 ## Credits
 

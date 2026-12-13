@@ -1,4 +1,5 @@
 mod argument_placeholders;
+mod build_errors;
 mod code_generation;
 mod completion_triggers;
 mod completions;
@@ -19,14 +20,18 @@ mod javadoc;
 mod library_jobs;
 mod library_sources;
 mod maven_pom;
+mod message_text;
 mod method_items;
 mod navigation_links;
+mod process_input;
+mod project_reload;
 mod proxy;
 mod query_methods;
 mod refactoring_dialogs;
 mod related_tests;
 #[cfg(unix)]
 mod server_guard;
+mod settings_reload;
 mod spring_data;
 mod spring_properties;
 mod stack_trace_links;

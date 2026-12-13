@@ -35,7 +35,8 @@ fn defaults() -> Value {
             }
         },
         "intellij": {
-            "completion": { "caseSensitivity": "firstLetter" }
+            "completion": { "caseSensitivity": "firstLetter" },
+            "workspace": { "reloadOnBuildFileSave": "always" }
         }
     })
 }
@@ -130,6 +131,25 @@ mod tests {
         assert_eq!(
             config["intellij.completion"]["caseSensitivity"],
             json!("firstLetter")
+        );
+        assert_eq!(
+            config["intellij.workspace.reloadOnBuildFileSave"],
+            json!("always")
+        );
+    }
+
+    #[test]
+    fn workspace_reload_mode_can_be_set_dotted_or_nested() {
+        let dotted = workspace_configuration(Some(json!({
+            "intellij.workspace.reloadOnBuildFileSave": "never"
+        })));
+        let nested = workspace_configuration(Some(json!({
+            "intellij": { "workspace": { "reloadOnBuildFileSave": "never" } }
+        })));
+        assert_eq!(dotted, nested);
+        assert_eq!(
+            dotted["intellij.workspace.reloadOnBuildFileSave"],
+            json!("never")
         );
     }
 
