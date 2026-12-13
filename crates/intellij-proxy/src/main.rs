@@ -21,6 +21,7 @@ mod library_sources;
 mod maven_pom;
 mod method_items;
 mod navigation_links;
+mod process_input;
 mod project_reload;
 mod proxy;
 mod query_methods;
