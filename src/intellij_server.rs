@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 
 use proxy_common::{
     contract::{
-        COMPLETION_OPTION, CURRENT_INITIALIZATION_OPTIONS_KEY, DECOMPILED_DIR, LIBRARY_SOURCES_DIR,
+        COMPLETION_OPTION, CURRENT_INITIALIZATION_OPTIONS_KEY, DECOMPILED_DIR,
+        INTERACTIVE_REFACTORINGS_ENV, LAZY_INTENTIONS_OPTION, LIBRARY_SOURCES_DIR,
         METHOD_ARGUMENTS_ENV, MethodArguments, SERVER_MODE_ENV, ServerMode, TODO_TAGS_ENV,
         WORKSPACE_RELOAD_SETTING, WorkspaceReload, is_valid_todo_tag, todo_tags_env_value,
     },
@@ -161,6 +162,12 @@ impl LanguageServer for IntellijServer {
             env.push((
                 METHOD_ARGUMENTS_ENV.to_string(),
                 mode.setting_value().to_string(),
+            ));
+        }
+        if let Some(enabled) = interactive_refactorings(&configuration)? {
+            env.push((
+                INTERACTIVE_REFACTORINGS_ENV.to_string(),
+                enabled.to_string(),
             ));
         }
 
@@ -338,7 +345,8 @@ fn system_path_in(parent: &Path, worktree_root: &str) -> PathBuf {
 /// `workspace/configuration`. User-provided `initialization_options` win.
 /// URIs are spelled like Zed's (`zed_file_uri`): the server matches
 /// `buildTools` keys against the root URI it received verbatim.
-/// `bazelSettings` uses the same key.
+/// `bazelSettings` uses the same key. `lazyIntentions` goes with
+/// `interactive_refactorings`: the questions of refactorings need it.
 fn initialization_options(
     settings: Option<Value>,
     user_options: Option<Value>,
@@ -346,6 +354,7 @@ fn initialization_options(
     os: Os,
     expand_home: &dyn Fn(String) -> zed::Result<String>,
 ) -> zed::Result<Value> {
+    let asks_questions = interactive_refactorings(&settings)?.unwrap_or(true);
     let settings = settings
         .map(intellij_config::expand_dotted_keys)
         .unwrap_or(Value::Null);
@@ -353,6 +362,9 @@ fn initialization_options(
     let root_uri = zed_file_uri(root, os == Os::Windows);
     let mut options = Map::new();
     options.insert("importInspectionProfile".into(), json!(true));
+    if asks_questions {
+        options.insert(LAZY_INTENTIONS_OPTION.into(), json!(true));
+    }
     options.insert(
         "bazelSettings".into(),
         json!({ root_uri.clone(): bazel_settings(&intellij, expand_home)? }),
@@ -562,6 +574,24 @@ fn method_arguments(configuration: &Option<Value>) -> zed::Result<Option<MethodA
                 allowed.join(", ")
             )
         })
+}
+
+/// `interactive_refactorings`: whether the proxy lets the server ask for a
+/// choice, options or a confirmation. `None` when not set, so the proxy uses
+/// its default.
+fn interactive_refactorings(configuration: &Option<Value>) -> zed::Result<Option<bool>> {
+    let Some(value) = configuration
+        .as_ref()
+        .and_then(|configuration| configuration.get("interactive_refactorings"))
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    value.as_bool().map(Some).ok_or_else(|| {
+        format!(
+            "`lsp.intellij.settings.interactive_refactorings` must be true or false, not {value}"
+        )
+    })
 }
 
 /// Environment the official VS Code extension sets for the server.
@@ -817,6 +847,22 @@ mod tests {
     }
 
     #[test]
+    fn interactive_refactorings_are_true_or_false() {
+        let setting = |value: Value| Some(json!({ "interactive_refactorings": value }));
+        assert_eq!(interactive_refactorings(&None), Ok(None));
+        assert_eq!(interactive_refactorings(&setting(Value::Null)), Ok(None));
+        assert_eq!(
+            interactive_refactorings(&setting(json!(false))),
+            Ok(Some(false))
+        );
+        assert_eq!(
+            interactive_refactorings(&setting(json!(true))),
+            Ok(Some(true))
+        );
+        assert!(interactive_refactorings(&setting(json!("false"))).is_err());
+    }
+
+    #[test]
     fn todo_tags_are_a_list_of_valid_tags() {
         assert_eq!(todo_tags(&None).unwrap(), None);
         assert_eq!(
@@ -907,6 +953,7 @@ mod tests {
             options,
             json!({
                 "importInspectionProfile": true,
+                "lazyIntentions": true,
                 "bazelSettings": { "file:///p": { "build": true } },
                 "buildTools": { "file:///p": "gradle" },
                 "defaultSdk": "/jdk",
@@ -923,6 +970,7 @@ mod tests {
             options_of(None, None).unwrap(),
             json!({
                 "importInspectionProfile": true,
+                "lazyIntentions": true,
                 "bazelSettings": { "file:///p": { "build": true } }
             })
         );
@@ -931,13 +979,36 @@ mod tests {
                 Some(json!({ "intellij.buildTool": "maven" })),
                 Some(json!({
                     "importInspectionProfile": false,
+                    "lazyIntentions": false,
                     "buildTools": {},
                     "bazelSettings": {}
                 })),
             )
             .unwrap(),
-            json!({ "importInspectionProfile": false, "buildTools": {}, "bazelSettings": {} })
+            json!({
+                "importInspectionProfile": false,
+                "lazyIntentions": false,
+                "buildTools": {},
+                "bazelSettings": {}
+            })
         );
+    }
+
+    #[test]
+    fn lazy_code_actions_go_with_the_questions_of_refactorings() {
+        let lazy = |settings: Value| {
+            options_of(Some(settings), None).map(|options| options["lazyIntentions"].clone())
+        };
+        assert_eq!(lazy(json!({})), Ok(json!(true)));
+        assert_eq!(
+            lazy(json!({ "interactive_refactorings": true })),
+            Ok(json!(true))
+        );
+        assert_eq!(
+            lazy(json!({ "interactive_refactorings": false })),
+            Ok(Value::Null)
+        );
+        assert!(lazy(json!({ "interactive_refactorings": "no" })).is_err());
     }
 
     #[test]

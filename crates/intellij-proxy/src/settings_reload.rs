@@ -254,7 +254,7 @@ mod tests {
             "jsonrpc": "2.0", "id": "abc-proxy-prompt-2",
             "result": { "title": "Reload project" }
         });
-        session.reload.answered(encode_lsp(&answer).as_bytes());
+        session.reload.answered(&answer);
         assert_eq!(
             session.server_receives()["params"],
             json!({ "initializationOptions": options("gradle") })

@@ -43,10 +43,7 @@ use std::{
     time::Duration,
 };
 
-use proxy_common::{
-    contains_subslice, contract::COMPLETION_OPTION, file_uri_to_path, parse_lsp_content,
-    side_channel::LspChannel,
-};
+use proxy_common::{contract::START_ONLY_OPTIONS, file_uri_to_path, side_channel::LspChannel};
 use serde_json::{json, Value};
 
 use crate::{
@@ -67,8 +64,6 @@ const CHOOSE_BUILD_TOOL: &str = "Choose build tool";
 const DONT_ASK: &str = "Don't ask again";
 /// The kind of the proxy's questions to the editor, part of their ids.
 const PROMPT_KIND: &str = "prompt";
-/// What the editor's answers to them contain (`<proxy id>-proxy-prompt-<n>`).
-const PROMPT_ID_MARKER: &str = "-proxy-prompt-";
 const BUILD_FILES: &[&str] = &[
     "pom.xml",
     "build.gradle",
@@ -334,13 +329,7 @@ impl ProjectReload {
 
     /// The editor answered one of the proxy's requests: act on the button
     /// chosen in one of its questions.
-    pub fn answered(&self, raw: &[u8]) {
-        if !contains_subslice(raw, PROMPT_ID_MARKER.as_bytes()) {
-            return;
-        }
-        let Some(message) = parse_lsp_content(raw) else {
-            return;
-        };
+    pub fn answered(&self, message: &Value) {
         let Some(id) = message["id"].as_str() else {
             return;
         };
@@ -540,7 +529,9 @@ fn action(title: &str) -> Value {
 fn read_by_reload(options: &Value) -> Value {
     let mut options = options.clone();
     if let Some(options) = options.as_object_mut() {
-        options.remove(COMPLETION_OPTION);
+        for option in START_ONLY_OPTIONS {
+            options.remove(option);
+        }
     }
     options
 }
@@ -594,7 +585,7 @@ pub fn declare_command(message: &mut Value) -> bool {
 mod tests {
     use super::*;
     use crate::pending::PendingResponses;
-    use proxy_common::{encode_lsp, LspReader};
+    use proxy_common::{encode_lsp, parse_lsp_content, LspReader};
     use std::{
         io::{self, BufReader},
         sync::{atomic::AtomicU64, mpsc},
@@ -651,7 +642,7 @@ mod tests {
         fn editor_answers(&self, id: &str, title: Option<&str>) {
             let result = title.map_or(Value::Null, |title| json!({ "title": title }));
             let answer = json!({ "jsonrpc": "2.0", "id": id, "result": result });
-            self.reload.answered(encode_lsp(&answer).as_bytes());
+            self.reload.answered(&answer);
         }
 
         /// The next message the proxy sends to the server.
@@ -854,11 +845,12 @@ mod tests {
     }
 
     #[test]
-    fn the_completion_settings_alone_are_no_reason_to_reload() {
+    fn options_read_at_the_start_only_are_no_reason_to_reload() {
         let session = Session::start();
         let options = |case: &str, tool: &str| {
             json!({
                 "completion": { "caseSensitivity": case },
+                "lazyIntentions": case == "all",
                 "buildTools": { "file:///p": tool }
             })
         };

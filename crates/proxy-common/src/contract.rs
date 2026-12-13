@@ -136,6 +136,18 @@ impl MethodArguments {
     }
 }
 
+/// Environment variable with `lsp.intellij.settings.interactive_refactorings`:
+/// `false` keeps the IntelliJ proxy from announcing that the editor can pick
+/// an action, fill in options and confirm conflicts. Unset or any other value
+/// means it announces them.
+pub const INTERACTIVE_REFACTORINGS_ENV: &str = "JAVA_LSP_PROXY_INTERACTIVE_REFACTORINGS";
+
+/// Whether an [`INTERACTIVE_REFACTORINGS_ENV`] value turns the refactoring
+/// dialogs on: everything but `false`.
+pub fn interactive_refactorings_from_env_value(value: Option<&str>) -> bool {
+    value != Some("false")
+}
+
 /// The setting of JetBrains' VS Code extension that says what happens when
 /// the settings the server reads at its start change. The IntelliJ proxy
 /// reads it from the `workspace/didChangeConfiguration` Zed sends, where
@@ -148,9 +160,18 @@ pub const WORKSPACE_RELOAD_SETTING: &str = "intellij.workspace.reloadOnBuildFile
 /// the options the server has, to see when a reload would change anything.
 pub const CURRENT_INITIALIZATION_OPTIONS_KEY: &str = "zed.initializationOptions";
 
-/// The initialization option with the completion settings. The server reads
-/// it at its start only, so a change of it alone is no reason to reload.
+/// The initialization option with the completion settings.
 pub const COMPLETION_OPTION: &str = "completion";
+
+/// The initialization option that makes the server offer a code action
+/// without carrying it out, and carry it out when the editor runs the
+/// action's command. Only then can an action ask the user something, so the
+/// extension sets it unless `interactive_refactorings` is `false`.
+pub const LAZY_INTENTIONS_OPTION: &str = "lazyIntentions";
+
+/// The initialization options that only count when the server starts. A
+/// change of them alone is no reason to reload the workspace.
+pub const START_ONLY_OPTIONS: [&str; 2] = [COMPLETION_OPTION, LAZY_INTENTIONS_OPTION];
 
 /// What happens when the initialization options in the settings change
 /// while the server runs ([`WORKSPACE_RELOAD_SETTING`]).
@@ -279,6 +300,13 @@ mod tests {
             MethodArguments::ParameterNames
         );
         assert_eq!(MethodArguments::from_setting_value("Off"), None);
+    }
+
+    #[test]
+    fn only_false_turns_the_refactoring_dialogs_off() {
+        assert!(interactive_refactorings_from_env_value(None));
+        assert!(interactive_refactorings_from_env_value(Some("true")));
+        assert!(!interactive_refactorings_from_env_value(Some("false")));
     }
 
     #[test]

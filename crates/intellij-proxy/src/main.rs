@@ -7,6 +7,7 @@ mod console_colors;
 mod dap_relay;
 mod document_symbols;
 mod documents;
+mod edit_options;
 mod existing_parentheses;
 mod file_templates;
 mod http;
@@ -26,6 +27,7 @@ mod process_input;
 mod project_reload;
 mod proxy;
 mod query_methods;
+mod refactoring_dialogs;
 mod related_tests;
 #[cfg(unix)]
 mod server_guard;

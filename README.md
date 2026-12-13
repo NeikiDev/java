@@ -42,7 +42,7 @@ Tested with Maven, Spring Boot 4.2 and JPA:
 | ✅ | Go to test, and from a test to the class it tests, from the code actions menu |
 | ✅ | Typing input (`System.in`) into a program started with the debugger, in the debug console |
 | ✅ | The IntelliJ server download is checked against the SHA-256 JetBrains publishes before it is unpacked |
-| ❌ | Refactorings that ask for a choice or for options (Extract method, Change signature, which import), and the list of conflicts before a rename |
+| ✅ | Refactorings that ask for a choice or for options (Extract method, Change signature, which import), and the list of conflicts before a change, as notifications with buttons |
 | ✅ | "Reload project" after a change to `pom.xml` or `build.gradle`, without restarting the server, from the code actions menu or the message after a failed import |
 | ✅ | A failed import shows its first error lines, and errors with a line number are marked in `pom.xml` or `build.gradle` |
 | ❌ | Clearing the server's caches from Zed (delete the index folder by hand, see [Troubleshooting](docs/intellij.md#troubleshooting)); the server cannot do it while it runs |
@@ -165,6 +165,7 @@ Everything goes under `lsp.intellij.settings` in your Zed settings. Only `accept
 | `system_path` | `"/path/to/dir"` | Absolute path where the per-project server folders go. Default: your OS cache folder. |
 | `guess_method_arguments` | `"off"` | What goes between the parentheses of a method picked from the completion list: `"insertParameterNames"` (default, the parameter names as placeholders, see [Parameter names in completion](docs/intellij.md#parameter-names-in-completion)) or `"off"` (empty parentheses, as the server sends them). |
 | `todo_tags` | `["TODO", "FIXME"]` | Comment tags shown as diagnostics (see [TODO comments](docs/intellij.md#todo-comments)). Default: `["TODO", "FIXME", "XXX"]`. `[]` turns them off. |
+| `interactive_refactorings` | `false` | Whether refactorings and quick fixes may ask for a choice, for options or to confirm conflicts (see [Refactorings that ask questions](docs/intellij.md#refactorings-that-ask-questions)). Default: `true`. `false` keeps the server from asking and from computing code actions lazily. |
 
 **License** (details in [docs/intellij.md](docs/intellij.md#license))
 
@@ -242,6 +243,10 @@ All of them in one block:
       // [] turns them off.
       "todo_tags": ["TODO", "FIXME", "XXX"],
 
+      // Let refactorings ask for a choice, options or to confirm conflicts,
+      // as notifications. Default: true.
+      "interactive_refactorings": true,
+
       // Use a locally built intellij-lsp-proxy instead of the downloaded one.
       "lsp_proxy_path": "/path/to/intellij-lsp-proxy",
 
@@ -294,7 +299,6 @@ In the order we want to build them:
 
 | Feature | What the server offers | Status |
 |---|---|---|
-| Refactorings with choices and options | Messages to the editor: pick one action (`intellij/chooseAction`), fill in options (`intellij/editOptions`), show conflicts (`intellij/showConflicts`). The server sends them only to an editor that announces them as experimental capabilities. JetBrains' extension also asks for code actions to be computed lazily (`lazyIntentions`) | Seen. The proxy announces none of them yet, so the server may hold back some refactorings |
 | Reload the project, clear caches, build errors | `intellij/reloadWorkspace`, `intellij/workspaceImportStatus` (also asks which build tool to use when a project has more than one) and `intellij/importLog` with a "failed" flag | Built, not yet tried with the server: reload, error lines and diagnostics, see [Reloading the project](docs/intellij.md#reloading-the-project). Clearing the caches is not possible from the proxy: JetBrains' extension deletes the index folder while the server is stopped |
 | IntelliJ tools for the AI agent | 23 tools reachable through the server. JetBrains' extension also bundles an `ide` command line tool for agents: find symbol, usages, implementations, rename, move file, diagnostics, reformat, Spring beans, endpoints and config keys, and the debugger (stack, variables, evaluate) | Tried: the list of server tools is returned. Would need a bridge to a Zed context server |
 
@@ -367,7 +371,7 @@ This fork is based on [zed-extensions/java](https://github.com/zed-extensions/ja
 
 - The opt-in `intellij` language server: download, license and privacy settings, configuration
 - IntelliJ debug adapters (`intellij_jvm`, `intellij_gradle`, `intellij_bazel`) and gutter debugging of mains and tests
-- A proxy of its own for IntelliJ (`intellij-lsp-proxy`, in `crates/intellij-proxy`), next to the JDTLS proxy, which stays close to upstream. Both share `crates/proxy-common`. The IntelliJ proxy adds: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion, templates for new Java files, code actions that generate getters, setters, constructors, `equals()` and `hashCode()` (leaving out what Lombok writes), Javadoc completion after `/**`, "Add unimplemented methods", go to test, clickable stack traces in the debug console, input for debugged programs, and file renames when a class rename only changes case
+- A proxy of its own for IntelliJ (`intellij-lsp-proxy`, in `crates/intellij-proxy`), next to the JDTLS proxy, which stays close to upstream. Both share `crates/proxy-common`. The IntelliJ proxy adds: library sources from `jar:` links, stubs for classes without sources, hover links, a debug relay, key completion in `application.properties`, dependency completion in `pom.xml`, Spring Data method name completion, templates for new Java files, code actions that generate getters, setters, constructors, `equals()` and `hashCode()` (leaving out what Lombok writes), Javadoc completion after `/**`, "Add unimplemented methods", go to test, the questions of refactorings as notifications, clickable stack traces in the debug console, input for debugged programs, and file renames when a class rename only changes case
 - Completion labels that show the package (`List (java.util)`), with rarely wanted types (`java.awt`, JDK internals) sorted last
 - Parameter names as placeholders in methods and constructors picked from the completion list, as JDTLS inserts them, a `;` after `void` methods that end a statement, and items the server lists twice shown once
 - Native binaries downloaded from this repository's releases and checked against SHA-256 checksums, and the IntelliJ server archive checked against the SHA-256 JetBrains publishes
