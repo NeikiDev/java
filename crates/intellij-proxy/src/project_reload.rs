@@ -47,7 +47,8 @@ use proxy_common::{contract::START_ONLY_OPTIONS, file_uri_to_path, side_channel:
 use serde_json::{json, Value};
 
 use crate::{
-    documents::document_uri, incoming::Incoming, lsp_info, lsp_warn, output::Output, related_tests,
+    documents::document_uri, incoming::Incoming, lsp_info, lsp_warn, message_text::inline,
+    output::Output, related_tests,
 };
 
 /// The command of the proxy's code actions. The server does not know it.
@@ -58,6 +59,8 @@ const FOLDERS_CHANGED: &str = "workspace/didChangeWorkspaceFolders";
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long the server may take for its own code actions in a build file.
 const ACTIONS_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most characters of the server's reason shown for a failed reload.
+const MAX_REASON_CHARS: usize = 300;
 /// Titles of the actions and buttons.
 pub const RELOAD: &str = "Reload project";
 const CHOOSE_BUILD_TOOL: &str = "Choose build tool";
@@ -152,8 +155,7 @@ impl ProjectReload {
         if incoming.mentions(b"\"initialize\"") && self.remember_initialize(incoming) {
             return false;
         }
-        if incoming.mentions(FOLDERS_CHANGED.as_bytes()) {
-            self.folders_changed(incoming);
+        if incoming.mentions(FOLDERS_CHANGED.as_bytes()) && self.folders_changed(incoming) {
             return false;
         }
         if incoming.mentions(RELOAD_COMMAND.as_bytes()) {
@@ -193,19 +195,21 @@ impl ProjectReload {
         read_by_reload(options) != read_by_reload(&state.requested_options)
     }
 
-    /// The editor added or removed folders of the workspace.
-    fn folders_changed(&self, incoming: &Incoming) {
+    /// Take over the folders the editor added to or removed from the
+    /// workspace; returns whether `incoming` was that notification.
+    fn folders_changed(&self, incoming: &Incoming) -> bool {
         let Some(message) = incoming.message() else {
-            return;
+            return false;
         };
         if message["method"] != FOLDERS_CHANGED {
-            return;
+            return false;
         }
         let event = &message["params"]["event"];
         let removed = folder_paths(&event["removed"]);
         let mut state = self.state.lock().unwrap();
         state.workspace_roots.retain(|root| !removed.contains(root));
         state.workspace_roots.extend(folder_paths(&event["added"]));
+        true
     }
 
     /// Whether `path` is inside a folder of the workspace. A path with
@@ -505,6 +509,7 @@ impl ProjectReload {
             lsp_info!("The project reload was cancelled: {reason}");
             return;
         }
+        let reason = inline(reason, MAX_REASON_CHARS);
         self.show(ERROR, &format!("Reloading the project failed: {reason}"));
     }
 
@@ -902,7 +907,7 @@ mod tests {
         let session = Session::start();
         session
             .reload
-            .report(&json!({ "error": { "code": -32603, "message": "no model" } }));
+            .report(&json!({ "error": { "code": -32603, "message": "no model\nfor [a](b)" } }));
         session
             .reload
             .report(&json!({ "error": { "code": REQUEST_CANCELLED, "message": "x" } }));
@@ -910,8 +915,20 @@ mod tests {
         assert_eq!(received.len(), 1);
         assert_eq!(
             received[0]["params"],
-            json!({ "type": ERROR, "message": "Reloading the project failed: no model" })
+            json!({
+                "type": ERROR,
+                "message": "Reloading the project failed: no model for \\[a\\](b)"
+            })
         );
+    }
+
+    #[test]
+    fn a_build_file_that_names_the_folder_notification_is_still_a_build_file() {
+        let session = Session::start();
+        let mut change = notification("textDocument/didChange", "file:///p/pom.xml");
+        change["params"]["contentChanges"] = json!([{ "text": FOLDERS_CHANGED }]);
+        session.editor_sends(change);
+        assert!(session.reload.state.lock().unwrap().build_file_edited);
     }
 
     #[test]
