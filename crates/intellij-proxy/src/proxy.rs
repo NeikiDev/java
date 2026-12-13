@@ -16,6 +16,7 @@ use crate::pending::PendingResponses;
 use crate::project_reload::{self, ProjectReload};
 #[cfg(unix)]
 use crate::server_guard;
+use crate::settings_reload::SettingsReload;
 use crate::spring_properties::SpringProperties;
 use crate::todo_comments::TodoDiagnostics;
 use crate::void_semicolons::VoidSemicolons;
@@ -78,6 +79,8 @@ struct StdinContext {
     parentheses: ExistingParentheses,
     /// The completion and resolve requests at the end of a statement.
     semicolons: VoidSemicolons,
+    /// Reloads the workspace when the settings read at server start change.
+    settings: Option<SettingsReload>,
 }
 
 struct StdoutContext {
@@ -186,6 +189,7 @@ pub fn run(launch: Launch, output: Output) {
         resolves: (method_arguments == MethodArguments::ParameterNames).then(|| resolves.clone()),
         parentheses: parentheses.clone(),
         semicolons: semicolons.clone(),
+        settings: Some(SettingsReload::new(reload.clone())),
     };
     // The stdio threads wake the main thread when they end, so it does not
     // have to poll the child to notice a closed transport.
@@ -306,6 +310,9 @@ fn kept_from_server(context: &StdinContext, raw: &[u8]) -> bool {
     }
     // Parsed at most once, by the first feature that needs the JSON.
     let incoming = Incoming::new(raw);
+    if let Some(settings) = &context.settings {
+        settings.observe(&incoming);
+    }
     if answered_by_proxy(context, &incoming) {
         return true;
     }
@@ -551,6 +558,7 @@ mod tests {
                 resolves: Some(self.resolves.clone()),
                 parentheses: self.parentheses.clone(),
                 semicolons: self.semicolons.clone(),
+                settings: None,
             }
         }
 

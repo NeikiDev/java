@@ -71,6 +71,24 @@ The server lives in the extension's work folder, `intellij/<version>/server/` (m
 - [ ] `Person.java` has no test: no "Go to test" action
 - [ ] Create `src/test/java/dev/example/demo/PersonTest.java` with an empty class: within 10 seconds, `Person.java` offers "Go to test PersonTest"
 
+## Settings changes while the server runs
+Edit `.zed/settings.json` of this example and save it each time. Watch the status bar and the server log (`dev: open language server logs`, `intellij`).
+- [ ] Startup: in the RPC messages of the server log, `initialize` carries `"bazelSettings": { "file:///…/basic": { "build": true } }` in its `initializationOptions`, and the server starts normally
+- [ ] Add `"lsp": { "intellij": { "settings": { "accept_eula": true, "intellij.buildTool": "maven" } } }`: the log shows `The IntelliJ settings changed: reloading the project`, the server answers `intellij/reloadWorkspace` without an error, "Importing project" shows up in the status bar again, and "Project reloaded." is shown at the end
+- [ ] Save the file again without a change, or change a setting outside `lsp.intellij` (a theme): no reload
+- [ ] After the reload: completion, diagnostics and go to definition still work in `App.java`
+- [ ] Add `"intellij.workspace.reloadOnBuildFileSave": "prompt"`, then change `intellij.jdkForSymbolResolution`: a question asks whether to reload the project, shown once, and nothing is reloaded. Save again: no second question. Press "Reload project" on it: the project is reloaded, and the RPC messages show the new `defaultSdk` in `intellij/reloadWorkspace`
+- [ ] Switch to `"never"` and change `intellij.jdkForSymbolResolution` again: no question, no reload. "Reload project" on the `package` line of `App.java` reloads with the new value
+- [ ] Switch back to `"always"` and change `intellij.jdkForSymbolResolution` once more: it is reloaded by itself
+- [ ] Change only `intellij.completion` (`"caseSensitivity": "all"`): no reload
+- [ ] Set `"intellij.workspace.reloadOnBuildFileSave": "sometimes"` and restart the server: it does not start, and the message names the allowed values
+- [ ] Set `"intellij.bazel.build": "no"` and restart: the server does not start, and the message says the setting must be true or false. Same for `"intellij.bazel.projectview": 1`
+
+## Bazel (needs a Bazel project of your own)
+- [ ] Set `"intellij.bazel.projectview"` to a `.bazelproject` file relative to the project folder and restart: the import uses it (server log)
+- [ ] The same with an absolute path and with a path starting with `~/`
+- [ ] Set `"intellij.bazel.build": false` and restart: the import runs `bazel build --nobuild` (server log)
+
 ## Debugging
 - [ ] Breakpoint in `App.main`, gutter Debug button stops there
 - [ ] Variables and call stack are shown
